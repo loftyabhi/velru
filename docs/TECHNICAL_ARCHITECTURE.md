@@ -4,7 +4,8 @@
 **Status:** proposed engineering design; ready to begin P1 validation, not a tested implementation  
 **Authority:** [Project specification v0.2.1](PROJECT_SPECIFICATION.md)  
 **Slogan:** One USB. Every supported OS.  
-**Naming decision:** [ADR-015](adr/ADR-015-brand-identity.md)  
+**Naming decision:** [ADR-015](adr/ADR-015-brand-identity.md)
+**GUI decision:** [ADR-016](adr/ADR-016-gui-stack.md) · [Design system](../design/README.md)  
 **Historical context:** [Research review archive](research/REVIEW_ARCHIVE.md)
 
 This document specifies boundaries, components, flows, state, safety invariants, technology candidates and delivery gates. All project-internal type names, CLI commands, schemas and paths below are proposed contracts, not existing APIs. Exact dependency versions, distribution builds and operational settings must be pinned after inspection. If an experiment disproves a design, update an ADR before proceeding.
@@ -84,7 +85,7 @@ Treat network responses, mirrors, local USB content, manifests, filenames and us
 | Networking | NetworkManager, CA certificates, selected firmware | Ethernet first; nmcli for CLI prototype, consider D-Bus integration later |
 | Core | Rust stable, Cargo workspace | Pin toolchain in rust-toolchain.toml when P2 begins, commit Cargo.lock |
 | CLI | clap candidate | CLI is first frontend, not disposable product prototype |
-| GUI | Slint with LinuxKMS/software rendering or lightweight window system fallback | Measure support, input accessibility, memory and licensing |
+| GUI | Rust + Slint (.slint); LinuxKMS/software preferred, Winit/software fallback candidate | Selected for P7; benchmark and validate native rendering, input, localization, accessibility and licensing per ADR-016 |
 | HTTP | reqwest + rustls candidate, tokio | Streaming, timeouts, TLS, bounded concurrency; features explicitly selected |
 | Data | serde/serde_json, JSON Schema validation candidate | Versioned models, strict bounded parsing |
 | Integrity | sha2 candidate | SHA-256 streaming; reread before hand-off |
@@ -590,7 +591,9 @@ Codes are proposed domain errors; exact enum and machine-readable schema are P2/
 
 ## 11. GUI and UX (P7, not first task)
 
-Slint native graphical interface, independent core. Evaluate LinuxKMS and software renderer on target AMD/Intel/NVIDIA hardware and VM, with lightweight display-system fallback if needed. Do not assume direct KMS works for every GPU or that software rendering removes display driver requirements. Support keyboard-only navigation, high contrast, scalable fonts, progress screen and readable warnings. No full browser or Electron runtime in MVP.
+Rust + Slint native graphical interface, independent core. [ADR-016](adr/ADR-016-gui-stack.md) selects the framework and defines the renderer and resource gates. Prefer LinuxKMS/software with libseat/libinput; test Winit/software fallback, CPU Skia for script coverage if needed, and CLI recovery. Direct KMS is experimental; software rendering still needs display support. No browser runtime, GUI-as-root or web frontend in production.
+
+[Design v2](../design/README.md) and [UI-01–12](../design/UI_REQUIREMENTS.md) are the visual and interaction baseline. First-run language/keyboard/network/mode; Catalogue, unified Library, Network, Diagnostics, Settings; distinct Smart/Advanced behavior; explicit trust evidence, capacity, download/verification stages, hand-off and recovery. Persistent status, contrast, keyboard-only flow and low-resolution tests mandatory. Demo HTML/CSS/JS is excluded from live runtime. The older conceptual flow and screen inventory below are superseded where inconsistent with UI-01–12. No native GUI code before P7.
 
 ```mermaid
 flowchart LR
@@ -722,7 +725,7 @@ Some commands may not exist in the minimal image, and `mokutil` applies to UEFI 
 | P6-01 | Privileged helper and hardening | Non-root frontend, narrow typed requests, path and identity checks on both sides |
 | P6-02 | Dependency and security review | Audit lockfile, licences, resource limits, failure handling, logs |
 | P7-01 | Signed static catalogue client/pipeline | Reviewed signing, expiry/rollback/key rotation, offline cache, negative tests |
-| P7-02 | Slint UI integration | Same core commands/events, keyboard and display tests, no direct disk access |
+| P7-02 | Rust + Slint UI integration | Same core commands/events, no direct disk access; UI-01–12 and ADR-016 renderer/resource/accessibility gates, including fallback |
 | P8-01 | Packaging and licence audit | Pinned source/artifacts, notices, SBOM, bundle source obligations and signed releases |
 | P8-02 | USB creation and user docs | Safe PC provisioning path; Android raw image/expansion experiment optional until verified |
 | P8-03 | Release gate | Release-blocking risks and scope checked, explicit limitations published |
@@ -813,7 +816,7 @@ Benchmark CSV proposed columns: experiment_id, timestamp, hardware_id, tool_vers
 
 CI after P2: `cargo fmt --check`, `cargo clippy`, `cargo test` on locked workspace and explicit features, schema fixtures, unit/integration tests, dependency/license checks, reproducible build metadata. VM tests in isolated jobs with no host disks; KVM availability varies by runner, software emulation allowed for smoke where feasible. Signed catalogue build separate from untrusted PR validation. Use trusted release workflow with restricted permissions, maintainer approval, pinned actions and protected keys. Never place production private keys in repository or USB.
 
-Release artifacts: launcher ISO, pinned Ventoy acquisition/provisioning instructions, signed catalogue root/metadata, hashes and release signature, source and build recipes, SBOM and third-party notices. A bundled raw USB disk image is later P8 work; audit all upstream binary blobs and component source obligations before redistribution. GPL-3.0-only working choice for our code, upstream Ventoy GPLv3+ modules, Slint GPL option candidate and independent Debian packages under individual licences. Not a completed legal audit. Record exact source revision and artifact hash, build or explain each opaque component, report any gaps. If an upstream component cannot be responsibly shipped, defer bundled release rather than conceal it.
+Release artifacts: launcher ISO, pinned Ventoy acquisition/provisioning instructions, signed catalogue root/metadata, hashes and release signature, source and build recipes, SBOM and third-party notices. A bundled raw USB disk image is later P8 work; audit all upstream binary blobs and component source obligations before redistribution. GPL-3.0-only working choice for our code, upstream Ventoy GPLv3+ modules, Slint GPLv3 option selected, subject to audit and independent Debian packages under individual licences. Not a completed legal audit. Record exact source revision and artifact hash, build or explain each opaque component, report any gaps. If an upstream component cannot be responsibly shipped, defer bundled release rather than conceal it.
 
 Android initial creation: EtchDroid writes disk images, but a launcher ISO alone does not contain the Ventoy layout. Need compatible full raw disk image and safe optional expansion strategy. First test in disposable VM with different virtual capacities and partition-table behavior. Require positive source identity and explicit consent, never automatically resize other devices. Initial PC provisioning is sufficient for MVP development. No mandatory backend server.
 

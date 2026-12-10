@@ -25,7 +25,7 @@
 
 Use **Velru** in prose and `velru` in machine-facing identifiers. The slogan applies only to supported operating systems; it is not a compatibility guarantee for every OS or device. Trademark clearance, domain and package-name availability remain unconfirmed; the name choice does not reserve any external identifier.
 
-Revision 0.2.1 is a branding-only update of v0.2; the technical scope, safety requirements and P0–P8 gates are unchanged. See [ADR-015](adr/ADR-015-brand-identity.md).
+Revision 0.2.1 originally rebranded v0.2. Subsequent pre-P1 corrections and the GUI selection in [ADR-016](adr/ADR-016-gui-stack.md) are recorded in Git history. P0–P8 sequence remains unchanged. See [ADR-015](adr/ADR-015-brand-identity.md). The [v2 design system](../design/README.md) is a P7 reference, not a launcher runtime dependency.
 
 ## 1. Problem and vision
 
@@ -190,7 +190,7 @@ Community contributions: schema checks, official source validation, signature ve
 | Product code | Rust from P2 onward | Accepted; supersedes shell prototype |
 | P1 | Configuration/build/VM tests only, no product code | Accepted |
 | CLI | Rust binary sharing core library | Accepted |
-| GUI | Slint, after CLI proves flow | Candidate accepted for evaluation |
+| GUI | Rust + Slint (`.slint` declarative UI), after CLI proves flow | Selected for P7; native renderer, accessibility and resource validation pending; [ADR-016](adr/ADR-016-gui-stack.md) |
 | Storage | exFAT default, ext4 experimental | Accepted |
 | Network | NetworkManager + firmware | Proposed component |
 | Catalogue | Signed static JSON + schema | Accepted; signature implementation pending |
@@ -210,7 +210,7 @@ Rust build scripts or shell developer tooling may build ISOs and launch VMs; the
 | P4 | Rust boot coordinator and installer flow | Manual hand-off and completed install for one exact release; expand to Mint/Ubuntu/Fedora after evidence; visible recovery path. |
 | P5 | Fault injection, benchmarks and release-blocker validation | Rust test harness plus QEMU and physical smoke tests; risks closed or compatibility scoped honestly. |
 | P6 | Production hardening of same Rust core | Narrow privileged boundary, hardened paths, errors, logs, dependency audit; CLI stable. No rewrite. |
-| P7 | Slint GUI, signed catalogue and accessibility | GUI consumes same core, signed updates tested, usable offline/low RAM behavior. |
+| P7 | Rust + Slint GUI, signed catalogue and accessibility | GUI consumes same core; satisfy [UI-01–12](../design/UI_REQUIREMENTS.md), renderer/fallback and benchmark gate in ADR-016; signed updates tested, usable offline/low RAM behavior. |
 | P8 | Packaging, licensing, provisioning, documentation and release | Audit/SBOM/source compliance, physical tests, verified artifacts and user instructions. |
 
 Release blockers: (1) reliable same-USB read/write; (2) strict Secure Boot compatibility; (3) safe hand-off and no uncontrolled boot loop (manual guided selection acceptable); (4) interrupted writes and USB state recovery; (5) trusted catalogue and boot-component supply chain. Internal disk protection is independently mandatory in every phase.
@@ -244,6 +244,7 @@ Initial provisioning can use upstream Ventoy setup plus launcher/config copy on 
 | ADR-013 | Privileged helper for release, root CLI VM only | Accepted direction |
 | ADR-014 | Small initial matrix, expand evidence-led | Accepted |
 | ADR-015 | Velru identity and naming conventions | Accepted name and slogan; external clearance pending |
+| ADR-016 | Rust + Slint native GUI; design-only HTML demo | Selected for P7; validation pending |
 
 Open: exact Debian package/firmware settings and early-boot protection; boot-medium identification even after `toram`; MBR/GPT layout; strict boot enrollment and revocation behavior; exact supported ISO list; exFAT directory flush support and recovery; one-shot hand-off/reset mechanism; TUF client/library and signing operations; GUI renderer; complete licensing/blob review; Android provisioning.
 
