@@ -1,0 +1,12 @@
+/target/
+/build/
+/artifacts/
+*.iso
+*.img
+*.qcow2
+*.raw
+*.part
+*.log
+.env
+.env.*
+!.env.example
