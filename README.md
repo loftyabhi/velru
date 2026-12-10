@@ -13,6 +13,7 @@ The initial MVP targets Linux on x86-64. It uses upstream Ventoy and Debian Live
 - [Research archive](docs/research/REVIEW_ARCHIVE.md)
 - [ADR-015: Brand identity](docs/adr/ADR-015-brand-identity.md)
 - [ADR-016: Native GUI technology](docs/adr/ADR-016-gui-stack.md)
+- [ADR-017: Optional telemetry and public project statistics](docs/adr/ADR-017-telemetry-and-public-statistics.md) — free-tier Cloudflare, static GitHub Pages, privacy-first; deployment pending.
 - [UI design system and interactive demo](design/README.md) — clone and open `design/demo/index.html` locally.
 
 ## Development status
