@@ -13,7 +13,7 @@ The project needs a concise, standalone identity that can outlast its Linux-only
 - Wordmark: `velru` (lowercase).
 - Official slogan: **One USB. Every supported OS.**
 - Descriptor: Open-source universal OS installer.
-- Repository slug: `velru`; no remote repository has been created by this documentation update.
+- Repository slug: `velru`; the public repository [loftyabhi/velru](https://github.com/loftyabhi/velru) now exists. This confirms the owner-scoped GitHub namespace only.
 - Rust workspace: `velru`; local packages `velru-core`, `velru-linux`, `velru-cli`, `velru-privileged`, `velru-gui`, `velru-testkit`, added only in their planned phases.
 - CLI executable: `velru` (planned).
 - Runtime mount path: `/run/velru/data` (proposed).
@@ -30,4 +30,4 @@ Use Velru in current documentation and planned product identifiers. Keep histori
 
 ## Follow-up
 
-Before public distribution, verify applicable trademarks (including software and related services), GitHub namespace, package names and any desired domain. Complete the component licence audit independently. If a conflict requires a change, supersede this ADR and migrate identifiers coherently.
+Before public distribution, verify applicable trademarks (including software and related services), package names and any desired domain. The owner-scoped GitHub namespace is confirmed; trademark and domain clearance remain pending. Complete the component licence audit independently. If a conflict requires a change, supersede this ADR and migrate identifiers coherently.
