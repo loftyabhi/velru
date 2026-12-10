@@ -78,9 +78,17 @@ Neither mode partitions, formats, installs onto, repairs or modifies internal di
 
 ### 2.3 Deferred vision
 
-Windows and other OS adapters; unattended install; destructive/non-destructive guided profiles; dual boot; bootloader repair; partition management; backup and recovery; diagnostics beyond inventory; Android companion; USB-free network boot; web browsing/search across arbitrary OS sites; automatic USB provisioning/updating; advanced Windows customization or setup bypasses.
+Windows and other OS adapters; unattended install; destructive/non-destructive guided profiles; dual boot; bootloader repair; partition management; backup and recovery; diagnostics beyond inventory; Android companion; USB-free network boot; web browsing/search across arbitrary OS sites; automatic USB provisioning and Ventoy bootloader updates; advanced Windows customization or setup bypasses.
 
 Offline boot of cached images is a basic consequence of the USB library, not a full offline installation guarantee: an official installer may require additional downloads. Any future target-selection feature will say “we target only the drive you pick,” not guarantee other drives are untouched by an independent installer. Future unattended adapters must separately validate target identity, bootloader placement, multi-disk behavior, destructive confirmation and distribution-specific semantics.
+
+### 2.4 Offline networking and launcher updates
+
+The first boot must carry Debian kernel drivers and selected redistributable firmware for common wired Ethernet, Wi-Fi, USB Ethernet and phone tethering. Record the adapters and modes tested with each image. A first connection depends on a supported device and any firmware it needs being present locally.
+
+Once Velru has booted and has internet access, it may check for a signed launcher release. Stage the new image on the positively identified USB data partition, verify its signed metadata and digest, then offer it for the next boot. Keep the previous bootable launcher available through download interruption, verification failure and first boot of the replacement. Never overwrite the image currently backing a live session. The updater runs inside Velru. Insertion into another running OS triggers no action.
+
+This design is accepted. Implementation depends on boot-source identification, safe same-USB writes and signed release metadata. Validate interrupted updates, insufficient space, offline boot and selection of the previous release before shipping it.
 
 ## 3. Non-negotiable safety and quality requirements
 
