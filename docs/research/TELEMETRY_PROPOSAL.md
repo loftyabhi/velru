@@ -1,6 +1,6 @@
 # Optional privacy-preserving telemetry — proposal
 
-Status: proposed, not approved for production collection. No service deployed. Does not change P1–P6 gates. Velru must remain fully functional offline and with telemetry disabled. Review before P7 or defer until after MVP.
+Status: Cloudflare Workers Free + D1 selected by maintainer. [ADR-017](../adr/ADR-017-telemetry-and-public-statistics.md) is authoritative for public statistics, metric definitions and publication; production collection still pending consent/privacy/security review and tests. No service deployed. Does not change P1–P6 gates. Velru must remain fully functional offline and with telemetry disabled. Review before P7 or defer until after MVP.
 
 ## Purpose and observability boundary
 
@@ -14,9 +14,9 @@ Allowlisted fields: schema version, Velru release, curated OS/release ID (custom
 
 Never send raw logs, terminal text or history, serial/WWN, MAC, hostname, machine ID, partition UUID, SSID, credentials, filenames/paths, custom URLs, IP address fields or exact timestamps. No persistent hardware hash. HTTPS server/provider necessarily sees connection IP; do not promise absolute anonymity. Disable request/invocation/body logging and audit provider security/operational log retention; do not persist IP in D1. Treat minimized records as potentially identifiable until aggregated. Publish privacy notice and review applicable privacy obligations.
 
-## Proposed deployment
+## Selected deployment architecture
 
-Rust client -> optional HTTPS Worker ingestion -> private D1 database -> maintainer aggregate queries -> optionally publish thresholded aggregate reports in GitHub. No GitHub or database write token in the ISO. No user login. Server credentials remain server-side. Fixed schema and bounds, reject unknown fields and oversize requests, prepared SQL, rate limits and anti-abuse controls, quotas and fail-closed telemetry ingestion. Public endpoint cannot prove clients are genuine; treat reports as untrusted, detect poisoning and exclude suspicious data from decisions. No telemetry response is authoritative for installs.
+Rust client -> optional HTTPS Worker ingestion -> private D1 database -> scheduled privacy-reviewed aggregates -> sanitized JSON export -> GitHub Actions daily snapshot -> static GitHub Pages site. No GitHub or database write token in the ISO. No user login. Server credentials remain server-side. Fixed schema and bounds, reject unknown fields and oversize requests, prepared SQL, rate limits and anti-abuse controls, quotas and fail-closed telemetry ingestion. Public endpoint cannot prove clients are genuine; treat reports as untrusted, detect poisoning and exclude suspicious data from decisions. No telemetry response is authoritative for installs.
 
 Client sends best-effort small bounded batches asynchronously; capped RAM queue, finite retry/backoff, discard on reboot or opt-out; no download delay, no forced shutdown wait, no persistent queue by default. Separate networking from disk/boot operations. No send during design demo or P1. Never send data to a fallback collector without consent.
 
@@ -34,4 +34,4 @@ Official references:
 - https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api
 - https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
 
-No telemetry implementation, deployment, real collection, or legal review performed.
+No telemetry implementation, deployment, real collection, or legal review performed. Website refresh and metrics are specified in ADR-017. Free-tier exhaustion must drop or delay optional telemetry, not interrupt Velru or trigger paid upgrades.

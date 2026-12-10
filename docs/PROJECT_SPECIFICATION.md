@@ -96,7 +96,7 @@ Offline boot of cached images is a basic consequence of the USB library, not a f
 | S-08 | Maintain source USB availability while installer needs it. Warn users before removing it, and explain when to remove USB or select internal boot. |
 | S-09 | No arbitrary commands from catalogue, URLs or GUI. Use structured typed requests and narrow privileges in release builds. |
 | S-10 | No automatic execution of downloaded images, code or untrusted catalogue entries while launcher runs. |
-| S-11 | No sensitive telemetry by default. Redact credentials and identifiers from shared logs. Optional, opt-in aggregate telemetry is a proposal only; see [telemetry proposal](research/TELEMETRY_PROPOSAL.md). No mandatory service or telemetry traffic without consent. |
+| S-11 | No sensitive telemetry by default. Redact credentials and identifiers from shared logs. Optional, opt-in telemetry on Cloudflare Workers Free + private D1 is accepted in [ADR-017](adr/ADR-017-telemetry-and-public-statistics.md); deployment and privacy/security acceptance pending. No mandatory service or telemetry traffic without consent. |
 | S-12 | Document evidence for each accepted experiment, version, dependency and decision. No invented test results. |
 
 The guarantee ends when the official installer takes control. Firmware and installers may change boot variables and disks. The launcher cannot enforce policy on independently booted software. Read-only live media does not make its backing USB immutable.
@@ -177,7 +177,7 @@ Write replacement files, validate, flush file, rename within same filesystem, fl
 
 ## 6. Catalogue and distribution
 
-Signed, static JSON catalogue in a public repository, no runtime service required. Each immutable release entry records OS, exact version/edition/arch, URLs, size, SHA-256, publisher verification metadata, stated requirements, independently tested compatibility, provenance and install notes. Separate metadata for schema version, catalogue revision, expiry and signing key identity. Investigate TUF or a vetted equivalent; do not invent a cryptographic update protocol. Protect signing keys from untrusted pull requests; require maintainer approval. Old cached metadata may remain browsable offline but expired or untrusted metadata must not silently authorize new Smart downloads.
+Signed, static JSON catalogue in a public repository, no runtime service required. The public project website is planned for GitHub Pages using static HTML/CSS/vanilla JavaScript and daily sanitized statistics snapshots from optional Cloudflare telemetry, release asset counts and validated OS support data. No mandatory runtime service or unique-user tracking; see ADR-017. Each immutable release entry records OS, exact version/edition/arch, URLs, size, SHA-256, publisher verification metadata, stated requirements, independently tested compatibility, provenance and install notes. Separate metadata for schema version, catalogue revision, expiry and signing key identity. Investigate TUF or a vetted equivalent; do not invent a cryptographic update protocol. Protect signing keys from untrusted pull requests; require maintainer approval. Old cached metadata may remain browsable offline but expired or untrusted metadata must not silently authorize new Smart downloads.
 
 Community contributions: schema checks, official source validation, signature verification, reviewed changes, signed publication and static searchable website. Download OS images directly from publisher/mirrors; no need to redistribute their ISOs. Local cache remains on USB. Catalogue cannot contain executable hooks.
 
@@ -245,6 +245,7 @@ Initial provisioning can use upstream Ventoy setup plus launcher/config copy on 
 | ADR-014 | Small initial matrix, expand evidence-led | Accepted |
 | ADR-015 | Velru identity and naming conventions | Accepted name and slogan; external clearance pending |
 | ADR-016 | Rust + Slint native GUI; design-only HTML demo | Selected for P7; validation pending |
+| ADR-017 | Optional free-tier telemetry and GitHub Pages public statistics | Accepted architecture; implementation and privacy/security validation pending |
 
 Open: exact Debian package/firmware settings and early-boot protection; boot-medium identification even after `toram`; MBR/GPT layout; strict boot enrollment and revocation behavior; exact supported ISO list; exFAT directory flush support and recovery; one-shot hand-off/reset mechanism; TUF client/library and signing operations; GUI renderer; complete licensing/blob review; Android provisioning.
 
