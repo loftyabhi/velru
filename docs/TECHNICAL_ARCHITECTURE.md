@@ -14,7 +14,7 @@ This document specifies boundaries, components, flows, state, safety invariants,
 
 ### 1.1 Architecture style
 
-A local modular application running within a minimal live Linux distribution. One Rust core shared by a CLI and, later, a Slint GUI; platform-specific effects behind explicit interfaces. No HTTP application server, remote database, user accounts, mandatory analytics or container runtime on the live USB. Network use is confined to fetching public metadata/images and ordinary connectivity. Ventoy owns firmware-to-image boot; distribution installers own installation.
+A local modular application running within a minimal live Linux distribution. One Rust core shared by a CLI and, later, a Slint GUI; platform-specific effects behind explicit interfaces. No HTTP application server, remote database, user accounts, mandatory analytics or container runtime on the live USB. Network use is confined to public metadata/images, ordinary connectivity and separately consented optional telemetry. The optional external Cloudflare Worker/D1 collector and GitHub Pages site are not launcher runtime requirements. Ventoy owns firmware-to-image boot; distribution installers own installation.
 
 ```mermaid
 flowchart TB
@@ -629,7 +629,7 @@ Design the interface after core operations are measured. Smart mode hides risky 
 
 Expose a Terminal entry in both modes, opening a real Debian GNU Bash session under an unprivileged live user. Prefer a separate Linux VT/getty with a controlled local session and tested keyboard/return shortcut; Winit fallback may use a lightweight native terminal emulator. Do not implement a shell or browser terminal. No passwordless sudo, privileged group membership (including raw disk access), arbitrary helper commands or unrestricted root login. Validate device ACLs, mounts, polkit and helper authentication; use distinct principal/permissions so terminal access cannot invoke sensitive operations without policy checks. The user can run ordinary Linux commands and read-only Velru diagnostics; official installer remains independent. Never capture or transmit terminal commands, history or output. Test VT handover, display/input restoration, return path, concurrent downloads, GUI crash fallback, keyboard layout and disk protection with disposable fixtures. Any future privileged recovery shell requires separate ADR, warning and explicit safety boundary. Terminal preview is design-only.
 
-Optional telemetry is separately proposed in [research/TELEMETRY_PROPOSAL.md](research/TELEMETRY_PROPOSAL.md); not implemented or a runtime dependency.
+Optional telemetry and public statistics architecture are selected in [ADR-017](adr/ADR-017-telemetry-and-public-statistics.md), with privacy/data handling in [research/TELEMETRY_PROPOSAL.md](research/TELEMETRY_PROPOSAL.md). Rust client, minimal TypeScript Worker on Free, private D1, scheduled aggregate export and GitHub Actions daily static Pages snapshot; no browser or launcher credentials, no unique-user tracking, no deployment or collection yet. Defer to P7/P8 or later; no change to P1–P6 gates.
 
 ## 12. Privilege separation and security hardening (P6)
 
@@ -734,6 +734,7 @@ Some commands may not exist in the minimal image, and `mokutil` applies to UEFI 
 | P7-02 | Rust + Slint UI integration | Same core commands/events, no direct disk access; UI-01–13 and ADR-016 renderer/resource/accessibility gates, including fallback |
 | P8-01 | Packaging and licence audit | Pinned source/artifacts, notices, SBOM, bundle source obligations and signed releases |
 | P8-02 | USB creation and user docs | Safe PC provisioning path; Android raw image/expansion experiment optional until verified |
+| Optional P7/P8 | Telemetry and public statistics | Explicit opt-in; free-tier quotas; sanitized aggregate JSON; static Pages; acceptance per ADR-017; may defer without blocking core release |
 | P8-03 | Release gate | Release-blocking risks and scope checked, explicit limitations published |
 
 P3 catalogue fixture is not a bypass for signature policy: use manually reviewed embedded trusted release metadata for experiments, then implement remote signed updates in P7. Do not make network catalogue publication a dependency for P2–P4 local prototype. Keep exact dependencies and acceptance conditions in issues/ADRs rather than promising unmeasured schedules.
