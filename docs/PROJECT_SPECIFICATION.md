@@ -157,6 +157,8 @@ Debian `toram` is an early-boot parameter, not a runtime toggle. P1 tests explic
 
 Core requirement. Pin Ventoy 1.1.19 as initial experimental baseline (official release dated 2026-12-04). Upstream default bypasses EFI signature checks, so set `VTOY_SECURE_BOOT_POLICY` to `1`. Also explicitly disable Windows bypass options even though Windows is deferred. Do not assume configuration alone establishes enforcement; test enabled firmware, key enrollment, expected signed boot and rejection of an unsigned EFI test artifact. Firmware-specific limitations must be documented. No claim of full ISO authentication from Secure Boot alone.
 
+**Custom-image policy (F-08 / S-06 clarification):** Import and verification do not imply boot eligibility. With firmware Secure Boot enabled, reject a known incompatible or unsigned EFI boot path and treat unknown compatibility as not eligible for Velru-managed hand-off. Explain the reason and recommend a compatible image. Advanced users may independently choose to change their own firmware settings, after a warning about reduced protection and possible recovery-key prompts; Velru never changes firmware settings, enrollment, or Ventoy's strict policy for them. Re-detect enforcement on the next boot. Unknown enforcement is not a permission to bypass. An unsigned ISO as a whole is not necessarily an unsigned EFI chain; evaluate the actual boot path. Trust acknowledgement does not override checksum mismatch.
+
 ## 5. Download, verification and durability
 
 Download into `.part` outside boot discovery. Keep metadata, expected digest, representation validators and size. Resume only when the saved representation can be established; otherwise restart. Check actual `206` range and length, handle `200` by truncating/restarting and treat `416` as a state requiring validation. Bounded buffers, disk capacity checks, TLS validation, redirect restrictions, cancellation, finite retries and explicit errors are required.
@@ -202,7 +204,7 @@ Rust build scripts or shell developer tooling may build ISOs and launch VMs; the
 | Phase | Deliverable | Exit condition |
 |---|---|---|
 | P0 | Specification, architecture, ADRs, source inventory, threat model | Critical assumptions listed; P1 environment reproducible on paper; no release promises. |
-| P1 | Ventoy + Debian Live configuration, normal/RAM boot, virtual Secure Boot, live OS disk safety | Boot succeeds on baseline VM; no internal disk writes or activation; strict-policy positive/negative tests; record RAM and versions. No product code. |
+| P1 | Ventoy + Debian Live configuration, normal/RAM boot, virtual Secure Boot, live OS disk safety | Boot succeeds on baseline VM; no internal disk writes or activation; strict-policy positive/negative tests; record RAM and versions. No product code; include installed-system leakage smoke test P1-11 (repeat across supported distros in P4). |
 | P2 | Rust workspace, core/CLI, source USB identity, safe mount and storage | Proven same-USB read/write using supported remount path; reject ambiguous/changed devices; internal disk guard passes. |
 | P3 | Rust downloader, verification and state recovery | Valid ISO obtained; interruption/resume and bad hash/signature tests pass; no partial exposed. |
 | P4 | Rust boot coordinator and installer flow | Manual hand-off and completed install for one exact release; expand to Mint/Ubuntu/Fedora after evidence; visible recovery path. |
