@@ -100,7 +100,7 @@ Candidate crate names are not pinned dependencies; no exact crate APIs are promi
 
 ### 2.1 Verified upstream facts (2026-12-10)
 
-- Ventoy's [official downloads](https://www.ventoy.net/en/download.html) list 1.1.19 on December 4, 2026. Linux archive SHA-256 listed as `7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9`. Recheck digest against the selected artifact at acquisition; this is not evidence we downloaded or tested it.
+- Ventoy's [official downloads](https://www.ventoy.net/en/download.html) list 1.1.19 on December 4, 2026. Linux archive SHA-256 listed as `7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9`. Digest cross-checked on the [upstream v1.1.19 release](https://github.com/ventoy/Ventoy/releases/tag/v1.1.19). Recompute against the acquired artifact; no download/hash run is claimed. The same release notes confirm a VentoyPart udev-rule cleanup service, a Ventoy2Disk.sh data-sync fix and GRUB2 regression fix. Exact rule paths and cleanup timing must be inspected in the pinned artifact, not assumed.
 - [Linux Remount](https://www.ventoy.net/en/doc_linux_remount.html) documents support since 1.1.18 and `/dev/mapper/VentoyPart` fallback. Tested upstream distributions include Debian Live 13.5/13.6; custom minimal live-image compatibility and safe concurrent writes remain unproven.
 - [Global Control](https://www.ventoy.net/en/plugin_control.html) documents default selection, search root, timeouts, strict Secure Boot policy, Windows bypass defaults. No documented one-shot default restoration verified here.
 - [Ventoy Secure Boot](https://www.ventoy.net/en/doc_secure.html) describes enrollment and default EFI bypass behavior. Strict policy is required, but must be tested; no automatic disabling or enrolling trust.
@@ -521,7 +521,7 @@ Baseline `Prepare to install` shows image title, version, provenance, Secure Boo
 
 ### 9.4 Secure Boot gate
 
-Check UEFI vs legacy, actual Secure Boot enforcement and Ventoy policy, not just existence of EFI directory. P1 use OVMF with secure-boot-capable firmware and enrolled keys, isolated variable store per VM. Record exact initial and final key state, documented user enrollment flow, signed launcher boot, and a negative test with an intentionally unsigned harmless EFI fixture. A successful signed boot alone is not evidence enforcement works. Repeat for each supported distro/boot path in P4 and on a few physical machines P5/P8. Strict mode may block some legitimate boot methods; expose compatibility limits and do not silently weaken policy. Disabled firmware Secure Boot is reported as disabled, not automatically enabled or described as secure.
+Check UEFI vs legacy, actual Secure Boot enforcement and Ventoy policy, not just existence of EFI directory. P1 use OVMF with secure-boot-capable firmware and enrolled keys, isolated variable store per VM. Record exact initial and final key state, documented user enrollment flow, signed launcher boot, and a negative test with an intentionally unsigned harmless EFI fixture. A successful signed boot alone is not evidence enforcement works. Repeat for each supported distro/boot path in P4 and on a few physical machines P5/P8. Strict mode may block some legitimate boot methods; expose compatibility limits and do not silently weaken policy. Disabled firmware Secure Boot is reported as disabled, not automatically enabled or described as secure. Custom import is independent of launch eligibility: block known incompatible/unsigned EFI paths and unknown compatibility when enforcement is enabled; unknown enforcement blocks managed hand-off until resolved. Recommend a compatible image. An Advanced user can independently decide to change firmware settings, with a warning about lost protection and recovery-key prompts; Velru never alters firmware, enrollment or strict policy. Reassess on next boot. Never override integrity mismatch.
 
 ## 10. Application-facing contracts
 
@@ -668,6 +668,7 @@ P1 contains no product code. All commands/tools below are diagnostic examples wi
 | P1-08 | Remount observation | On disposable USB only, inspect supported Ventoy remount path and manually test safe single mount/read-write marker; preserve backing ISO; verify reboot. Rust implementation deferred P2. |
 | P1-09 | Network smoke | Ethernet/DHCP and HTTPS access in minimal live image; Wi-Fi physical smoke deferred |
 | P1-10 | Baseline fault/recovery | In disposable VM interrupt a nonessential USB data write; record fs state and safe offline recovery; do not claim durability yet |
+| P1-11 | Installed OS leakage smoke test | Use verified upstream Debian Live on Ventoy and install on a disposable target only (separate from disk-safety fixtures). Inventory VentoyPart rules/services and launcher artifacts in the live system and target before reboot and after first boot without USB. Compare against a direct-media install of the same ISO; investigate any unexpected persistent rules, services, credentials, mounts, startup entries or configuration. Repeat for each supported distro in P4. |
 
 Useful read-only guest diagnostics (verify available tooling):
 
@@ -692,6 +693,7 @@ Some commands may not exist in the minimal image, and `mokutil` applies to UEFI 
 - Strict Secure Boot positive and negative evidence recorded or explicit blocker raised; never bypass silently.
 - Internal disk policy tested from early boot to shutdown with writable fixtures and no observed internal writes/activation.
 - Boot-source provenance and remount feasibility documented; if ambiguous, P2 starts by resolving it rather than adding download code.
+- P1-11 installed-OS leakage smoke test has documented evidence or explicit blocker; repeat per supported distro in P4. No claim of universal non-leakage.
 - Every experiment has a dated report. No product Rust code is needed to pass P1; P2 may begin only after recording blockers and gate disposition.
 
 ## 14. P2–P8 implementation tickets
@@ -840,7 +842,7 @@ Sources below are human-readable upstream links, not chat-specific citations. So
 
 1. Create repository with the two current documents and archived research. Add ADR-001 through ADR-015 records as decisions are elaborated. P1 files only, no product crates yet.
 2. Set up disposable Debian build VM and QEMU/OVMF USB/target fixtures; record exact versions and upstream artifact hashes.
-3. Run P1-01 through P1-10 progressively, prioritizing strict Secure Boot, no internal writes, boot provenance and safe remount. Record results and decide whether Ventoy/Debian assumptions hold.
+3. Run P1-01 through P1-11 progressively, prioritizing strict Secure Boot, no internal writes, boot provenance and safe remount. Record results and decide whether Ventoy/Debian assumptions hold.
 4. Once P1 gate is satisfied, initialize Rust workspace and implement P2 status/identity/safety first. Only after P2 passes, add download/verification and hand-off in P3/P4.
 
 **Not established yet:** actual boot success of custom live image, live OS activation settings for exact package snapshot, normal/RAM requirements, verified boot-medium discovery across RAM mode, safe remount and flush semantics, strict Secure Boot on all target paths, one-shot default restoration, distro install results, licensing/blob audit, exact Rust dependencies, signing implementation and Android raw image compatibility. No QEMU, physical hardware, code implementation, repository changes or benchmark runs were performed while drafting this blueprint.
