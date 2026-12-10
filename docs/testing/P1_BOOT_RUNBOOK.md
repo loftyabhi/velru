@@ -1,6 +1,6 @@
 # P1-01–P1-04 boot runbook
 
-Status: **not executed**. Developer tooling/configuration only; no product code.
+Status: Ventoy and Debian boot cases are pending. The [host USB boot check](../experiments/2026-12-11-uefi-usb.md) passed. Developer tooling/configuration only; no product code.
 Use Linux Mint or another Ubuntu/Debian-family host. All disks in this runbook are disposable files. Do not pass a physical disk, physical USB, host directory containing sensitive data, or host EFI variables to the guest. Do not run QEMU as root.
 
 ## 0. Host setup
@@ -16,6 +16,16 @@ find /usr/share/OVMF -maxdepth 1 -type f -o -type l
 ```
 
 If KVM is unavailable or access is denied, inspect CPU virtualization support and host permissions. Use TCG for initial smoke testing if necessary; do not mix TCG and KVM benchmark results. Record host OS, CPU, RAM and tool versions. Create a fresh scratch directory outside the repository, with enough real free space for images and installation targets. Do not reuse existing disk image names.
+
+### Test the host before downloading images
+
+From the repository root, run the following on a host with the Ubuntu/Mint 4 MiB OVMF firmware pair. The check also uses the `grub-efi-amd64-bin`, `grub-common` and `mtools` packages.
+
+```bash
+bash tools/p1/uefi-smoke.sh
+```
+
+The script builds a small EFI program, boots it over virtual USB using TCG and checks for its serial marker after guest shutdown. The printed scratch directory contains the fixture, input hashes and serial log. Remove that directory when finished. Continue below to test Ventoy and Debian.
 
 ## 1. Acquire and verify inputs
 
@@ -36,18 +46,7 @@ Create a new image file in the scratch directory:
 qemu-img create -f raw velru-usb.raw 32G
 ```
 
-Provision it **inside a disposable Linux VM** with the raw file attached as a USB storage device. A verified Linux live DVD/ISO can boot the provisioning VM. Transfer the verified Ventoy archive and ISO via network or a dedicated read-only staging medium; reverify in guest. No other writable devices should be present. Use read-only inventory (`lsblk -o NAME,TYPE,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINTS`) to identify the guest's 32 GB virtual USB. Follow [Ventoy's official install procedure](https://www.ventoy.net/en/doc_start.html) against only that confirmed guest disk. Stop on any ambiguity; do not copy a guessed /dev/sdX command onto the host. Select Secure Boot support when provisioning and check the actual installed version. Copy the signed live ISO onto the data partition as /bootable/velru-launcher.iso for the control test (note it is the upstream control, not a Velru build). Write /ventoy/ventoy.json:
-
-```json
-{
-  "control": [
-    {"VTOY_DEFAULT_SEARCH_ROOT": "/bootable"},
-    {"VTOY_SECURE_BOOT_POLICY": "1"},
-    {"VTOY_WIN11_BYPASS_CHECK": "0"},
-    {"VTOY_WIN11_BYPASS_NRO": "0"}
-  ]
-}
-```
+Provision it **inside a disposable Linux VM** with the raw file attached as a USB storage device. A verified Linux live DVD/ISO can boot the provisioning VM. Transfer the verified Ventoy archive and ISO via network or a dedicated read-only staging medium; reverify in guest. No other writable devices should be present. Use read-only inventory (`lsblk -o NAME,TYPE,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINTS`) to identify the guest's 32 GB virtual USB. Follow [Ventoy's official install procedure](https://www.ventoy.net/en/doc_start.html) against only that confirmed guest disk. Stop on any ambiguity; do not copy a guessed /dev/sdX command onto the host. Select Secure Boot support when provisioning and check the actual installed version. Copy the signed live ISO onto the data partition as /bootable/velru-launcher.iso for the control test (note it is the upstream control, not a Velru build). Copy the repository’s [Ventoy configuration](../../live/ventoy/ventoy.json) to `/ventoy/ventoy.json` on the virtual USB data partition.
 
 Flush and cleanly shut down the provisioning VM; preserve a clean image snapshot. Do not simultaneously attach the same writable backing file to two VMs. Use separate working copies for each test.
 

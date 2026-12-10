@@ -1,0 +1,8 @@
+{
+  "control": [
+    {"VTOY_DEFAULT_SEARCH_ROOT": "/bootable"},
+    {"VTOY_SECURE_BOOT_POLICY": "1"},
+    {"VTOY_WIN11_BYPASS_CHECK": "0"},
+    {"VTOY_WIN11_BYPASS_NRO": "0"}
+  ]
+}

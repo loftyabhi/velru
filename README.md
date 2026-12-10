@@ -18,6 +18,6 @@ The initial MVP targets Linux on x86-64. It uses upstream Ventoy and Debian Live
 
 ## Development status
 
-P1 is next: configuration and testing with QEMU/OVMF, Ventoy and Debian Live. No product code, supported-release list or successful tests are claimed. The proposed CLI is `velru`; it is not yet available.
+P1 boot validation is underway. QEMU/OVMF booted a locally built EFI fixture from a virtual USB. To reproduce it, run `bash tools/p1/uefi-smoke.sh`. The [boot runbook](docs/testing/P1_BOOT_RUNBOOK.md) covers the pending Ventoy and Debian Live tests. The proposed CLI is `velru`; it is not yet available.
 
 Licence plan: GPL-3.0-only for project code, pending component audit. Third-party components retain applicable licences. Trademark and external namespace availability remain pending.
