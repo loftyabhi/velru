@@ -29,6 +29,14 @@ The script builds a small EFI program, boots it over virtual USB using TCG and c
 
 ## 1. Acquire and verify inputs
 
+From the checkout on a networked Mint host with Bash, curl and GnuPG:
+
+```bash
+bash tools/p1/fetch-media.sh
+```
+
+The helper uses Debian Live 13.6.0 amd64 standard as the pinned upstream control and Ventoy 1.1.19. It saves verified media, Debian’s signed SHA512 manifest, signature status and the scoped public keyring in `~/Downloads/velru-p1/`. An optional directory argument changes that location. It checks existing media again and exits on a mismatch. The expected Debian signing key fingerprints come from [Debian CD verification](https://www.debian.org/CD/verify). The Ventoy digest comes from its release below.
+
 - [Ventoy 1.1.19 release](https://github.com/ventoy/Ventoy/releases/tag/v1.1.19). Download the Linux archive and verify its published digest before extraction:
 
 ```bash
