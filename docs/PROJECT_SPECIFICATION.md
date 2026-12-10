@@ -96,7 +96,7 @@ Offline boot of cached images is a basic consequence of the USB library, not a f
 | S-08 | Maintain source USB availability while installer needs it. Warn users before removing it, and explain when to remove USB or select internal boot. |
 | S-09 | No arbitrary commands from catalogue, URLs or GUI. Use structured typed requests and narrow privileges in release builds. |
 | S-10 | No automatic execution of downloaded images, code or untrusted catalogue entries while launcher runs. |
-| S-11 | No sensitive telemetry by default. Redact credentials and identifiers from shared logs. |
+| S-11 | No sensitive telemetry by default. Redact credentials and identifiers from shared logs. Optional, opt-in aggregate telemetry is a proposal only; see [telemetry proposal](research/TELEMETRY_PROPOSAL.md). No mandatory service or telemetry traffic without consent. |
 | S-12 | Document evidence for each accepted experiment, version, dependency and decision. No invented test results. |
 
 The guarantee ends when the official installer takes control. Firmware and installers may change boot variables and disks. The launcher cannot enforce policy on independently booted software. Read-only live media does not make its backing USB immutable.
@@ -210,7 +210,7 @@ Rust build scripts or shell developer tooling may build ISOs and launch VMs; the
 | P4 | Rust boot coordinator and installer flow | Manual hand-off and completed install for one exact release; expand to Mint/Ubuntu/Fedora after evidence; visible recovery path. |
 | P5 | Fault injection, benchmarks and release-blocker validation | Rust test harness plus QEMU and physical smoke tests; risks closed or compatibility scoped honestly. |
 | P6 | Production hardening of same Rust core | Narrow privileged boundary, hardened paths, errors, logs, dependency audit; CLI stable. No rewrite. |
-| P7 | Rust + Slint GUI, signed catalogue and accessibility | GUI consumes same core; satisfy [UI-01–12](../design/UI_REQUIREMENTS.md), renderer/fallback and benchmark gate in ADR-016; signed updates tested, usable offline/low RAM behavior. |
+| P7 | Rust + Slint GUI (including native terminal), signed catalogue and accessibility | GUI consumes same core; satisfy [UI-01–13](../design/UI_REQUIREMENTS.md), renderer/fallback and benchmark gate in ADR-016; signed updates tested, usable offline/low RAM behavior. |
 | P8 | Packaging, licensing, provisioning, documentation and release | Audit/SBOM/source compliance, physical tests, verified artifacts and user instructions. |
 
 Release blockers: (1) reliable same-USB read/write; (2) strict Secure Boot compatibility; (3) safe hand-off and no uncontrolled boot loop (manual guided selection acceptable); (4) interrupted writes and USB state recovery; (5) trusted catalogue and boot-component supply chain. Internal disk protection is independently mandatory in every phase.
