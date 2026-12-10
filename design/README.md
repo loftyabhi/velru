@@ -15,7 +15,7 @@ The production GUI will be Rust + Slint, not HTML/JS. This directory is a visual
 - Catalogue row, recommendation panel, metadata/details, semantic status chip, USB fit.
 - Library job row, progress indicator, verification evidence, pause/resume/retry/cancel.
 - Warning/error panel, confirmation dialog, hand-off steps, recovery and redacted diagnostics.
-- Settings: custom import in Advanced mode, theme, language and keyboard. Preview scenarios are demo-only.
+- Terminal: native Debian Bash/TTY entry; preview is illustrative, no command execution. Settings: custom import in Advanced mode, theme, language and keyboard. Preview scenarios are demo-only.
 - Keyboard focus: visible outline, logical order, restore after modal dismissal, no color-only meanings. Respect font scaling; no inaccessible buttons on narrow screens.
 
 Semantic tokens in tokens.json are extracted from the v2 demo. Spacing and component sizes should be adapted and tested in Slint; avoid pixel-identical assumptions. No gradients, heavy animation, browser runtime or remote asset downloads.

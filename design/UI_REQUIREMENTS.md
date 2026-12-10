@@ -11,7 +11,7 @@ Status: v2 design baseline for P7; native acceptance pending. This does not alte
 | UI-01 | First-run setup | Language and keyboard selection with typing test precede network credentials; then Ethernet/Wi-Fi/offline choice, then Smart/Advanced selection. Back and continue work by keyboard. |
 | UI-02 | Persistent system status | Network, USB free space and Secure Boot state (enabled, disabled, unknown) remain visible on every screen. Do not fabricate values or imply disk safety without evidence. |
 | UI-03 | Mode distinction | Smart recommends only verified, tested compatible entries based on actual hardware and policy; insufficient storage is clearly indicated. Advanced exposes all entries and evidence, including custom import. Unknown is never treated as supported. |
-| UI-04 | Navigation | Catalogue, Library, Network, Diagnostics, Settings. One combined Library for active, paused, failed and ready jobs; no duplicate Advanced sidebar label. |
+| UI-04 | Navigation | Catalogue, Library, Network, Diagnostics, Terminal, Settings. One combined Library for active, paused, failed and ready jobs; no duplicate Advanced sidebar label. |
 | UI-05 | Catalogue | Exact release, edition, architecture, publisher verification status and USB-fit indicator. Distinguish verified metadata from verified downloaded bytes. Show blocking reasons and provide details. |
 | UI-06 | Download and verification | Show bytes, percentage, speed and ETA only when measurable. Expose pause/resume, retry and cancel with explicit partial-file retention/discard. Separate transfer, integrity and authenticity states. Show evidence (digest, signer fingerprint and source); never override mismatch. |
 | UI-07 | Secure Boot policy | Unknown enforcement blocks managed hand-off until resolved; enabled enforcement blocks incompatible or unknown boot paths. Custom trust acknowledgement does not override this or hash mismatch. Never alter firmware, enrollment or strict policy automatically. |
@@ -20,6 +20,8 @@ Status: v2 design baseline for P7; native acceptance pending. This does not alte
 | UI-10 | Custom import | Advanced only; explicit trust warning, direct HTTPS URL or local USB file, optional checksum, distinguish integrity/authenticity. No automatic boot of custom images. |
 | UI-11 | Diagnostics and privacy | Show actual boot mode, Secure Boot, disk-protection checks and USB provenance including unknowns; copy redacted report omitting serials, SSIDs, credentials and sensitive paths. |
 | UI-12 | Accessibility and display | All controls keyboard-operable; logical tab order, visible focus, clear labels, no color-only statuses. Validate light/dark at 1024×768 and 1366×768 with no horizontal scrolling or inaccessible actions. Scroll content when needed; status remains visible. |
+
+| UI-13 | Native terminal | Launch a genuine Debian Bash session via a tested virtual console or native terminal fallback. Default unprivileged, no sudo/raw internal-disk access or arbitrary privileged helper requests; preserve disk safety, return to GUI, and verify transfer continuity. No terminal input/output telemetry. |
 
 ## Design refinements before GUI release
 

@@ -593,7 +593,7 @@ Codes are proposed domain errors; exact enum and machine-readable schema are P2/
 
 Rust + Slint native graphical interface, independent core. [ADR-016](adr/ADR-016-gui-stack.md) selects the framework and defines the renderer and resource gates. Prefer LinuxKMS/software with libseat/libinput; test Winit/software fallback, CPU Skia for script coverage if needed, and CLI recovery. Direct KMS is experimental; software rendering still needs display support. No browser runtime, GUI-as-root or web frontend in production.
 
-[Design v2](../design/README.md) and [UI-01–12](../design/UI_REQUIREMENTS.md) are the visual and interaction baseline. First-run language/keyboard/network/mode; Catalogue, unified Library, Network, Diagnostics, Settings; distinct Smart/Advanced behavior; explicit trust evidence, capacity, download/verification stages, hand-off and recovery. Persistent status, contrast, keyboard-only flow and low-resolution tests mandatory. Demo HTML/CSS/JS is excluded from live runtime. The older conceptual flow and screen inventory below are superseded where inconsistent with UI-01–12. No native GUI code before P7.
+[Design v2](../design/README.md) and [UI-01–13](../design/UI_REQUIREMENTS.md) are the visual and interaction baseline. First-run language/keyboard/network/mode; Catalogue, unified Library, Network, Diagnostics, Terminal, Settings; distinct Smart/Advanced behavior; explicit trust evidence, capacity, download/verification stages, hand-off and recovery. Persistent status, contrast, keyboard-only flow and low-resolution tests mandatory. Demo HTML/CSS/JS is excluded from live runtime. The older conceptual flow and screen inventory below are superseded where inconsistent with UI-01–13. No native GUI code before P7.
 
 ```mermaid
 flowchart LR
@@ -624,6 +624,12 @@ flowchart LR
 | Recovery | Job state, config restore when safe, redacted diagnostics |
 
 Design the interface after core operations are measured. Smart mode hides risky or untested options rather than hiding warnings. Neither mode can partition internal disks. No promise of one-click unattended installation.
+
+### 11.1 Native system terminal (P7)
+
+Expose a Terminal entry in both modes, opening a real Debian GNU Bash session under an unprivileged live user. Prefer a separate Linux VT/getty with a controlled local session and tested keyboard/return shortcut; Winit fallback may use a lightweight native terminal emulator. Do not implement a shell or browser terminal. No passwordless sudo, privileged group membership (including raw disk access), arbitrary helper commands or unrestricted root login. Validate device ACLs, mounts, polkit and helper authentication; use distinct principal/permissions so terminal access cannot invoke sensitive operations without policy checks. The user can run ordinary Linux commands and read-only Velru diagnostics; official installer remains independent. Never capture or transmit terminal commands, history or output. Test VT handover, display/input restoration, return path, concurrent downloads, GUI crash fallback, keyboard layout and disk protection with disposable fixtures. Any future privileged recovery shell requires separate ADR, warning and explicit safety boundary. Terminal preview is design-only.
+
+Optional telemetry is separately proposed in [research/TELEMETRY_PROPOSAL.md](research/TELEMETRY_PROPOSAL.md); not implemented or a runtime dependency.
 
 ## 12. Privilege separation and security hardening (P6)
 
@@ -725,7 +731,7 @@ Some commands may not exist in the minimal image, and `mokutil` applies to UEFI 
 | P6-01 | Privileged helper and hardening | Non-root frontend, narrow typed requests, path and identity checks on both sides |
 | P6-02 | Dependency and security review | Audit lockfile, licences, resource limits, failure handling, logs |
 | P7-01 | Signed static catalogue client/pipeline | Reviewed signing, expiry/rollback/key rotation, offline cache, negative tests |
-| P7-02 | Rust + Slint UI integration | Same core commands/events, no direct disk access; UI-01–12 and ADR-016 renderer/resource/accessibility gates, including fallback |
+| P7-02 | Rust + Slint UI integration | Same core commands/events, no direct disk access; UI-01–13 and ADR-016 renderer/resource/accessibility gates, including fallback |
 | P8-01 | Packaging and licence audit | Pinned source/artifacts, notices, SBOM, bundle source obligations and signed releases |
 | P8-02 | USB creation and user docs | Safe PC provisioning path; Android raw image/expansion experiment optional until verified |
 | P8-03 | Release gate | Release-blocking risks and scope checked, explicit limitations published |
