@@ -50,10 +50,10 @@ def hmp(command):
 
 def key(name):
     hmp(f"sendkey {name} 35")
-    time.sleep(.07)
+    time.sleep(.15)
 
 def write_line(line):
-    symbols = {" ": "spc", "/": "slash", "-": "minus", ".": "dot"}
+    symbols = {" ": "spc", "/": "slash", "-": "minus", ".": "dot", "'": "apostrophe", ";": "semicolon"}
     for char in line:
         key(symbols.get(char, "shift-" + char.lower() if char.isupper() else char))
     key("ret")
@@ -103,10 +103,10 @@ try:
             time.sleep(2)
             write_line("live")
         elif "@" in state or "$" in state or attempts >= 3:
-            for line in ("sudo -n mkdir -p /mnt/p1", "sudo -n mount -o ro /dev/disk/by-label/P1PROOF /mnt/p1",
-                         "sudo -n sh /mnt/p1/proof.sh"):
-                write_line(line)
-                time.sleep(.5)
+            # Submit one complete command. sudo may read the terminal while a
+            # previous command is still running, consuming the following keys.
+            key("ctrl-u")
+            write_line("sudo -n sh -c 'mount -r -L P1PROOF /mnt; sh /mnt/proof.sh'")
         attempts += 1
         if attempts == 3:
             key("ctrl-alt-f1")
