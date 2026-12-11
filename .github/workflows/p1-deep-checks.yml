@@ -19,7 +19,7 @@ permissions:
   actions: read
 jobs:
   build-launcher:
-    if: (github.event_name == 'push' && (contains(toJSON(github.event.head_commit.modified), 'live/') || contains(toJSON(github.event.head_commit.added), 'live/'))) || (github.event_name == 'workflow_dispatch' && inputs.build_run == '')
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.build_run == '')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
@@ -86,7 +86,7 @@ jobs:
           persist-credentials: false
       - name: Install VM tools
         run: |
-          sudo apt-get update -qq
+          sudo apt-get update -qq || (sleep 5 && sudo apt-get update -qq)
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs e2fsprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk gdisk xz-utils
       - name: Obtain launcher ISO artifact
         id: iso
