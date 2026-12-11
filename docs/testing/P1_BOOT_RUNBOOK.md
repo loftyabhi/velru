@@ -1,6 +1,6 @@
 # P1-01–P1-04 boot runbook
 
-Status: P1-01 and P1-02 passed in disposable CI VMs (see [P1 tracker](P1.md)); P1-03 and P1-04 are pending. The [host USB boot check](../experiments/2026-12-11-uefi-usb.md) passed. Developer tooling/configuration only; no product code.
+Status: P1-01 through P1-04 passed in disposable CI VMs (see [P1 tracker](P1.md)); P1-05 through P1-11 remain pending. The [host USB boot check](../experiments/2026-12-11-uefi-usb.md) passed. Developer tooling/configuration only; no product code.
 Use Linux Mint or another Ubuntu/Debian-family host. All disks in this runbook are disposable files. Do not pass a physical disk, physical USB, host directory containing sensitive data, or host EFI variables to the guest. Do not run QEMU as root.
 
 ## 0. Host setup

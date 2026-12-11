@@ -1,0 +1,23 @@
+# EXP-20261211-03: P1-03 strict Secure Boot negative control
+
+- **Phase / requirement / ADR:** P1 (`P1-03`, S-06, ADR-006)
+- **Hypothesis:** An intentionally unsigned harmless EFI ISO fixture boots via Ventoy when Secure Boot is disabled (`baseline`), and is explicitly rejected via the Ventoy boot path without executing when Secure Boot enforcement is enabled (`secure`) with `VTOY_SECURE_BOOT_POLICY=1`.
+- **Environment:**
+  - Runner: GitHub Actions `ubuntu-24.04` (`tcg`, 2 vCPU, 4096 MiB RAM, `-nic none`)
+  - Machine & firmware: `qemu-system-x86_64 -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on`, `OVMF_CODE_4M.secboot.fd`, per-test `vars.fd` (`OVMF_VARS_4M.fd` for `baseline`; `OVMF_VARS_4M.ms.fd` + Ventoy MOK `ENROLL_THIS_KEY_IN_MOKMANAGER.cer` SHA-256 `8072e285ed57ffd63421beb52d5c27cb5ad70a8d7377b67b358f816f97012e27` via `virt-fw-vars` for `secure`)
+  - Ventoy: `1.1.19` (`ventoy-1.1.19-linux.tar.gz`, SHA-256 `7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9`), `live/ventoy/ventoy.json` (`VTOY_SECURE_BOOT_POLICY=1`)
+  - Unsigned fixture builder: [`tools/p1/build-unsigned-iso.sh`](../../tools/p1/build-unsigned-iso.sh) (`grub-mkstandalone -O x86_64-efi` + `mformat` + `genisoimage`, no EFI signature)
+- **Setup and reproducible steps:**
+  - Workflow: [`.github/workflows/p1-boot-control.yml`](../../.github/workflows/p1-boot-control.yml) at commit `dfcf16b` on `p1/p1-03-04-boot`
+  - Test runner: [`tools/p1/boot-control.py`](../../tools/p1/boot-control.py) with `case=unsigned-efi` (`baseline` and `--secure`)
+  - Local host sanity check (Linux Mint 22.3, KVM): verified the generated `unsigned-efi.iso` boots in OVMF (`OVMF_CODE_4M.fd`) to `VELRU_UNSIGNED_EFI_STARTED` and is denied (`Access Denied`) under `OVMF_CODE_4M.secboot.fd` + `OVMF_VARS_4M.ms.fd`.
+- **Expected result / pass criteria:**
+  - `baseline`: Ventoy boots the unsigned ISO and prints `VELRU_UNSIGNED_EFI_STARTED` to serial.
+  - `secure`: `VELRU_UNSIGNED_EFI_STARTED` never appears on serial, and an explicit Secure Boot / Ventoy security rejection is captured.
+- **Actual result / measurements:**
+  - In [run `48792239608`](https://github.com/loftyabhi/velru/actions/runs/48792239608) (`dfcf16b`), both [`boot (unsigned-efi, baseline)`](https://github.com/loftyabhi/velru/actions/runs/48792239608/job/150008065278) and [`boot (unsigned-efi, secure)`](https://github.com/loftyabhi/velru/actions/runs/48792239608/job/150008065532) completed with `success`.
+  - Earlier diagnostic [run `48791268312`](https://github.com/loftyabhi/velru/actions/runs/48791268312) (`e2bb60f`) captured Ventoy's serial output during `boot (unsigned-efi, secure)`: `Ventoy Security Boot Violation` for `\EFI\BOOT\BOOTx64.EFI`, `bootx64.efi`, `\efi\boot\bootx64.efi`, and `BOOTX64.EFI`, followed by `No bootfile found for UEFI!`, confirming Ventoy's strict policy enforced signature verification rather than bypassing it.
+- **Evidence and artifact hashes:** [Run `48792239608`](https://github.com/loftyabhi/velru/actions/runs/48792239608) (`p1-baseline-unsigned-efi-evidence`, `p1-secure-unsigned-efi-evidence`).
+- **Safety observations:** Disposable virtual USB only (`snapshot=on`), `-nic none`, no physical host disks attached, no unsigned keys enrolled.
+- **Outcome:** Pass
+- **Limitations and follow-up:** Virtual OVMF only; physical UEFI firmware variations across vendor implementations remain to be tested in P5/P8.
