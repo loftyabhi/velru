@@ -11,7 +11,7 @@ on:
         required: true
         default: '0724e32d37061a20d330cbb08c0a17ba1d46efe812693ead6764fd6ba691dcd4'
   push:
-    branches: [p1/boot-control]
+    branches: [p1/secure-boot]
     paths:
       - .github/workflows/p1-boot-control.yml
       - tools/p1/boot-control.py
@@ -28,6 +28,7 @@ jobs:
       fail-fast: false
       matrix:
         image: [debian, custom]
+        profile: [baseline, secure]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,7 +36,7 @@ jobs:
       - name: Install VM tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs genisoimage python3-virt-firmware mtools tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
       - name: Obtain and verify inputs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -62,16 +63,27 @@ jobs:
           cd "$RUNNER_TEMP/boot"
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
           genisoimage -quiet -R -V P1PROOF -o proof.iso -graft-points "proof.sh=$GITHUB_WORKSPACE/tools/p1/guest-boot-proof.sh"
+      - name: Prepare Ventoy enrollment for the disposable VM
+        if: matrix.profile == 'secure'
+        run: |
+          cd "$RUNNER_TEMP/boot"
+          tar -xOzf ventoy.tar.gz ./ventoy-1.1.19/ventoy/ventoy.disk.img.xz | xz -dc > ventoy-efi.img
+          mcopy -i ventoy-efi.img ::/ENROLL_THIS_KEY_IN_MOKMANAGER.cer ventoy-mok.der
+          echo '8072e285ed57ffd63421beb52d5c27cb5ad70a8d7377b67b358f816f97012e27  ventoy-mok.der' | sha256sum -c -
+          openssl x509 -inform der -in ventoy-mok.der -out ventoy-mok.pem
       - name: Boot through Ventoy and inspect guest state
         env:
+          PROFILE: ${{ matrix.profile }}
           CASE: ${{ matrix.image }}
         run: |
           cd "$RUNNER_TEMP/boot"
-          python3 "$GITHUB_WORKSPACE/tools/p1/boot-control.py" "$PWD/stick.raw" "$PWD/proof.iso" "$CASE"
+          flags=()
+          if [[ $PROFILE == secure ]]; then flags+=(--secure); fi
+          python3 "$GITHUB_WORKSPACE/tools/p1/boot-control.py" "$PWD/stick.raw" "$PWD/proof.iso" "$CASE" "${flags[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: p1-01-${{ matrix.image }}-evidence
+          name: p1-${{ matrix.profile }}-${{ matrix.image }}-evidence
           path: |
             ${{ runner.temp }}/boot/*.ppm
             ${{ runner.temp }}/boot/serial.log
