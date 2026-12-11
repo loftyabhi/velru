@@ -165,19 +165,32 @@ try:
     if args.toram and not toram_selected:
         raise RuntimeError("Did not observe GRUB toram menu entry on screen")
 
-    deadline = time.monotonic() + 360
+    deadline = time.monotonic() + (480 if args.toram else 360)
     attempts = 0
     verified = False
+    err_msg = None
     while time.monotonic() < deadline:
         data = serial_text()
         lines = data.splitlines()
         if "VELRU_DEEP_OK" in lines:
-            print(data[data.index("VELRU_DEEP_BEGIN"):], flush=True)
-            print(f"{time.monotonic()-started:.1f}s deep proof verified", flush=True)
+            proof_out = data[data.index("VELRU_DEEP_BEGIN"):]
+            print(proof_out, flush=True)
+            elapsed = time.monotonic() - started
+            print(f"{elapsed:.1f}s deep proof verified", flush=True)
+            summary_keys = (
+                "VELRU_DEEP_BEGIN", "BOOT_IMAGE=", "MemTotal:", "MemAvailable:",
+                "TORAM_MEDIUM_FSTYPE=", "IDENTIFIED_USB_DISK=", "DISK_SAFETY_CLEAN=",
+                "REMOUNT_DEVICE=", "ISO_SHA256_ON_USB=", "REMOUNT_WRITE_OK=",
+                "REMOUNT_REBOOT_VERIFIED=", "NETWORK_HTTPS_OK=",
+            )
+            highlights = [l.strip() for l in proof_out.splitlines() if any(l.strip().startswith(k) for k in summary_keys)]
+            print("::notice::" + f"{elapsed:.1f}s | " + " | ".join(highlights[:10]), flush=True)
             verified = True
             break
         if any(line.startswith("VELRU_DEEP_FAIL") for line in lines):
-            raise RuntimeError("Guest proof script failed: " + next(l for l in lines if l.startswith("VELRU_DEEP_FAIL")))
+            fail_line = next(l for l in lines if l.startswith("VELRU_DEEP_FAIL"))
+            err_msg = f"Guest proof script failed: {fail_line}"
+            raise RuntimeError(err_msg)
         if "VELRU_DEEP_BEGIN" in data:
             time.sleep(1)
             continue
@@ -203,16 +216,22 @@ try:
         time.sleep(5)
 
     if not verified:
-        raise RuntimeError("Guest did not return VELRU_DEEP_OK")
+        err_msg = "Guest did not return VELRU_DEEP_OK"
+        raise RuntimeError(err_msg)
 
     if args.wait_poweroff:
         rc = vm.wait(timeout=120)
         if rc != 0:
-            raise RuntimeError(f"QEMU exited with status {rc} instead of clean poweroff")
+            err_msg = f"QEMU exited with status {rc} instead of clean poweroff"
+            raise RuntimeError(err_msg)
         print("Clean guest poweroff confirmed (rc=0)", flush=True)
+except Exception as exc:
+    tail_ser = serial_text()[-1200:].replace("\r", "").replace("\n", " | ")
+    print(f"::error::{exc} || serial_tail: {tail_ser}", flush=True)
+    raise
 finally:
     if serial.exists():
-        print(serial.read_text(errors="replace")[-6000:], flush=True)
+        print(serial.read_text(errors="replace")[-8000:], flush=True)
     sock.close()
     if vm.poll() is None:
         vm.terminate()

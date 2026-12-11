@@ -43,6 +43,8 @@ fi
 
 if [ "${EXPECT_TORAM:-0}" = 1 ]; then
     grep -qw 'toram' /proc/cmdline
+    findmnt -R /run/live || true
+    df -h /run/live/medium || true
     med_fstype=$(findmnt -n -o FSTYPE /run/live/medium)
     echo "TORAM_MEDIUM_FSTYPE=${med_fstype}"
     case "$med_fstype" in
