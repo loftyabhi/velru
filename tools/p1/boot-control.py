@@ -11,12 +11,18 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("image", type=Path)
 parser.add_argument("proof_cd", type=Path)
 parser.add_argument("case", choices=("debian", "custom"))
+parser.add_argument("--secure", action="store_true", help="Use the enrolled P1 Secure Boot profile")
 args = parser.parse_args()
 firmware = Path("/usr/share/OVMF")
 serial = Path("serial.log")
 monitor = Path("monitor.sock")
 screen = Path("screen.ppm")
-shutil.copyfile(firmware / "OVMF_VARS_4M.fd", "vars.fd")
+if args.secure:
+    subprocess.run(["virt-fw-vars", "--input", str(firmware / "OVMF_VARS_4M.ms.fd"),
+                    "--add-mok", "605dab50-e046-4300-abb6-3dd810dd8b23",
+                    "ventoy-mok.pem", "--output", "vars.fd"], check=True)
+else:
+    shutil.copyfile(firmware / "OVMF_VARS_4M.fd", "vars.fd")
 accel = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
 print(f"Booting {args.case} with {accel}", flush=True)
 started = time.monotonic()
@@ -60,8 +66,11 @@ def write_line(line):
 
 def capture():
     hmp(f"screendump {screen}")
-    return subprocess.check_output(["tesseract", str(screen), "stdout", "--psm", "11"],
+    state = subprocess.check_output(["tesseract", str(screen), "stdout", "--psm", "11"],
                                    stderr=subprocess.DEVNULL, text=True).lower()
+    if args.secure and any(msg in state for msg in ("security violation", "verification failed", "sbat self-check failed", "perform mok management")):
+        raise RuntimeError("Secure Boot stopped the boot: " + state.strip())
+    return state
 
 try:
     for _ in range(100):
@@ -92,7 +101,7 @@ try:
     attempts = 0
     while time.monotonic() < deadline:
         data = serial.read_text(errors="replace")
-        if marker in data.splitlines():
+        if marker in data.splitlines() and f"UEFI SecureBoot={int(args.secure)}" in data.splitlines():
             print(data[data.index("VELRU_PROOF_BEGIN"):], flush=True)
             print(f"{time.monotonic()-started:.1f}s verified", flush=True)
             break
