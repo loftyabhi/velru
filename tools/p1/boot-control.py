@@ -21,10 +21,11 @@ accel = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
 print(f"Booting {args.case} with {accel}", flush=True)
 started = time.monotonic()
 vm = subprocess.Popen([
-    "qemu-system-x86_64", "-machine", "q35", "-accel", accel, "-m", "4096",
+    "qemu-system-x86_64", "-machine", "q35,smm=on", "-global", "driver=cfi.pflash01,property=secure,value=on",
+    "-accel", accel, "-m", "4096",
     "-smp", "2", "-nic", "none", "-display", "none", "-no-reboot",
     "-monitor", f"unix:{monitor},server=on,wait=off", "-serial", f"file:{serial}",
-    "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={firmware}/OVMF_CODE_4M.fd",
+    "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={firmware}/OVMF_CODE_4M.secboot.fd",
     "-drive", "if=pflash,unit=1,format=raw,file=vars.fd",
     "-device", "qemu-xhci,id=xhci",
     "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={args.image}",
@@ -101,7 +102,6 @@ try:
             write_line("user")
             time.sleep(2)
             write_line("live")
-
         elif "@" in state or "$" in state or attempts >= 3:
             for line in ("sudo -n mkdir -p /mnt/p1", "sudo -n mount -o ro /dev/disk/by-label/P1PROOF /mnt/p1",
                          "sudo -n sh /mnt/p1/proof.sh"):
