@@ -151,11 +151,8 @@ try:
             if not toram_selected and ("toram" in state or "ram mode" in state) and not in_ventoy:
                 shutil.copyfile(screen, "grub-toram.ppm")
                 toram_ocr = last_menu_ocr
-                key("down")
+                key("r")
                 time.sleep(0.5)
-                after_down = capture().strip().replace("\n", " ")[-160:]
-                toram_ocr += f" || after_down={after_down}"
-                key("ret")
                 toram_selected = True
                 break
             if index <= 2 or in_ventoy:

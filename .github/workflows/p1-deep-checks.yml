@@ -71,7 +71,15 @@ jobs:
       fail-fast: false
       matrix:
         case_mode:
+          - p1-05-normal-2g
+          - p1-05-normal-4g
+          - p1-05-normal-8g
+          - p1-05-toram-2g
           - p1-05-toram-4g
+          - p1-05-toram-8g
+          - p1-06-disk-safety
+          - p1-08-remount
+          - p1-09-network
     steps:
       - uses: actions/checkout@v4
         with:
