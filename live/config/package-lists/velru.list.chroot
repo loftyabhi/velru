@@ -19,5 +19,6 @@ kmod
 util-linux
 udev
 dmsetup
+exfatprogs
 mokutil
 gpgv

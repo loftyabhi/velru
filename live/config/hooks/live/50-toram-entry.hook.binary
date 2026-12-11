@@ -1,0 +1,94 @@
+#!/bin/sh
+# Add an explicit Copy-to-RAM (toram) boot entry alongside the normal entry.
+set -eu
+
+patch_grub_cfg() {
+    cfg="$1"
+    awk '
+    BEGIN { in_entry = 0; captured = 0; inserted = 0; block = "" }
+    /^[[:space:]]*menuentry[[:space:]]/ && !captured {
+        in_entry = 1
+        block = $0 "\n"
+        next
+    }
+    in_entry {
+        block = block $0 "\n"
+        if (/^[[:space:]]*}[[:space:]]*$/) {
+            in_entry = 0
+            captured = 1
+            toram_block = block
+            sub(/menuentry[[:space:]]+"[^"]+"/, "menuentry \"Velru P1 launcher (RAM mode - toram)\"", toram_block)
+            sub(/menuentry[[:space:]]+\x27[^\x27]+\x27/, "menuentry \"Velru P1 launcher (RAM mode - toram)\"", toram_block)
+            gsub(/[[:space:]]+nopersistence/, " nopersistence toram", toram_block)
+            if (toram_block !~ /toram/) {
+                gsub(/linux[[:space:]]+[^\n]+/, "& toram", toram_block)
+            }
+            printf "%s%s", block, toram_block
+            inserted = 1
+            next
+        }
+        next
+    }
+    { print }
+    END {
+        if (!inserted) {
+            exit 2
+        }
+    }
+    ' "$cfg" > "${cfg}.tmp"
+    mv "${cfg}.tmp" "$cfg"
+    grep -Fq 'toram' "$cfg"
+    echo "Added toram entry to $cfg"
+}
+
+patched_grub=0
+for cfg in binary/boot/grub/grub.cfg binary/boot/grub/live.cfg; do
+    if [ -f "$cfg" ] && grep -q '^[[:space:]]*menuentry[[:space:]]' "$cfg"; then
+        patch_grub_cfg "$cfg"
+        patched_grub=1
+    fi
+done
+if [ "$patched_grub" -ne 1 ]; then
+    echo "No GRUB menuentry found to clone for toram" >&2
+    exit 1
+fi
+
+live_cfg="binary/isolinux/live.cfg"
+if [ -f "$live_cfg" ]; then
+    awk '
+    BEGIN { in_label = 0; captured = 0; block = "" }
+    /^label / && !captured {
+        in_label = 1
+        block = $0 "\n"
+        next
+    }
+    in_label {
+        if (/^$/ || /^label / || /^menu /) {
+            in_label = 0
+            captured = 1
+            toram = block
+            sub(/^label [^\n]+/, "label live-toram", toram)
+            gsub(/menu label [^\n]+/, "menu label ^Velru P1 launcher (RAM mode - toram)", toram)
+            gsub(/[[:space:]]*menu default\n/, "", toram)
+            gsub(/append [^\n]+/, "& toram", toram)
+            printf "%s\n%s\n%s\n", block, toram, $0
+            next
+        }
+        block = block $0 "\n"
+        next
+    }
+    { print }
+    END {
+        if (in_label && !captured) {
+            toram = block
+            sub(/^label [^\n]+/, "label live-toram", toram)
+            gsub(/menu label [^\n]+/, "menu label ^Velru P1 launcher (RAM mode - toram)", toram)
+            gsub(/[[:space:]]*menu default\n/, "", toram)
+            gsub(/append [^\n]+/, "& toram", toram)
+            printf "%s\n%s", block, toram
+        }
+    }
+    ' "$live_cfg" > "${live_cfg}.tmp"
+    mv "${live_cfg}.tmp" "$live_cfg"
+    echo "Added toram entry to $live_cfg"
+fi

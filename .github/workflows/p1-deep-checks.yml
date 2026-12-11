@@ -1,0 +1,188 @@
+name: P1 deep validation (P1-05 to P1-09)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['p1/**']
+    paths:
+      - .github/workflows/p1-deep-checks.yml
+      - live/**
+      - tools/p1/p1-deep-probe.py
+      - tools/p1/guest-deep-proof.sh
+      - tools/p1/provision-ci.sh
+permissions:
+  contents: read
+jobs:
+  build-launcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      iso_sha256: ${{ steps.meta.outputs.iso_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build P1 launcher in Debian trixie
+        run: |
+          mkdir -p "$RUNNER_TEMP/p1-build"
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE/live:/recipe:ro" \
+            -v "$RUNNER_TEMP/p1-build:/build" \
+            -e TMPDIR=/build debian:trixie-slim bash -ec '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y live-build ca-certificates
+              bash /recipe/build-p1.sh
+              chmod a+rx /build/velru-build.*
+            '
+      - name: Record ISO digest
+        id: meta
+        run: |
+          mapfile -t sums < <(find "$RUNNER_TEMP/p1-build" -name SHA256SUMS -type f)
+          [[ ${#sums[@]} == 1 ]]
+          iso_sha256=$(awk '{print $1}' "${sums[0]}")
+          [[ $iso_sha256 =~ ^[a-f0-9]{64}$ ]]
+          echo "iso_sha256=$iso_sha256" >> "$GITHUB_OUTPUT"
+          echo "Built velru-launcher.iso SHA-256: $iso_sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velru-p1-launcher-toram
+          path: |
+            ${{ runner.temp }}/p1-build/velru-build.*/velru-launcher.iso
+            ${{ runner.temp }}/p1-build/velru-build.*/SHA256SUMS
+            ${{ runner.temp }}/p1-build/velru-build.*/build-tools.txt
+            ${{ runner.temp }}/p1-build/velru-build.*/live-image-amd64.packages
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  checks:
+    needs: build-launcher
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        case_mode:
+          - p1-05-normal-2g
+          - p1-05-normal-4g
+          - p1-05-normal-8g
+          - p1-05-toram-2g
+          - p1-05-toram-4g
+          - p1-05-toram-8g
+          - p1-06-disk-safety
+          - p1-08-remount
+          - p1-09-network
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install VM tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs e2fsprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk gdisk xz-utils
+      - uses: actions/download-artifact@v4
+        with:
+          name: velru-p1-launcher-toram
+          path: ${{ runner.temp }}/artifact
+      - name: Prepare virtual USB and case fixtures
+        env:
+          CASE_MODE: ${{ matrix.case_mode }}
+          ISO_SHA256: ${{ needs.build-launcher.outputs.iso_sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/boot"
+          cd "$RUNNER_TEMP/boot"
+          mapfile -t images < <(find "$RUNNER_TEMP/artifact" -name velru-launcher.iso -type f)
+          [[ ${#images[@]} == 1 ]]
+          mv "${images[0]}" input.iso
+          printf '%s  input.iso\n' "$ISO_SHA256" | sha256sum -c -
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 -o ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+
+          expect_toram=0
+          poweroff=0
+          if [[ $CASE_MODE == p1-05-toram-* ]]; then expect_toram=1; fi
+          if [[ $CASE_MODE == p1-06-disk-safety || $CASE_MODE == p1-08-remount ]]; then poweroff=1; fi
+
+          cat > mode.env <<EOF
+          CASE_MODE=$CASE_MODE
+          EXPECT_TORAM=$expect_toram
+          POWEROFF=$poweroff
+          EXPECTED_ISO_SHA256=$ISO_SHA256
+          EOF
+          genisoimage -quiet -R -V P1PROOF -o proof.iso -graft-points \
+            "proof.sh=$GITHUB_WORKSPACE/tools/p1/guest-deep-proof.sh" \
+            "mode.env=$PWD/mode.env"
+
+          if [[ $CASE_MODE == p1-06-disk-safety ]]; then
+            truncate -s 512M internal-gpt.raw
+            sgdisk -Z internal-gpt.raw >/dev/null
+            sgdisk -n 1:2048:+200M -t 1:8300 -n 2:0:+128M -t 2:8200 -n 3:0:+150M -t 3:0700 internal-gpt.raw >/dev/null
+            loop1=$(sudo losetup --find --show --partscan internal-gpt.raw)
+            sudo udevadm settle
+            sudo mkfs.ext4 -q -F -L persistence "${loop1}p1"
+            sudo mkswap -L SWAP_TRAP "${loop1}p2" >/dev/null
+            sudo mkfs.vfat -F 32 -n DATA_TRAP "${loop1}p3" >/dev/null
+            sudo losetup -d "$loop1"
+
+            truncate -s 256M internal-mbr.raw
+            printf 'label: dos\n,200M,L\n' | sfdisk -q internal-mbr.raw
+            loop2=$(sudo losetup --find --show --partscan internal-mbr.raw)
+            sudo udevadm settle
+            sudo mkfs.ext4 -q -F -L INTERNAL_EXT4 "${loop2}p1"
+            sudo losetup -d "$loop2"
+
+            sha256sum internal-gpt.raw internal-mbr.raw | tee internal-before.sha256
+          fi
+      - name: Run guest validation
+        env:
+          CASE_MODE: ${{ matrix.case_mode }}
+          ISO_SHA256: ${{ needs.build-launcher.outputs.iso_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP/boot"
+          flags=()
+          case "$CASE_MODE" in
+            *-2g) flags+=(--ram-mib 2048) ;;
+            *-8g) flags+=(--ram-mib 8192) ;;
+            *)    flags+=(--ram-mib 4096) ;;
+          esac
+          if [[ $CASE_MODE == p1-05-toram-* ]]; then flags+=(--toram); fi
+          if [[ $CASE_MODE == p1-06-disk-safety ]]; then
+            flags+=(--wait-poweroff --disk "sata:$PWD/internal-gpt.raw" --disk "nvme:$PWD/internal-mbr.raw")
+          fi
+          if [[ $CASE_MODE == p1-08-remount ]]; then
+            flags+=(--writable-usb --wait-poweroff)
+          fi
+          if [[ $CASE_MODE == p1-09-network ]]; then
+            flags+=(--network)
+          fi
+
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-deep-probe.py" "$PWD/stick.raw" "$PWD/proof.iso" "${flags[@]}"
+
+          if [[ $CASE_MODE == p1-06-disk-safety ]]; then
+            echo "Verifying internal fixture disks are byte-for-byte unchanged after shutdown:"
+            sha256sum -c internal-before.sha256
+          fi
+
+          if [[ $CASE_MODE == p1-08-remount ]]; then
+            echo "Rebooting modified stick.raw (read-only snapshot) to verify marker and ISO persistence:"
+            cat > mode.env <<EOF
+          CASE_MODE=p1-08-verify-reboot
+          EXPECT_TORAM=0
+          POWEROFF=0
+          EXPECTED_ISO_SHA256=$ISO_SHA256
+          EOF
+            genisoimage -quiet -R -V P1PROOF -o proof-reboot.iso -graft-points \
+              "proof.sh=$GITHUB_WORKSPACE/tools/p1/guest-deep-proof.sh" \
+              "mode.env=$PWD/mode.env"
+            rm -f serial.log monitor.sock vars.fd
+            python3 "$GITHUB_WORKSPACE/tools/p1/p1-deep-probe.py" "$PWD/stick.raw" "$PWD/proof-reboot.iso" --ram-mib 4096
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p1-deep-${{ matrix.case_mode }}-evidence
+          path: |
+            ${{ runner.temp }}/boot/*.ppm
+            ${{ runner.temp }}/boot/serial.log
+            ${{ runner.temp }}/boot/internal-before.sha256
+          if-no-files-found: ignore
+          retention-days: 7

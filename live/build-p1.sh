@@ -18,9 +18,12 @@ lb config --distribution trixie --architecture amd64 --binary-image iso-hybrid \
     --archive-areas 'main non-free-firmware' --mirror-bootstrap "$snapshot" \
     --mirror-chroot "$snapshot" --security false --updates false \
     --apt-recommends false --apt-indices false --firmware-chroot false \
-    --debian-installer none --bootappend-live 'boot=live components nopersistence noresume' \
+    --debian-installer none --bootappend-live 'boot=live components nopersistence noresume systemd.gpt_auto=0' \
     --iso-volume VELRU_P1
 cp "$source_dir/config/package-lists/velru.list.chroot" config/package-lists/
+if [ -d "$source_dir/config/hooks" ]; then
+    cp -a "$source_dir/config/hooks/." config/hooks/
+fi
 mkdir -p config/includes.chroot/etc
 echo 'Velru P1 custom launcher' > config/includes.chroot/etc/velru-build
 dpkg-query -W live-build debootstrap > build-tools.txt
