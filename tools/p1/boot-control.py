@@ -59,19 +59,8 @@ def write_line(line):
 
 def capture():
     hmp(f"screendump {screen}")
-    return subprocess.check_output(["tesseract", str(screen), "stdout", "--psm", "6"],
+    return subprocess.check_output(["tesseract", str(screen), "stdout", "--psm", "11"],
                                    stderr=subprocess.DEVNULL, text=True).lower()
-
-def wait_screen(words, name, seconds=120):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        words_seen = capture()
-        if any(word in words_seen for word in words):
-            shutil.copyfile(screen, name + ".ppm")
-            print(f"{time.monotonic()-started:.1f}s {name}: {words_seen.strip()}", flush=True)
-            return
-        time.sleep(2)
-    raise RuntimeError(f"{name} timeout. Last screen: {words_seen}")
 
 try:
     for _ in range(100):
@@ -80,19 +69,26 @@ try:
         time.sleep(.1)
     sock.connect(str(monitor))
     read_prompt()
-    wait_screen(["launcher.iso", "launcher. iso", "velru-launcher", "velru_launcher"], "ventoy")
-    key("ret")
-    wait_screen(["normal mode"], "normal-mode")
-    key("ret")
-    # Both GRUB menus boot the live entry by default. Select it if still visible.
-    try:
-        wait_screen(["live system", "live boot menu", "debian gnu/linux live", "debian live"], "live-menu", 22)
+    # The input USB contains one ISO; the other medium is a nonbootable proof CD.
+    # Synchronize with the firmware, then select the default on each menu.
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        output = serial.read_text(errors="replace") if serial.exists() else ""
+        if any("starting Boot" in line and "USB" in line for line in output.splitlines()):
+            break
+        time.sleep(.5)
+    else:
+        raise RuntimeError("Firmware did not start the USB device")
+    for index in range(8):
+        time.sleep(3)
+        state = capture()
+        if index in (1, 4):
+            shutil.copyfile(screen, f"boot-{index}.ppm")
+        print(f"boot menu {index}: {state[-220:].strip()}", flush=True)
         key("ret")
-    except RuntimeError as exc:
-        print(exc, flush=True)
     marker = "VELRU_PROOF_" + args.case.upper() + "_OK"
     deadline = time.monotonic() + 300
-    authenticated = False
+    attempts = 0
     while time.monotonic() < deadline:
         data = serial.read_text(errors="replace")
         if marker in data.splitlines():
@@ -101,20 +97,26 @@ try:
             break
         state = capture()
         print(f"console: {state[-220:].strip()}", flush=True)
-        if "login:" in state and not authenticated:
+        if state.rstrip().endswith("login:"):
             write_line("user")
             time.sleep(2)
             write_line("live")
-            authenticated = True
-        elif "@" in state or "$" in state or "user" in state and "debian" in state:
+
+        elif "@" in state or "$" in state or attempts >= 3:
             for line in ("sudo -n mkdir -p /mnt/p1", "sudo -n mount -o ro /dev/disk/by-label/P1PROOF /mnt/p1",
                          "sudo -n sh /mnt/p1/proof.sh"):
                 write_line(line)
                 time.sleep(.5)
+        attempts += 1
+        if attempts == 3:
+            key("ctrl-alt-f1")
+            key("ret")
         time.sleep(5)
     else:
         raise RuntimeError("Guest did not return the expected boot evidence")
 finally:
+    if serial.exists():
+        print(serial.read_text(errors="replace")[-5000:], flush=True)
     sock.close()
     vm.terminate()
     try:
