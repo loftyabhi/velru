@@ -136,30 +136,33 @@ try:
 
     toram_selected = False
     normal_selected = False
-    for index in range(14):
+    toram_ocr = ""
+    for index in range(16):
         time.sleep(3)
         state = capture()
         if index in (1, 4, 5):
             shutil.copyfile(screen, f"boot-{index}.ppm")
         print(f"boot menu {index}: {state[-220:].strip()}", flush=True)
-        in_grub = any(tok in state for tok in ("toram", "ram mode", "live system", "fail-safe", "failsafe", "velru p1", "debian"))
         in_ventoy = any(tok in state for tok in ("ventoy", "memdisk", "boot in normal", "return to previous"))
         if args.toram:
-            if not toram_selected and in_grub:
+            # Wait strictly for the GRUB toram entry text so Ventoy submenus cannot misfire.
+            if not toram_selected and ("toram" in state or "ram mode" in state):
                 shutil.copyfile(screen, "grub-toram.ppm")
+                toram_ocr = state[-220:].strip().replace("\n", " ")
                 key("down")
-                time.sleep(0.3)
+                time.sleep(0.5)
                 key("ret")
                 toram_selected = True
                 break
             if index <= 1 or in_ventoy:
                 key("ret")
         else:
+            in_grub = any(tok in state for tok in ("toram", "ram mode", "live system", "fail-safe", "failsafe", "velru p1"))
             if in_grub and not normal_selected:
                 key("ret")
                 normal_selected = True
                 break
-            if index <= 2 or in_ventoy or index == 13:
+            if index <= 2 or in_ventoy or index == 15:
                 key("ret")
 
     if args.toram and not toram_selected:
@@ -184,6 +187,8 @@ try:
                 "REMOUNT_REBOOT_VERIFIED=", "NETWORK_HTTPS_OK=",
             )
             highlights = [l.strip() for l in proof_out.splitlines() if any(l.strip().startswith(k) for k in summary_keys)]
+            if toram_ocr:
+                highlights.append(f"TORAM_OCR={toram_ocr[:80]}")
             print("::notice::" + f"{elapsed:.1f}s | " + " | ".join(highlights[:10]), flush=True)
             verified = True
             break

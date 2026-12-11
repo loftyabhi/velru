@@ -14,7 +14,10 @@ on:
     branches: ['p1/**']
     paths:
       - .github/workflows/p1-boot-control.yml
-      - tools/p1/**
+      - tools/p1/boot-control.py
+      - tools/p1/build-unsigned-iso.sh
+      - tools/p1/guest-boot-proof.sh
+      - tools/p1/provision-ci.sh
 permissions:
   contents: read
   actions: read

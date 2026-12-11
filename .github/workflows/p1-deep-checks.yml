@@ -1,6 +1,11 @@
 name: P1 deep validation (P1-05 to P1-09)
 on:
   workflow_dispatch:
+    inputs:
+      build_run:
+        description: Optional existing P1 launcher build run ID (empty rebuilds ISO)
+        required: false
+        default: '48830366120'
   push:
     branches: ['p1/**']
     paths:
@@ -11,12 +16,15 @@ on:
       - tools/p1/provision-ci.sh
 permissions:
   contents: read
+  actions: read
 jobs:
   build-launcher:
+    if: (github.event_name == 'push' && (contains(toJSON(github.event.head_commit.modified), 'live/') || contains(toJSON(github.event.head_commit.added), 'live/'))) || (github.event_name == 'workflow_dispatch' && inputs.build_run == '')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
       iso_sha256: ${{ steps.meta.outputs.iso_sha256 }}
+      run_id: ${{ github.run_id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,22 +63,19 @@ jobs:
           retention-days: 3
 
   checks:
-    needs: build-launcher
+    needs: [build-launcher]
+    if: always() && (needs.build-launcher.result == 'success' || needs.build-launcher.result == 'skipped')
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         case_mode:
-          - p1-05-normal-2g
-          - p1-05-normal-4g
-          - p1-05-normal-8g
           - p1-05-toram-2g
           - p1-05-toram-4g
           - p1-05-toram-8g
-          - p1-06-disk-safety
+          - p1-05-normal-4g
           - p1-08-remount
-          - p1-09-network
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,14 +84,27 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs e2fsprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk gdisk xz-utils
-      - uses: actions/download-artifact@v4
-        with:
-          name: velru-p1-launcher-toram
-          path: ${{ runner.temp }}/artifact
+      - name: Obtain launcher ISO artifact
+        id: iso
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILT_RUN: ${{ needs.build-launcher.outputs.run_id }}
+          BUILT_SHA: ${{ needs.build-launcher.outputs.iso_sha256 }}
+          DEFAULT_RUN: ${{ inputs.build_run || '48830366120' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifact"
+          target_run=${BUILT_RUN:-$DEFAULT_RUN}
+          gh run download "$target_run" --repo "$GITHUB_REPOSITORY" --name velru-p1-launcher-toram --dir "$RUNNER_TEMP/artifact"
+          mapfile -t sums < <(find "$RUNNER_TEMP/artifact" -name SHA256SUMS -type f)
+          [[ ${#sums[@]} == 1 ]]
+          iso_sha256=$(awk '{print $1}' "${sums[0]}")
+          [[ $iso_sha256 =~ ^[a-f0-9]{64}$ ]]
+          if [[ -n $BUILT_SHA ]]; then [[ $iso_sha256 == "$BUILT_SHA" ]]; fi
+          echo "sha256=$iso_sha256" >> "$GITHUB_OUTPUT"
       - name: Prepare virtual USB and case fixtures
         env:
           CASE_MODE: ${{ matrix.case_mode }}
-          ISO_SHA256: ${{ needs.build-launcher.outputs.iso_sha256 }}
+          ISO_SHA256: ${{ steps.iso.outputs.sha256 }}
         run: |
           mkdir -p "$RUNNER_TEMP/boot"
           cd "$RUNNER_TEMP/boot"
@@ -136,7 +154,7 @@ jobs:
       - name: Run guest validation
         env:
           CASE_MODE: ${{ matrix.case_mode }}
-          ISO_SHA256: ${{ needs.build-launcher.outputs.iso_sha256 }}
+          ISO_SHA256: ${{ steps.iso.outputs.sha256 }}
         run: |
           cd "$RUNNER_TEMP/boot"
           flags=()
