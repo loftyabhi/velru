@@ -1,0 +1,79 @@
+name: P1 Ventoy UEFI control
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Successful P1 launcher build run ID
+        required: true
+        default: '48633351701'
+      iso_sha256:
+        description: ISO SHA-256 from that build log
+        required: true
+        default: '0724e32d37061a20d330cbb08c0a17ba1d46efe812693ead6764fd6ba691dcd4'
+  push:
+    branches: [p1/boot-control]
+    paths:
+      - .github/workflows/p1-boot-control.yml
+      - tools/p1/boot-control.py
+      - tools/p1/guest-boot-proof.sh
+      - tools/p1/provision-ci.sh
+permissions:
+  contents: read
+  actions: read
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [debian, custom]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install VM tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
+      - name: Obtain and verify inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CASE: ${{ matrix.image }}
+          BUILD_RUN: ${{ inputs.build_run || '48633351701' }}
+          ISO_SHA256: ${{ inputs.iso_sha256 || '0724e32d37061a20d330cbb08c0a17ba1d46efe812693ead6764fd6ba691dcd4' }}
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p boot
+          if [[ $CASE == debian ]]; then
+            bash "$GITHUB_WORKSPACE/tools/p1/fetch-media.sh" "$RUNNER_TEMP/media"
+            cp media/debian-live-13.6.0-amd64-standard.iso boot/input.iso
+            cp media/ventoy-1.1.19-linux.tar.gz boot/ventoy.tar.gz
+          else
+            gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name velru-p1-launcher --dir artifact
+            mapfile -t images < <(find artifact -name velru-launcher.iso -type f)
+            [[ ${#images[@]} == 1 && $ISO_SHA256 =~ ^[a-f0-9]{64}$ ]]
+            mv "${images[0]}" boot/input.iso
+            printf '%s  boot/input.iso\n' "$ISO_SHA256" | sha256sum -c -
+            curl --fail --location --retry 3 -o boot/ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
+          fi
+      - name: Provision the virtual USB
+        run: |
+          cd "$RUNNER_TEMP/boot"
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+          genisoimage -quiet -R -V P1PROOF -o proof.iso -graft-points "proof.sh=$GITHUB_WORKSPACE/tools/p1/guest-boot-proof.sh"
+      - name: Boot through Ventoy and inspect guest state
+        env:
+          CASE: ${{ matrix.image }}
+        run: |
+          cd "$RUNNER_TEMP/boot"
+          python3 "$GITHUB_WORKSPACE/tools/p1/boot-control.py" "$PWD/stick.raw" "$PWD/proof.iso" "$CASE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p1-01-${{ matrix.image }}-evidence
+          path: |
+            ${{ runner.temp }}/boot/*.ppm
+            ${{ runner.temp }}/boot/serial.log
+          if-no-files-found: ignore
+          retention-days: 7
