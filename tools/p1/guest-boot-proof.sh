@@ -14,7 +14,16 @@ set -- /sys/firmware/efi/efivars/SecureBoot-*
 test "$#" = 1 && test -f "$1"
 sb=$(od -An -j4 -N1 -tu1 "$1" | tr -d ' ')
 echo "UEFI SecureBoot=$sb"
-test "$sb" = 0
+case "$sb" in
+    0) ;;
+    1)
+        set -- /sys/firmware/efi/efivars/SetupMode-*
+        test "$(od -An -j4 -N1 -tu1 "$1" | tr -d ' ')" = 0
+        echo 'UEFI SetupMode=0'
+        if command -v mokutil >/dev/null; then mokutil --sb-state; fi
+        ;;
+    *) exit 1 ;;
+esac
 test "$(findmnt -n -o FSTYPE /)" = overlay
 test "$(findmnt -n -o FSTYPE /run/live/medium)" = iso9660
 if test -f /etc/velru-build; then
