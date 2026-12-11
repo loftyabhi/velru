@@ -137,27 +137,28 @@ try:
     toram_selected = False
     normal_selected = False
     toram_ocr = ""
+    last_menu_ocr = ""
     for index in range(16):
         time.sleep(3)
         state = capture()
+        last_menu_ocr = state[-220:].strip().replace("\n", " ")
         if index in (1, 4, 5):
             shutil.copyfile(screen, f"boot-{index}.ppm")
         print(f"boot menu {index}: {state[-220:].strip()}", flush=True)
-        in_ventoy = any(tok in state for tok in ("ventoy", "memdisk", "boot in normal", "return to previous"))
+        in_ventoy = any(tok in state for tok in ("ventoy", "memdisk", "boot in normal", "grub2 mode", "return to previous", "launcher.iso"))
+        in_grub = (not in_ventoy) and any(tok in state for tok in ("toram", "ram mode", "live system", "fail-safe", "failsafe", "velru p1 launcher", "utilities"))
         if args.toram:
-            # Wait strictly for the GRUB toram entry text so Ventoy submenus cannot misfire.
-            if not toram_selected and ("toram" in state or "ram mode" in state):
+            if not toram_selected and in_grub:
                 shutil.copyfile(screen, "grub-toram.ppm")
-                toram_ocr = state[-220:].strip().replace("\n", " ")
+                toram_ocr = last_menu_ocr
                 key("down")
                 time.sleep(0.5)
                 key("ret")
                 toram_selected = True
                 break
-            if index <= 1 or in_ventoy:
+            if index <= 2 or in_ventoy:
                 key("ret")
         else:
-            in_grub = any(tok in state for tok in ("toram", "ram mode", "live system", "fail-safe", "failsafe", "velru p1"))
             if in_grub and not normal_selected:
                 key("ret")
                 normal_selected = True
@@ -166,7 +167,7 @@ try:
                 key("ret")
 
     if args.toram and not toram_selected:
-        raise RuntimeError("Did not observe GRUB toram menu entry on screen")
+        raise RuntimeError(f"Did not observe GRUB toram menu entry on screen (last_ocr={last_menu_ocr})")
 
     deadline = time.monotonic() + (480 if args.toram else 360)
     attempts = 0
