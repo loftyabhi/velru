@@ -13,14 +13,21 @@ parser.add_argument("proof_cd", type=Path)
 parser.add_argument("case", choices=("debian", "custom"))
 parser.add_argument("--secure", action="store_true", help="Use the enrolled P1 Secure Boot profile")
 args = parser.parse_args()
+if not args.image.is_file():
+    raise FileNotFoundError(f"Missing USB image: {args.image}")
+if not args.proof_cd.is_file():
+    raise FileNotFoundError(f"Missing proof CD image: {args.proof_cd}")
 firmware = Path("/usr/share/OVMF")
 serial = Path("serial.log")
 monitor = Path("monitor.sock")
 screen = Path("screen.ppm")
 if args.secure:
+    mok_pem = Path("ventoy-mok.pem")
+    if not mok_pem.is_file():
+        raise FileNotFoundError(f"Missing enrolled MOK certificate: {mok_pem}")
     subprocess.run(["virt-fw-vars", "--input", str(firmware / "OVMF_VARS_4M.ms.fd"),
                     "--add-mok", "605dab50-e046-4300-abb6-3dd810dd8b23",
-                    "ventoy-mok.pem", "--output", "vars.fd"], check=True)
+                    str(mok_pem), "--output", "vars.fd"], check=True)
 else:
     shutil.copyfile(firmware / "OVMF_VARS_4M.fd", "vars.fd")
 accel = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
@@ -100,26 +107,35 @@ try:
     deadline = time.monotonic() + 300
     attempts = 0
     while time.monotonic() < deadline:
-        data = serial.read_text(errors="replace")
-        if marker in data.splitlines() and f"UEFI SecureBoot={int(args.secure)}" in data.splitlines():
+        data = serial.read_text(errors="replace") if serial.exists() else ""
+        lines = data.splitlines()
+        if marker in lines and f"UEFI SecureBoot={int(args.secure)}" in lines:
             print(data[data.index("VELRU_PROOF_BEGIN"):], flush=True)
             print(f"{time.monotonic()-started:.1f}s verified", flush=True)
             break
+        if "VELRU_PROOF_BEGIN" in data:
+            time.sleep(1)
+            continue
         state = capture()
+        tail = state.rstrip()[-160:]
+        last_line = next((line.strip() for line in reversed(tail.splitlines()) if line.strip()), "")
         print(f"console: {state[-220:].strip()}", flush=True)
-        if state.rstrip().endswith("login:"):
+        if last_line.endswith("login:"):
             write_line("user")
             time.sleep(2)
             write_line("live")
-        elif "@" in state or "$" in state or attempts >= 3:
-            # Submit one complete command. sudo may read the terminal while a
-            # previous command is still running, consuming the following keys.
+        elif "~$" in last_line or "~#" in last_line or last_line.endswith(("$", "#")) or (attempts >= 18 and attempts % 3 == 0):
+            # Reset any partial input or continuation prompt before sending unquoted commands.
+            key("ctrl-c")
+            time.sleep(0.2)
             key("ctrl-u")
-            write_line("sudo -n sh -c 'mount -r -L P1PROOF /mnt; sh /mnt/proof.sh'")
-        attempts += 1
-        if attempts == 3:
+            write_line("sudo -n mount -r -L P1PROOF /mnt")
+            time.sleep(1)
+            write_line("sudo -n sh /mnt/proof.sh")
+        elif attempts in (4, 8, 12):
             key("ctrl-alt-f1")
             key("ret")
+        attempts += 1
         time.sleep(5)
     else:
         raise RuntimeError("Guest did not return the expected boot evidence")

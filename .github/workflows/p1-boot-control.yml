@@ -56,7 +56,7 @@ jobs:
             [[ ${#images[@]} == 1 && $ISO_SHA256 =~ ^[a-f0-9]{64}$ ]]
             mv "${images[0]}" boot/input.iso
             printf '%s  boot/input.iso\n' "$ISO_SHA256" | sha256sum -c -
-            curl --fail --location --retry 3 -o boot/ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 -o boot/ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
           fi
       - name: Provision the virtual USB
         run: |
