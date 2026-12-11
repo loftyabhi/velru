@@ -1,0 +1,44 @@
+name: P1 launcher build
+on:
+  workflow_dispatch:
+  push:
+    branches: [p1/launcher-build]
+    paths:
+      - live/build-p1.sh
+      - live/config/**
+      - .github/workflows/p1-launcher.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build in Debian trixie
+        run: |
+          mkdir -p "$RUNNER_TEMP/p1-build"
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE/live:/recipe:ro" \
+            -v "$RUNNER_TEMP/p1-build:/build" \
+            -e TMPDIR=/build debian:trixie-slim bash -ec '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y live-build ca-certificates
+              bash /recipe/build-p1.sh
+              chmod a+rx /build/velru-build.*
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velru-p1-launcher
+          path: |
+            ${{ runner.temp }}/p1-build/velru-build.*/velru-launcher.iso
+            ${{ runner.temp }}/p1-build/velru-build.*/SHA256SUMS
+            ${{ runner.temp }}/p1-build/velru-build.*/build-tools.txt
+            ${{ runner.temp }}/p1-build/velru-build.*/live-image-amd64.packages
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
