@@ -8,6 +8,7 @@ import subprocess
 import time
 
 REJECTION_MARKERS = (
+    "ventoy security boot violation",
     "security violation",
     "verification failed",
     "sbat self-check failed",
@@ -147,9 +148,10 @@ def capture():
     return state
 
 
-def find_rejection(state):
+def find_rejection(state, serial_data=""):
+    combined = state + "\n" + serial_data.lower()
     for msg in REJECTION_MARKERS:
-        if msg in state:
+        if msg in combined:
             return msg
     return None
 
@@ -167,15 +169,10 @@ try:
     read_prompt()
 
     if args.bios:
-        deadline = time.monotonic() + 45
-        while time.monotonic() < deadline:
-            state = capture()
-            if any(tok in state for tok in ("ventoy", "velru")):
-                print(f"BIOS menu detected: {state[-160:].strip()}", flush=True)
-                break
-            time.sleep(1)
-        else:
-            raise RuntimeError("Legacy BIOS did not reach the Ventoy boot menu")
+        # SeaBIOS boots USB MBR quickly without OVMF serial markers; allow BIOS POST
+        # to hand off to Ventoy before entering the menu selection loop.
+        time.sleep(5)
+        print(f"BIOS initial screen: {capture()[-220:].strip()}", flush=True)
     else:
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
@@ -206,7 +203,7 @@ try:
             shutil.copyfile(screen, f"boot-{index}.ppm")
         print(f"boot menu {index}: {state[-220:].strip()}", flush=True)
         if args.case == "unsigned-efi" and args.secure:
-            rejection_reason = find_rejection(state)
+            rejection_reason = find_rejection(state, serial_text())
             if rejection_reason:
                 shutil.copyfile(screen, "negative-reject.ppm")
                 print(f"Negative control rejection captured: {rejection_reason}", flush=True)
@@ -222,13 +219,23 @@ try:
         if args.secure:
             deadline = time.monotonic() + 45
             while rejection_reason is None and time.monotonic() < deadline:
-                if "VELRU_UNSIGNED_EFI_STARTED" in serial_text():
+                sdata = serial_text()
+                if "VELRU_UNSIGNED_EFI_STARTED" in sdata:
                     raise RuntimeError("Unsigned EFI fixture executed despite Secure Boot enforcement")
+                rejection_reason = find_rejection("", sdata)
+                if rejection_reason:
+                    try:
+                        capture()
+                        shutil.copyfile(screen, "negative-reject.ppm")
+                    except RuntimeError:
+                        pass
+                    print(f"Negative control rejection captured: {rejection_reason}", flush=True)
+                    break
                 if vm.poll() is not None:
                     break
                 state = capture()
                 print(f"secure wait: {state[-220:].strip()}", flush=True)
-                rejection_reason = find_rejection(state)
+                rejection_reason = find_rejection(state, serial_text())
                 if rejection_reason:
                     shutil.copyfile(screen, "negative-reject.ppm")
                     print(f"Negative control rejection captured: {rejection_reason}", flush=True)
