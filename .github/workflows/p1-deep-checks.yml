@@ -96,6 +96,7 @@ jobs:
           printf '%s  input.iso\n' "$ISO_SHA256" | sha256sum -c -
           curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 -o ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+          sudo chown "$(id -u):$(id -g)" stick.raw
 
           expect_toram=0
           poweroff=0

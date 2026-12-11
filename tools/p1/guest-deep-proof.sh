@@ -1,8 +1,9 @@
 #!/bin/sh
 # Deep P1 guest validation script for P1-05 through P1-09.
 # Reads parameters from /mnt/mode.env on the read-only P1PROOF CD.
-set -eu
+set -eux
 exec >/dev/ttyS0 2>&1
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "VELRU_DEEP_FAIL rc=$rc"; fi' EXIT
 
 . /mnt/mode.env
 
@@ -20,7 +21,11 @@ cat /proc/self/mountinfo
 echo "--- swaps ---"
 cat /proc/swaps
 echo "--- mdstat ---"
-cat /proc/mdstat
+if [ -e /proc/mdstat ]; then
+    cat /proc/mdstat
+else
+    echo "(no /proc/mdstat; md_mod not loaded)"
+fi
 echo "--- dmsetup ---"
 dmsetup ls || true
 dmsetup table || true
@@ -32,7 +37,9 @@ grep -Fx 'Velru P1 custom launcher' /etc/velru-build
 
 # Mandatory internal disk safety checks across every P1 mode
 test "$(awk 'NR>1 {c++} END {print c+0}' /proc/swaps)" = 0
-! grep -Eq '^md[0-9]+' /proc/mdstat
+if [ -e /proc/mdstat ]; then
+    ! grep -Eq '^md[0-9]+' /proc/mdstat
+fi
 
 if [ "${EXPECT_TORAM:-0}" = 1 ]; then
     grep -qw 'toram' /proc/cmdline

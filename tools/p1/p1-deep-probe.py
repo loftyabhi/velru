@@ -176,6 +176,8 @@ try:
             print(f"{time.monotonic()-started:.1f}s deep proof verified", flush=True)
             verified = True
             break
+        if any(line.startswith("VELRU_DEEP_FAIL") for line in lines):
+            raise RuntimeError("Guest proof script failed: " + next(l for l in lines if l.startswith("VELRU_DEEP_FAIL")))
         if "VELRU_DEEP_BEGIN" in data:
             time.sleep(1)
             continue
