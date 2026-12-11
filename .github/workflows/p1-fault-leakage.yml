@@ -1,0 +1,253 @@
+name: P1 fault recovery and leakage (P1-10 and P1-11)
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: P1 launcher build run ID from 48838998239
+        required: true
+        default: '48838998239'
+      iso_sha256:
+        description: Custom launcher ISO SHA-256
+        required: true
+        default: '1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec'
+  push:
+    branches: ['p1/**']
+    paths:
+      - .github/workflows/p1-fault-leakage.yml
+      - tools/p1/p1-fault-test.py
+      - tools/p1/guest-fault.sh
+      - tools/p1/p1-leakage-install.py
+      - tools/p1/p1-leakage-preseed.cfg
+      - tools/p1/guest-p11.sh
+permissions:
+  contents: read
+  actions: read
+jobs:
+  p1-10-fault:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install VM and exFAT recovery tools
+        run: |
+          sudo apt-get update -qq || (sleep 5 && sudo apt-get update -qq)
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
+      - name: Provision disposable Ventoy USB
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run || '48838998239' }}
+          ISO_SHA256: ${{ inputs.iso_sha256 || '1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/fault" "$RUNNER_TEMP/artifact"
+          cd "$RUNNER_TEMP/fault"
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name velru-p1-launcher-toram --dir "$RUNNER_TEMP/artifact"
+          mapfile -t images < <(find "$RUNNER_TEMP/artifact" -name velru-launcher.iso -type f)
+          [[ ${#images[@]} == 1 ]]
+          mv "${images[0]}" input.iso
+          printf '%s  input.iso\n' "$ISO_SHA256" | sha256sum -c -
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 -o ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+          sudo chown "$(id -u):$(id -g)" stick.raw
+          genisoimage -quiet -R -V P1PROOF -o fault.iso -graft-points "fault.sh=$GITHUB_WORKSPACE/tools/p1/guest-fault.sh"
+      - name: Interrupt active USB write in QEMU
+        run: |
+          cd "$RUNNER_TEMP/fault"
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-fault-test.py" "$PWD/stick.raw" "$PWD/fault.iso"
+      - name: Inspect exFAT state, recover offline, and verify launcher ISO
+        env:
+          ISO_SHA256: ${{ inputs.iso_sha256 || '1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec' }}
+        run: |
+          cd "$RUNNER_TEMP/fault"
+          loop=$(sudo losetup --find --show --partscan "$PWD/stick.raw")
+          mnt="$RUNNER_TEMP/fault/mnt"
+          mkdir -p "$mnt"
+          cleanup() {
+            if mountpoint -q "$mnt"; then sudo umount "$mnt"; fi
+            sudo losetup -d "$loop" || true
+          }
+          trap cleanup EXIT
+          sudo udevadm settle
+          [[ $(sudo losetup -lnO BACK-FILE "$loop") == "$PWD/stick.raw" ]]
+          part="${loop}p1"
+          set +e
+          sudo fsck.exfat -n "$part" > fsck-before.log 2>&1
+          before_rc=$?
+          set -e
+          echo "fsck.exfat -n before recovery rc=$before_rc"
+          cat fsck-before.log
+          sudo fsck.exfat -y "$part" > fsck-repair.log 2>&1
+          cat fsck-repair.log
+          sudo fsck.exfat -n "$part" > fsck-after.log 2>&1
+          echo "fsck.exfat -n after recovery rc=0"
+          sudo mount -t exfat -o ro "$part" "$mnt"
+          part_bytes=0
+          if [[ -f "$mnt/downloads/p1-10.part" ]]; then
+            part_bytes=$(stat -c '%s' "$mnt/downloads/p1-10.part")
+          fi
+          actual_iso=$(sha256sum "$mnt/bootable/velru-launcher.iso" | awk '{print $1}')
+          [[ $actual_iso == "$ISO_SHA256" ]]
+          echo "::notice::P1-10 offline recovery: before_rc=${before_rc} | partial_bytes=${part_bytes} | iso_intact=1"
+          sudo umount "$mnt"
+          sudo losetup -d "$loop"
+          trap - EXIT
+      - name: Verify recovered USB boots cleanly
+        env:
+          ISO_SHA256: ${{ inputs.iso_sha256 || '1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec' }}
+        run: |
+          cd "$RUNNER_TEMP/fault"
+          cat > mode.env <<EOF
+          CASE_MODE=p1-05-normal-4g
+          EXPECT_TORAM=0
+          POWEROFF=0
+          EXPECTED_ISO_SHA256=$ISO_SHA256
+          EOF
+          genisoimage -quiet -R -V P1PROOF -o verify.iso -graft-points \
+            "proof.sh=$GITHUB_WORKSPACE/tools/p1/guest-deep-proof.sh" \
+            "mode.env=$PWD/mode.env"
+          rm -f serial.log monitor.sock vars.fd
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-deep-probe.py" "$PWD/stick.raw" "$PWD/verify.iso" --ram-mib 4096
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p1-10-fault-evidence
+          path: |
+            ${{ runner.temp }}/fault/fsck-*.log
+            ${{ runner.temp }}/fault/serial.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  p1-11-leakage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        source_kind: [ventoy, direct]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install VM and media tools
+        run: |
+          sudo apt-get update -qq || (sleep 5 && sudo apt-get update -qq)
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs e2fsprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
+      - name: Obtain verified Debian Live 13.6 and provision test source
+        env:
+          SRC: ${{ matrix.source_kind }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/p11"
+          cd "$RUNNER_TEMP/p11"
+          bash "$GITHUB_WORKSPACE/tools/p1/fetch-media.sh" "$RUNNER_TEMP/media"
+          cp "$RUNNER_TEMP/media/debian-live-13.6.0-amd64-standard.iso" debian.iso
+          if [[ $SRC == ventoy ]]; then
+            sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" debian.iso "$RUNNER_TEMP/media/ventoy-1.1.19-linux.tar.gz" "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+            sudo chown "$(id -u):$(id -g)" stick.raw
+          fi
+          truncate -s 6G target.raw
+      - name: Inventory live environment
+        env:
+          SRC: ${{ matrix.source_kind }}
+        run: |
+          cd "$RUNNER_TEMP/p11"
+          cat > p11.env <<EOF
+          P11_STAGE=live
+          P11_SOURCE=$SRC
+          EOF
+          genisoimage -quiet -R -V P1PROOF -o proof-live.iso -graft-points \
+            "p11.sh=$GITHUB_WORKSPACE/tools/p1/guest-p11.sh" \
+            "p11.env=$PWD/p11.env"
+          src_flag=(--cdrom "$PWD/debian.iso")
+          if [[ $SRC == ventoy ]]; then src_flag=(--usb "$PWD/stick.raw"); fi
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-leakage-install.py" \
+            --mode live-inventory --source-kind "$SRC" "${src_flag[@]}" \
+            --proof-cd "$PWD/proof-live.iso" --vars "$PWD/vars-live.fd"
+      - name: Install Debian onto disposable target disk
+        env:
+          SRC: ${{ matrix.source_kind }}
+        run: |
+          cd "$RUNNER_TEMP/p11"
+          rm -f serial.log monitor.sock
+          src_flag=(--cdrom "$PWD/debian.iso")
+          if [[ $SRC == ventoy ]]; then src_flag=(--usb "$PWD/stick.raw"); fi
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-leakage-install.py" \
+            --mode install --source-kind "$SRC" "${src_flag[@]}" \
+            --target "$PWD/target.raw" --preseed "$GITHUB_WORKSPACE/tools/p1/p1-leakage-preseed.cfg" \
+            --vars "$PWD/vars-target.fd"
+      - name: Inspect installed target filesystem offline and verify boot without USB
+        env:
+          SRC: ${{ matrix.source_kind }}
+        run: |
+          cd "$RUNNER_TEMP/p11"
+          loop=$(sudo losetup --find --show --partscan "$PWD/target.raw")
+          mnt="$RUNNER_TEMP/p11/target-mnt"
+          mkdir -p "$mnt"
+          cleanup() {
+            if mountpoint -q "$mnt"; then sudo umount "$mnt"; fi
+            sudo losetup -d "$loop" || true
+          }
+          trap cleanup EXIT
+          sudo udevadm settle
+          root_part=$(lsblk -nr -o NAME,FSTYPE "$loop" | awk '$2=="ext4"{print "/dev/"$1; exit}')
+          test -n "$root_part"
+          sudo mount -o ro "$root_part" "$mnt"
+          {
+            echo "=== installed /etc/fstab (normalized UUID) ==="
+            sed -E 's/UUID=[0-9a-fA-F-]+/UUID=<ID>/g' "$mnt/etc/fstab" || true
+            echo "=== installed /etc/udev/rules.d ==="
+            ls -1 "$mnt/etc/udev/rules.d" | sort || true
+            echo "=== installed /etc/systemd/system ==="
+            (cd "$mnt/etc/systemd/system" && find . -maxdepth 3 | sort) || true
+            echo "=== installed ventoy/velru search ==="
+            find "$mnt/etc" "$mnt/lib/systemd" "$mnt/usr/lib/systemd" "$mnt/var/log" -iname '*ventoy*' -o -iname '*velru*' 2>/dev/null | sed "s|$mnt||g" | sort || true
+          } | tee "offline-target-${SRC}.txt"
+          cat "$mnt/etc/fstab" > "offline-target-fstab-raw-${SRC}.txt" || true
+          sudo umount "$mnt"
+          sudo losetup -d "$loop"
+          trap - EXIT
+
+          cat > p11.env <<EOF
+          P11_STAGE=target
+          P11_SOURCE=$SRC
+          EOF
+          genisoimage -quiet -R -V P1PROOF -o proof-target.iso -graft-points \
+            "p11.sh=$GITHUB_WORKSPACE/tools/p1/guest-p11.sh" \
+            "p11.env=$PWD/p11.env"
+          rm -f serial.log monitor.sock
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-leakage-install.py" \
+            --mode verify-installed --source-kind "$SRC" \
+            --target "$PWD/target.raw" --proof-cd "$PWD/proof-target.iso" \
+            --vars "$PWD/vars-target.fd"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p1-11-${{ matrix.source_kind }}-evidence
+          path: |
+            ${{ runner.temp }}/p11/live-inventory-*.txt
+            ${{ runner.temp }}/p11/offline-target-*.txt
+            ${{ runner.temp }}/p11/target-boot-*.txt
+            ${{ runner.temp }}/p11/*.ppm
+            ${{ runner.temp }}/p11/serial.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  p1-11-compare:
+    needs: [p1-11-leakage]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: p1-11-ventoy-evidence
+          path: ventoy
+      - uses: actions/download-artifact@v4
+        with:
+          name: p1-11-direct-evidence
+          path: direct
+      - name: Compare Ventoy vs Direct Debian Live & Target inventories
+        run: |
+          echo "=== LIVE INVENTORY DIFF (ventoy vs direct) ==="
+          diff -u direct/live-inventory-direct.txt ventoy/live-inventory-ventoy.txt || true
+          echo "=== OFFLINE TARGET INVENTORY DIFF (ventoy vs direct) ==="
+          diff -u direct/offline-target-direct.txt ventoy/offline-target-ventoy.txt
+          echo "::notice::P1-11 offline target udev/systemd/fstab match direct control with zero Ventoy/Velru leakage"
