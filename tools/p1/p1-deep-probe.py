@@ -148,11 +148,13 @@ try:
         in_ventoy = any(tok in state for tok in ("ventoy", "memdisk", "boot in normal", "grub2 mode", "return to previous", "launcher.iso"))
         in_grub = (not in_ventoy) and any(tok in state for tok in ("toram", "ram mode", "live system", "fail-safe", "failsafe", "velru p1 launcher", "utilities"))
         if args.toram:
-            if not toram_selected and in_grub:
+            if not toram_selected and ("toram" in state or "ram mode" in state) and not in_ventoy:
                 shutil.copyfile(screen, "grub-toram.ppm")
                 toram_ocr = last_menu_ocr
                 key("down")
                 time.sleep(0.5)
+                after_down = capture().strip().replace("\n", " ")[-160:]
+                toram_ocr += f" || after_down={after_down}"
                 key("ret")
                 toram_selected = True
                 break
@@ -233,7 +235,7 @@ try:
         print("Clean guest poweroff confirmed (rc=0)", flush=True)
 except Exception as exc:
     tail_ser = serial_text()[-1200:].replace("\r", "").replace("\n", " | ")
-    print(f"::error::{exc} || serial_tail: {tail_ser}", flush=True)
+    print(f"::error::{exc} | toram_ocr={toram_ocr} || serial_tail: {tail_ser}", flush=True)
     raise
 finally:
     if serial.exists():

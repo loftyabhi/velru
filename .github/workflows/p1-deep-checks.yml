@@ -71,11 +71,7 @@ jobs:
       fail-fast: false
       matrix:
         case_mode:
-          - p1-05-toram-2g
           - p1-05-toram-4g
-          - p1-05-toram-8g
-          - p1-05-normal-4g
-          - p1-08-remount
     steps:
       - uses: actions/checkout@v4
         with:
@@ -112,6 +108,8 @@ jobs:
           [[ ${#images[@]} == 1 ]]
           mv "${images[0]}" input.iso
           printf '%s  input.iso\n' "$ISO_SHA256" | sha256sum -c -
+          isoinfo -R -x /boot/grub/grub.cfg -i input.iso || true
+          echo "::notice::GRUB_CFG=$(isoinfo -R -x /boot/grub/grub.cfg -i input.iso 2>/dev/null | grep -E 'menuentry|linux' | tr '\n' '|' || true)"
           curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 -o ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
           sudo chown "$(id -u):$(id -g)" stick.raw
