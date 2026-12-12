@@ -61,7 +61,7 @@ pub struct BootPlan {
 }
 
 /// Result of syncing `/ventoy/ventoy.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VentoySyncReport {
     pub backup_written: bool,
     pub config_written: bool,

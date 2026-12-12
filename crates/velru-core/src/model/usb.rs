@@ -52,7 +52,7 @@ pub struct UsbIdentityMarker {
 }
 
 /// Verified provenance metadata binding a Ventoy boot USB disk, data partition, and mapper.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsbIdentity {
     pub disk_kname: String,
     pub disk_devno: DevNo,

@@ -1,6 +1,6 @@
 //! Typed domain errors and machine-readable error codes matching TECHNICAL_ARCHITECTURE §10.3.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Machine-readable domain error categories for CLI, logs, and future GUI.
@@ -30,7 +30,7 @@ pub enum ErrorCode {
 }
 
 /// Core domain error carrying a redacted user-safe message and recovery guidance.
-#[derive(Debug, Clone, Error, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Error, PartialEq, Eq, Serialize, Deserialize)]
 #[error("{code:?}: {message}")]
 pub struct VelruError {
     pub code: ErrorCode,

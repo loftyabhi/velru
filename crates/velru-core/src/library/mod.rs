@@ -277,7 +277,7 @@ pub fn persist_job(
 }
 
 /// Summary of crash-recovery transaction reconciliation (§8.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileOutcome {
     pub completed: Vec<String>,
     pub quarantined: Vec<String>,

@@ -9,7 +9,9 @@
 pub mod fs_stat;
 pub mod gpgv;
 pub mod http;
+pub mod ipc;
 pub mod mount;
+pub mod peer_cred;
 pub mod reboot;
 pub mod recovery;
 pub mod store;
@@ -17,7 +19,12 @@ pub mod sysfs;
 
 pub use gpgv::LinuxGpgvVerifier;
 pub use http::LinuxHttpAdapter;
+pub use ipc::{
+    is_helper_socket_ready, HelperServerConfig, LinuxHelperClient, LinuxHelperServer,
+    DEFAULT_HELPER_SOCKET,
+};
 pub use mount::{safe_open_read_path, safe_open_target_path, LinuxMountAdapter};
+pub use peer_cred::{current_effective_uid, peer_credentials, PeerCredentials};
 pub use reboot::LinuxRebootAdapter;
 pub use recovery::LinuxRecoveryScanner;
 pub use store::LinuxDurableStore;
