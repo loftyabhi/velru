@@ -1,31 +1,37 @@
-# Third-Party Notices & Dependency Inventory (`P6-02`)
+# Third-Party Notices & Dependency Inventory (`P6-02` + `P8-01`)
 
-**Working Project Licence:** `GPL-3.0-only` across `velru-core`, `velru-linux`, and `velru-cli` (`0.2.0`). All third-party components retain their respective upstream licences.
+**Working Project Licence:** `GPL-3.0-only` across `velru-core`, `velru-linux`, `velru-cli`, `velru-ui`, and `velru-flasher` (`0.2.0`). All third-party components retain their respective upstream licences.
 
-## 1. Locked Rust Crate Dependencies (`Cargo.lock`, `65` external crates / `68` total packages)
-Audited via `cargo metadata --format-version 1 --locked` against Rust `1.75` MSRV / `1.85.0` CI toolchain:
+## 1. Locked Rust Crate Dependencies (`Cargo.lock`, Linux `x86_64`: `239` external crates / `243` audited packages)
+Verified via `tools/p8/audit-and-sbom.py` (`cargo metadata --filter-platform x86_64-unknown-linux-gnu --format-version 1 --locked`) against Rust `1.75` MSRV / `1.85.0` CI toolchain:
 
-| SPDX Licence | Count | Packages |
+| SPDX Licence Expression | Count | Representative Packages |
 |---|---|---|
-| `MIT OR Apache-2.0` | 49 | `anstyle`, `base64`, `block-buffer`, `cc`, `cfg-if`, `clap` (`4.4.18`), `clap_builder`, `clap_derive`, `clap_lex`, `cpufeatures`, `crypto-common`, `digest`, `find-msvc-tools`, `form_urlencoded`, `getrandom`, `heck`, `idna` (`0.5.0`), `itoa`, `libc`, `log`, `once_cell`, `percent-encoding`, `proc-macro2`, `quote`, `rustls-pki-types`, `serde`, `serde_core`, `serde_derive`, `serde_json`, `sha2`, `shlex`, `syn`, `thiserror`, `thiserror-impl`, `typenum`, `unicode-bidi`, `ureq` (`2.10.1`), `url` (`2.5.0`), `windows-sys` / `windows-targets` / Windows target crates |
-| `Apache-2.0 AND ISC` | 1 | `ring` (`0.17.14`) |
-| `Apache-2.0 OR ISC OR MIT` | 1 | `rustls` (`0.23.49`) |
-| `ISC` | 2 | `rustls-webpki` (`0.103.17`), `untrusted` (`0.9.0`) |
+| `MIT OR Apache-2.0` | 110 | `ahash`, `anstyle`, `arrayvec`, `base64`, `bitflags`, `clap` (`4.4.18`), `idna` (`0.5.0`), `libc`, `once_cell`, `proc-macro2`, `quote`, `serde`, `serde_json`, `sha2`, `syn`, `thiserror`, `ureq` (`2.10.1`), `url` (`2.5.0`) |
+| `MIT` | 42 | `bytes`, `calloop`, `clru`, `fontconfig-parser`, `roxmltree`, `smithay-client-toolkit`, `ttf-parser` |
+| `Apache-2.0 OR MIT` | 15 | `autocfg`, `equivalent`, `indexmap`, `kurbo`, `pin-project`, `rustybuzz`, `vtable` |
+| `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0` | 11 | `slint` (`1.8.0`), `slint-build`, `slint-macros`, `i-slint-core`, `i-slint-compiler`, `i-slint-backend-winit`, `i-slint-backend-linuxkms`, `i-slint-backend-testing` |
+| `MIT/Apache-2.0` | 10 | `bitflags` (`1.3.2`), `codemap`, `linked-hash-map`, `qoi`, `scoped-tls-hkt`, `unicode-ccc` |
+| `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 6 | `io-lifetimes`, `linux-raw-sys`, `rustix` |
+| `BSD-3-Clause` | 5 | `exr`, `lebe`, `subtle`, `tiny-skia`, `tiny-skia-path` |
+| `MIT OR Apache-2.0 OR Zlib` | 5 | `cursor-icon`, `fontdue` (`0.9.2`), `raw-window-handle`, `xkeysym`, `zune-inflate` |
+| `(MIT OR Apache-2.0) AND Unicode-3.0` | 3 | `unicode-ident`, `unicode-normalization`, `unicode-properties` |
+| `Apache-2.0` | 3 | `linked_hash_set`, `unicode-linebreak`, `winit` |
+| `ISC` | 3 | `libloading`, `rustls-webpki`, `untrusted` |
+| `Unlicense OR MIT` | 3 | `byteorder`, `memchr`, `termcolor` |
+| `Zlib OR Apache-2.0 OR MIT` | 3 | `bytemuck`, `bytemuck_derive`, `tinyvec` |
+| `MPL-2.0` | 2 | `resvg` (`0.42.0`), `usvg` (`0.42.0`) |
 | `CDLA-Permissive-2.0` | 2 | `webpki-roots` (`0.26.11`, `1.0.12`) |
-| `BSD-3-Clause` | 1 | `subtle` (`2.6.1`) |
-| `(MIT OR Apache-2.0) AND Unicode-3.0` | 2 | `unicode-ident`, `unicode-normalization` |
-| `Apache-2.0 OR MIT` | 1 | `zeroize` (`1.8.1`) |
-| `MIT` | 2 | `generic-array`, `zmij` |
-| `MIT/Apache-2.0` | 1 | `version_check` |
-| `Unlicense OR MIT` | 1 | `memchr` |
-| `Zlib OR Apache-2.0 OR MIT` | 1 | `tinyvec` |
-| `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 1 | `wasi` |
+| `Apache-2.0 AND ISC` / `Apache-2.0 OR ISC OR MIT` | 2 | `ring` (`0.17.14`), `rustls` (`0.23.49`) |
+| Other permissive (`0BSD`, `BSD-2-Clause`, `CC0-1.0`, `Zlib`, etc.) | 14 | `adler2`, `arrayref`, `dpi`, `imgref`, `miniz_oxide`, `num_enum`, `slotmap`, `zerocopy`, `zlib-rs`, `copypasta`, `integer-sqrt`, `rustc-hash` |
 
-All audited crates use permissive GPL-3.0-compatible licences.
+All audited Rust dependencies use permissive or GPLv3-compatible licences (`slint` used under its `GPL-3.0-only` option). Full CycloneDX 1.5 SBOM generation is automated by `tools/p8/audit-and-sbom.py`.
 
-## 2. Pinned Runtime & Verification Artifacts
-- **Ventoy `1.1.19`:** `ventoy-1.1.19-linux.tar.gz` (SHA-256 `7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9`, upstream `GPL-3.0-or-later` + bundled EFI/bootloader components).
-- **Debian `13` (`trixie`) live runtime (`velru-launcher.iso`):** Packages recorded in live build manifest `live-image-amd64.packages`; full distro binary source obligations and SBOM generation belong to `P8-01`.
+## 2. Pinned Upstream Tools & Verification Artifacts
+- **Ventoy `1.1.19` (`GPL-3.0-or-later` + upstream bundled EFI/bootloader blobs):**
+  - Linux archive: `ventoy-1.1.19-linux.tar.gz` (SHA-256 `7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9`)
+  - Windows archive: `ventoy-1.1.19-windows.zip` (SHA-256 `08c5b2ffabcb81da89eb24fc3607842cb58ada3ee67579f16682208aef685b00`)
+- **Debian `13` (`trixie`) live runtime (`velru-launcher.iso`):** Packages recorded in live build manifest `live-image-amd64.packages`; build recipe in `live/build-p8.sh` & `live/build-p1.sh`.
 - **Pinned Publisher Public Signing Keyrings (`catalogue/keys/`):**
   - `linuxmint-signing.gpg`: SHA-256 `a0c7ebc8e2866a16580e92f959939f0c6475863066e96262b00d6b43a3413421` (fingerprint `27DEB15644C6B3CF3BD7D291300F846BA25BAE09`)
   - `ubuntu-cdimage-signing.gpg`: SHA-256 `192b3782ba2e00e05b6521371fbe67847efad3fdd1cfb87621882d833c8703fa` (fingerprint `843938DF228D22F7B3742BC0D94AA3F0EFE21092`)

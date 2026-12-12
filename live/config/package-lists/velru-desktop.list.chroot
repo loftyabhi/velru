@@ -1,0 +1,10 @@
+xserver-xorg-core
+xserver-xorg-video-fbdev
+xserver-xorg-video-vesa
+xserver-xorg-input-libinput
+xinit
+openbox
+fonts-dejavu-core
+dbus-x11
+xterm
+policykit-1

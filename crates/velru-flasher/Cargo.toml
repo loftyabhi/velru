@@ -1,0 +1,28 @@
+[package]
+name = "velru-flasher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform one-click USB creator for Velru"
+
+[[bin]]
+name = "velru-flasher"
+path = "src/main.rs"
+
+[dependencies]
+velru-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+url.workspace = true
+ureq.workspace = true
+slint = { version = "=1.8.0", default-features = false, features = ["compat-1-2", "std", "renderer-winit-software", "software-renderer-systemfonts"] }
+
+[build-dependencies]
+slint-build = "=1.8.0"
+
+[dev-dependencies]
+i-slint-backend-testing = "=1.8.0"

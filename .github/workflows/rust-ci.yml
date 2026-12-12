@@ -40,6 +40,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Unit and adapter tests
         run: cargo test --workspace --locked
+      - name: License and SBOM compliance check
+        run: python3 tools/p8/audit-and-sbom.py --sbom-out /tmp/velru-sbom.cdx.json
       - name: CLI smoke check (fail-closed outside live ISO)
         run: |
           cargo build --workspace --locked

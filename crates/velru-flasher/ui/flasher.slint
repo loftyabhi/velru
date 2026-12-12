@@ -1,0 +1,459 @@
+import { CheckBox, ScrollView, Palette } from "std-widgets.slint";
+
+export global FlashTheme {
+    in-out property <bool> dark: false;
+    out property <color> bg: dark ? #151c20 : #f4f6f7;
+    out property <color> panel: dark ? #202b30 : #ffffff;
+    out property <color> sidebar: dark ? #192226 : #e9eeef;
+    out property <color> ink: dark ? #eef4f4 : #182c30;
+    out property <color> muted: dark ? #b8c7ca : #4a5d62;
+    out property <color> line: dark ? #798e94 : #6e8085;
+    out property <color> accent: dark ? #81cfc0 : #12635b;
+    out property <color> on-accent: dark ? #102a27 : #ffffff;
+    out property <color> soft: dark ? #24423c : #dceee9;
+    out property <color> warn: dark ? #f0d091 : #744e11;
+    out property <color> warn-bg: dark ? #423520 : #fff0d6;
+    out property <color> bad: dark ? #ffb4ad : #962d2d;
+    out property <color> bad-bg: dark ? #452c2e : #fce8e6;
+    out property <color> focus: dark ? #80c9ff : #0e5fa0;
+    out property <color> track: dark ? #46585d : #c2cfd1;
+    out property <color> disabled-bg: dark ? #2b393f : #dde4e6;
+    out property <color> disabled-ink: dark ? #a9babd : #44575c;
+}
+
+export struct UsbDriveItem {
+    device-path: string,
+    title: string,
+    detail: string,
+    size-label: string,
+    selected: bool,
+}
+
+export global FlashData {
+    in-out property <[UsbDriveItem]> drives: [];
+    in-out property <string> selected-device: "";
+    in-out property <bool> use-local-iso: false;
+    in-out property <string> iso-path: "";
+    in-out property <string> iso-sha256: "";
+    in-out property <string> release-url: "";
+    in-out property <bool> confirm-erase: false;
+    in-out property <bool> can-start: false;
+    in-out property <bool> busy: false;
+    in-out property <int> progress-percent: 0;
+    in-out property <string> status-title: "Ready to provision";
+    in-out property <string> status-detail: "Connect a removable USB drive (at least 4 GiB) to begin.";
+    in-out property <string> status-tone: "info"; // info | warn | bad | good
+}
+
+export global FlashLogic {
+    callback toggle-theme();
+    callback refresh-drives();
+    callback select-drive(string);
+    callback set-source-mode(bool);
+    callback update-iso-path(string);
+    callback update-iso-sha256(string);
+    callback toggle-confirm(bool);
+    callback start-provision();
+}
+
+component ActionBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 6px;
+    border-width: (primary && enabled) || fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus ? FlashTheme.focus
+        : !enabled ? FlashTheme.line
+        : primary ? FlashTheme.accent
+        : ta.has-hover ? FlashTheme.accent
+        : FlashTheme.line;
+    background: !enabled ? FlashTheme.disabled-bg
+        : primary ? FlashTheme.accent
+        : FlashTheme.panel;
+
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                if (root.enabled) { root.clicked(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { fs.focus(); root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: 700;
+            vertical-alignment: center;
+            color: !root.enabled ? FlashTheme.disabled-ink
+                : root.primary ? FlashTheme.on-accent
+                : FlashTheme.ink;
+        }
+    }
+}
+
+component InputField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    callback edited(string);
+
+    height: 36px;
+    border-radius: 6px;
+    border-width: ti.has-focus ? 2px : 1px;
+    border-color: ti.has-focus ? FlashTheme.focus : FlashTheme.line;
+    background: FlashTheme.panel;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        VerticalLayout {
+            alignment: center;
+            ti := TextInput {
+                text <=> root.text;
+                font-size: 13px;
+                color: FlashTheme.ink;
+                single-line: true;
+                edited => { root.edited(self.text); }
+            }
+        }
+    }
+
+    if root.text == "" && root.placeholder != "": Text {
+        x: 11px;
+        y: (parent.height - self.height) / 2;
+        text: root.placeholder;
+        font-size: 13px;
+        color: FlashTheme.muted;
+        accessible-role: none;
+    }
+}
+
+export component FlashWindow inherits Window {
+    title: "Velru USB Creator";
+    preferred-width: 860px;
+    preferred-height: 660px;
+    min-width: 720px;
+    min-height: 560px;
+    background: FlashTheme.bg;
+
+    in-out property <bool> dark-mode <=> FlashTheme.dark;
+
+    init => {
+        Palette.color-scheme = FlashTheme.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    changed dark-mode => {
+        Palette.color-scheme = FlashTheme.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Header
+        Rectangle {
+            height: 60px;
+            background: FlashTheme.panel;
+            VerticalLayout {
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 30px;
+                            height: 30px;
+                            border-radius: 7px;
+                            background: FlashTheme.accent;
+                            Image {
+                                source: @image-url("icons/velru-logo.svg");
+                                width: 20px;
+                                height: 20px;
+                                x: 5px;
+                                y: 5px;
+                                colorize: FlashTheme.on-accent;
+                            }
+                        }
+                    }
+                    Text {
+                        text: "velru";
+                        font-size: 22px;
+                        font-weight: 800;
+                        color: FlashTheme.ink;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: FlashTheme.line;
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                padding-top: 3px;
+                                padding-bottom: 3px;
+                                Text {
+                                    text: "ONE-CLICK USB CREATOR";
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: FlashTheme.muted;
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        ActionBtn {
+                            label: FlashTheme.dark ? "Light theme" : "Dark theme";
+                            clicked => { FlashLogic.toggle-theme(); }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: FlashTheme.line; }
+            }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+                alignment: start;
+
+                // Safety banner
+                Rectangle {
+                    border-radius: 4px;
+                    background: FlashTheme.soft;
+                    HorizontalLayout {
+                        Rectangle { width: 4px; background: FlashTheme.accent; }
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 3px;
+                            Text {
+                                text: "Internal disks are filtered out automatically.";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: FlashTheme.ink;
+                            }
+                            Text {
+                                text: "Only verified removable USB drives >= 4 GiB appear below. All downloaded files are SHA-256 verified before flashing.";
+                                font-size: 12px;
+                                color: FlashTheme.ink;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                // Step 1: Select USB Drive
+                Rectangle {
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: FlashTheme.line;
+                    background: FlashTheme.panel;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "1 · Select removable USB drive";
+                                font-size: 16px;
+                                font-weight: 700;
+                                color: FlashTheme.ink;
+                                vertical-alignment: center;
+                            }
+                            ActionBtn {
+                                label: "Refresh drives";
+                                enabled: !FlashData.busy;
+                                clicked => { FlashLogic.refresh-drives(); }
+                            }
+                        }
+
+                        if FlashData.drives.length == 0: Text {
+                            text: "No removable USB drives >= 4 GiB detected. Plug in a USB stick and click Refresh drives.";
+                            font-size: 13px;
+                            color: FlashTheme.muted;
+                            wrap: word-wrap;
+                        }
+
+                        for d in FlashData.drives: Rectangle {
+                            border-radius: 6px;
+                            border-width: d.selected ? 2px : 1px;
+                            border-color: d.selected ? FlashTheme.accent : FlashTheme.line;
+                            background: d.selected ? FlashTheme.soft : FlashTheme.panel;
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { FlashLogic.select-drive(d.device-path); }
+                            }
+                            HorizontalLayout {
+                                padding: 11px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: d.title;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                        color: FlashTheme.ink;
+                                    }
+                                    Text {
+                                        text: d.detail;
+                                        font-size: 12px;
+                                        color: FlashTheme.muted;
+                                    }
+                                }
+                                Text {
+                                    text: d.size-label;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: FlashTheme.ink;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Step 2: Source
+                Rectangle {
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: FlashTheme.line;
+                    background: FlashTheme.panel;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "2 · Velru launcher & Ventoy source";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: FlashTheme.ink;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            ActionBtn {
+                                label: "Official pinned release (HTTPS)";
+                                primary: !FlashData.use-local-iso;
+                                clicked => { FlashLogic.set-source-mode(false); }
+                            }
+                            ActionBtn {
+                                label: "Local verified ISO";
+                                primary: FlashData.use-local-iso;
+                                clicked => { FlashLogic.set-source-mode(true); }
+                            }
+                        }
+
+                        if !FlashData.use-local-iso: Text {
+                            text: "Fetches pinned Ventoy 1.1.19 + signed Velru launcher ISO over HTTPS with strict SHA-256 verification.";
+                            font-size: 12px;
+                            color: FlashTheme.muted;
+                            wrap: word-wrap;
+                        }
+
+                        if FlashData.use-local-iso: VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Local velru-launcher.iso path"; font-size: 12px; font-weight: 700; color: FlashTheme.muted; }
+                            InputField {
+                                placeholder: "/path/to/velru-launcher.iso";
+                                text <=> FlashData.iso-path;
+                                edited(v) => { FlashLogic.update-iso-path(v); }
+                            }
+                            Text { text: "Expected SHA-256 (64 lowercase hex chars)"; font-size: 12px; font-weight: 700; color: FlashTheme.muted; }
+                            InputField {
+                                placeholder: "64-char SHA-256 checksum";
+                                text <=> FlashData.iso-sha256;
+                                edited(v) => { FlashLogic.update-iso-sha256(v); }
+                            }
+                        }
+                    }
+                }
+
+                // Step 3: Confirm & Provision
+                Rectangle {
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: FlashTheme.line;
+                    background: FlashTheme.panel;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "3 · Verify & create bootable USB";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: FlashTheme.ink;
+                        }
+
+                        CheckBox {
+                            text: "I confirm all existing data ONLY on the selected USB drive will be erased.";
+                            checked <=> FlashData.confirm-erase;
+                            toggled => { FlashLogic.toggle-confirm(self.checked); }
+                        }
+
+                        Rectangle {
+                            height: 10px;
+                            border-radius: 4px;
+                            background: FlashTheme.track;
+                            border-width: 1px;
+                            border-color: FlashTheme.line;
+                            clip: true;
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                height: parent.height;
+                                width: parent.width * Math.clamp(FlashData.progress-percent, 0, 100) / 100;
+                                background: FlashTheme.accent;
+                            }
+                        }
+
+                        Text {
+                            text: FlashData.status-title + " — " + FlashData.status-detail;
+                            font-size: 12px;
+                            color: FlashData.status-tone == "bad" ? FlashTheme.bad
+                                : FlashData.status-tone == "warn" ? FlashTheme.warn
+                                : FlashData.status-tone == "good" ? FlashTheme.accent
+                                : FlashTheme.muted;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            ActionBtn {
+                                label: FlashData.busy ? "Provisioning..." : "Create Velru USB";
+                                primary: true;
+                                enabled: FlashData.can-start && !FlashData.busy;
+                                clicked => { FlashLogic.start-provision(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

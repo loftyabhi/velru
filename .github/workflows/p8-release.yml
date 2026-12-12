@@ -1,0 +1,125 @@
+name: P8 Cross-Platform Release & Packaging
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['p8/**', 'main']
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - crates/velru-core/**
+      - crates/velru-linux/**
+      - crates/velru-cli/**
+      - crates/velru-ui/**
+      - crates/velru-flasher/**
+      - live/**
+      - tools/p8/**
+      - .github/workflows/p8-release.yml
+
+permissions:
+  contents: read
+
+jobs:
+  linux-packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+          components: rustfmt, clippy
+      - name: Build Linux release binaries (locked)
+        run: |
+          cargo build --release --workspace --locked
+          mkdir -p dist/bin dist/linux
+          for b in velru velrud velru-ui velru-flasher; do
+            cp "target/release/$b" "dist/bin/$b"
+            strip "dist/bin/$b"
+          done
+      - name: Generate SBOM and verify licenses
+        run: python3 tools/p8/audit-and-sbom.py --sbom-out dist/linux/velru-sbom.cdx.json
+      - name: Package .deb and AppDir archive
+        run: |
+          bash tools/p8/build-deb.sh dist/bin/velru-flasher dist/linux 0.2.0
+          bash tools/p8/build-appimage.sh dist/bin/velru-flasher dist/linux 0.2.0
+          tar -C dist/bin -czf dist/linux/velru-linux-x86_64-0.2.0.tar.gz velru velrud velru-ui velru-flasher
+          (cd dist/linux && sha256sum * > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velru-linux-packages
+          path: |
+            dist/linux/*
+            dist/bin/*
+          retention-days: 7
+
+  windows-provisioner:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+      - name: Test and build Windows USB creator (locked)
+        shell: pwsh
+        run: |
+          cargo test -p velru-core -p velru-flasher --locked
+          cargo build --release -p velru-flasher --locked
+          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
+          Copy-Item target/release/velru-flasher.exe dist/windows/velru-flasher.exe
+          Copy-Item THIRD_PARTY_NOTICES.md dist/windows/THIRD_PARTY_NOTICES.md
+          Compress-Archive -Path dist/windows/velru-flasher.exe, dist/windows/THIRD_PARTY_NOTICES.md -DestinationPath dist/windows/velru-flasher-0.2.0-windows-x86_64.zip
+          Get-FileHash dist/windows/velru-flasher.exe, dist/windows/velru-flasher-0.2.0-windows-x86_64.zip -Algorithm SHA256 | Format-Table -AutoSize > dist/windows/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velru-windows-provisioner
+          path: dist/windows/*
+          retention-days: 7
+
+  p8-live-iso:
+    needs: [linux-packages]
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/p8/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: velru-linux-packages
+          path: downloaded
+      - name: Build P8 graphical velru-launcher.iso in Debian trixie
+        run: |
+          mkdir -p "$RUNNER_TEMP/p8-bin" "$RUNNER_TEMP/p8-build"
+          for b in velru velrud velru-ui; do
+            cp "downloaded/$b" "$RUNNER_TEMP/p8-bin/$b"
+            chmod 0755 "$RUNNER_TEMP/p8-bin/$b"
+          done
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$RUNNER_TEMP/p8-bin:/velru-bins:ro" \
+            -v "$RUNNER_TEMP/p8-build:/build" \
+            -e TMPDIR=/build debian:trixie-slim bash -ec '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y live-build ca-certificates
+              bash /repo/live/build-p8.sh --bin-dir /velru-bins
+              chmod a+rx /build/velru-p8-build.*
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velru-p8-launcher
+          path: |
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-launcher.iso
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/SHA256SUMS
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/build-tools.txt
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/live-image-amd64.packages
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
