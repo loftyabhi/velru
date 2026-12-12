@@ -153,7 +153,7 @@ jobs:
           EXPECT_P4_HANDOFF=1
           POWEROFF=1
           EOF
-            extra_flags=(--disk "sata:$PWD/sata.raw" --disk "nvme:$PWD/nvme.raw" --wait-poweroff)
+            extra_flags=(--writable-usb --disk "sata:$PWD/sata.raw" --disk "nvme:$PWD/nvme.raw" --wait-poweroff)
           else
             cat > mode.env <<EOF
           P2_CASE=toram
@@ -184,6 +184,7 @@ jobs:
             mkdir -p "$mnt"
             sudo udevadm settle
             sudo mount -t exfat -o ro "${loop}p1" "$mnt"
+            ls -la "$mnt/ventoy" "$mnt/state/recovery" "$mnt/state/boot-plans" || true
             test -f "$mnt/state/recovery/ventoy.last-good.json"
             test -f "$mnt/ventoy/ventoy.json"
             grep -q '"VTOY_SECURE_BOOT_POLICY": "1"' "$mnt/ventoy/ventoy.json"
