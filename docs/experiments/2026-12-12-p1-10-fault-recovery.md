@@ -1,0 +1,23 @@
+# EXP-20261212-10: P1-10 baseline fault and exFAT recovery
+
+- **Phase / requirement / ADR:** P1 (`P1-10`, F-06, S-02, S-07, ADR-004, ADR-007)
+- **Hypothesis:** Interrupting QEMU via hard process termination during active synced writes to a `.part` file on `/dev/mapper/VentoyPart` (`/run/velru/data/downloads/p1-10.part`) leaves the exFAT partition repairable offline (`fsck.exfat`) without corrupting `/bootable/velru-launcher.iso` or breaking subsequent USB boot.
+- **Environment:**
+  - Runner: GitHub Actions `ubuntu-24.04` (`tcg`, 2 vCPU, 4096 MiB RAM, `-nic none`, OVMF `OVMF_CODE_4M.secboot.fd`)
+  - Launcher ISO: `velru-launcher.iso` (`build_run: 48838998239`, SHA-256 `1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec`, kernel `6.12.117+deb13-amd64`)
+  - Virtual USB: disposable 32 GiB `stick.raw` provisioned with Ventoy `1.1.19` (`exfat` data partition), attached RW (`snapshot=off`) during the fault run and RO (`snapshot=on`) during reboot verification.
+- **Setup and reproducible steps:**
+  - Workflow: [`.github/workflows/p1-fault-leakage.yml`](../../.github/workflows/p1-fault-leakage.yml) (`p1-10-fault`) at commit `f9c7448` on `p1/fault-leakage`
+  - Fault injection (`tools/p1/p1-fault-test.py` + `tools/p1/guest-fault.sh`): boot `velru-launcher.iso`, mount `/dev/mapper/VentoyPart` RW as `exfat` at `/run/velru/data`, stream `/run/velru/data/downloads/p1-10.part` in 1 MiB `conv=fsync` chunks, and call `vm.kill()` 2.0s after `VELRU_FAULT_WRITING`.
+  - Offline recovery: attach `stick.raw` via `losetup --partscan`, run `fsck.exfat -n` (record pre-repair exit status), run `fsck.exfat -y` then verify `fsck.exfat -n` exits `0`, mount RO, inspect `downloads/p1-10.part` size, and verify `sha256sum` of `bootable/velru-launcher.iso`.
+  - Reboot check (`tools/p1/p1-deep-probe.py`, `p1-05-normal-4g`): reboot `stick.raw` (`snapshot=on`) and verify normal launcher boot + ISO SHA-256.
+- **Expected result / pass criteria:** Hard kill interrupts an active write, `fsck.exfat -y` leaves a clean `fsck.exfat -n` pass (`rc=0`), `velru-launcher.iso` hash matches `1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec`, and the recovered USB boots cleanly.
+- **Actual result / measurements:**
+  - Canonical run [`48926204165` (`p1-10-fault`)](https://github.com/loftyabhi/velru/actions/runs/48926204165/job/150477195392) passed (`03:38:04Z` -> `03:43:04Z`, also passed identically on prior commits `443efc3` in `48841507328` and `b9d75af` in `48925353511`).
+  - Active write interrupted after `136.0 s`.
+  - Offline check & recovery: `before_rc=0`, `partial_bytes=134217728` (128 MiB written via `conv=fsync` before kill/sync), `fsck.exfat -n` post-repair exit `0`, `iso_intact=1` (`1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec`).
+  - Recovered reboot check (`p1-05-normal-4g`) passed in `125.0 s` (`MemTotal: 3977440 kB`, `MemAvailable: 3669256 kB`, `IDENTIFIED_USB_DISK=sda USB_PART=sda1`).
+- **Evidence and artifact hashes:** [Run `48926204165` job `150477195392`](https://github.com/loftyabhi/velru/actions/runs/48926204165/job/150477195392) (`p1-10-fault-evidence`).
+- **Safety observations:** No host or internal target disks attached; nonessential `.part` file stayed isolated inside `/run/velru/data/downloads/` without affecting `VTOYEFI` or `/bootable/velru-launcher.iso`.
+- **Outcome:** Pass
+- **Limitations and follow-up:** Virtual QEMU `vm.kill()` with `conv=fsync` flushed cleanly (`before_rc=0`), so dirty cluster allocation bitmaps were not stressed as severely as mid-metadata power cuts on real USB flash FTLs. P3/P5 must implement explicit `.part` state tracking, staged atomic rename, journal/resume verification, and explicit user-consented exFAT repair when dirty flags do appear.
