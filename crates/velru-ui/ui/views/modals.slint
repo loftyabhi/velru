@@ -1,0 +1,125 @@
+import { Theme } from "../tokens.slint";
+import { AppData, AppLogic } from "../state.slint";
+import { VelruButton, PanelCard, VelruTextInput } from "../components/common.slint";
+
+export component ModalOverlay inherits Rectangle {
+    background: Theme.backdrop;
+
+    // Catch clicks outside the dialog card to dismiss
+    TouchArea {
+        clicked => { AppLogic.close-modal(); }
+    }
+
+    FocusScope {
+        key-pressed(e) => {
+            if (e.text == "\u{001b}") {
+                AppLogic.close-modal();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    PanelCard {
+        width: Math.min(540px, parent.width - 32px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+
+        // Absorb clicks on the card itself
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 14px;
+
+            Text {
+                text: AppData.modal-title;
+                font-size: 18px;
+                font-weight: 700;
+                color: Theme.ink;
+                wrap: word-wrap;
+            }
+
+            if AppData.active-modal == "report": Rectangle {
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.line;
+                background: Theme.console-bg;
+                VerticalLayout {
+                    padding: 12px;
+                    Text {
+                        text: AppData.modal-body;
+                        font-family: "monospace";
+                        font-size: 12px;
+                        color: Theme.console-ink;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if AppData.active-modal != "report": Text {
+                text: AppData.modal-body;
+                font-size: 14px;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+
+            if AppData.active-modal == "wifi": VerticalLayout {
+                spacing: 5px;
+                Text {
+                    text: "Sample passphrase";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: Theme.muted;
+                }
+                VelruTextInput {
+                    password: true;
+                    placeholder-text: "Preview passphrase (not saved)";
+                    text <=> AppData.modal-input;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 9px;
+
+                if AppData.active-modal == "wifi": HorizontalLayout {
+                    spacing: 9px;
+                    VelruButton { label: "Cancel"; clicked => { AppLogic.close-modal(); } }
+                    VelruButton { label: "Connect (preview)"; primary: true; clicked => { AppLogic.confirm-wifi-modal(); } }
+                }
+
+                if AppData.active-modal == "cancel-job": HorizontalLayout {
+                    spacing: 9px;
+                    VelruButton { label: "Continue download"; clicked => { AppLogic.close-modal(); } }
+                    VelruButton { label: "Keep partial"; clicked => { AppLogic.keep-partial(); } }
+                    VelruButton { label: "Discard"; primary: true; clicked => { AppLogic.discard-job(); } }
+                }
+
+                if AppData.active-modal == "remove-item": HorizontalLayout {
+                    spacing: 9px;
+                    VelruButton { label: "Cancel"; clicked => { AppLogic.close-modal(); } }
+                    VelruButton { label: "Remove image"; primary: true; clicked => { AppLogic.confirm-remove-item(); } }
+                }
+
+                if AppData.active-modal == "restart": HorizontalLayout {
+                    spacing: 9px;
+                    VelruButton { label: "Cancel"; clicked => { AppLogic.close-modal(); } }
+                    VelruButton { label: "Confirm hand-off"; primary: true; clicked => { AppLogic.confirm-restart(); } }
+                }
+
+                if AppData.active-modal == "local-import": HorizontalLayout {
+                    spacing: 9px;
+                    VelruButton { label: "Cancel"; clicked => { AppLogic.close-modal(); } }
+                    VelruButton { label: "Acknowledge and stage"; primary: true; clicked => { AppLogic.confirm-local-import(); } }
+                }
+
+                if AppData.active-modal == "report": VelruButton {
+                    label: "Close";
+                    primary: true;
+                    clicked => { AppLogic.close-modal(); }
+                }
+            }
+        }
+    }
+}

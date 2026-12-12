@@ -1,0 +1,312 @@
+import { ScrollView, Palette } from "std-widgets.slint";
+import { Theme } from "tokens.slint";
+import { AppData, AppLogic } from "state.slint";
+import { VelruButton, NavItem, NoticeBanner, SectionHeader } from "components/common.slint";
+import { NetworkPanel } from "views/network_panel.slint";
+import { SetupView } from "views/setup.slint";
+import { CatalogueView } from "views/catalogue.slint";
+import { LibraryView, VerificationView, ImportView } from "views/library.slint";
+import { HandoffView, RecoveryView, DiagnosticsView, TerminalView, SettingsView } from "views/operations.slint";
+import { ModalOverlay } from "views/modals.slint";
+
+export { Theme, AppData, AppLogic }
+
+export component AppWindow inherits Window {
+    title: "Velru";
+    preferred-width: 1280px;
+    preferred-height: 768px;
+    min-width: 720px;
+    min-height: 600px;
+    background: Theme.bg;
+
+    property <bool> compact-nav: root.width < 880px;
+
+    // Keep std-widgets aligned with manual Light/Dark theme switch
+    init => {
+        Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    changed dark-mode => {
+        Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    in-out property <bool> dark-mode <=> Theme.dark;
+
+    VerticalLayout {
+        spacing: 0px;
+        padding: 0px;
+
+        // Top application header
+        Rectangle {
+            height: 62px;
+            background: Theme.panel;
+
+            VerticalLayout {
+                padding: 0px;
+                spacing: 0px;
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 22px;
+                    padding-right: 22px;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 32px;
+                            height: 32px;
+                            border-radius: 7px;
+                            background: Theme.accent;
+                            Image {
+                                source: @image-url("icons/velru-logo.svg");
+                                width: 22px;
+                                height: 22px;
+                                x: 5px;
+                                y: 5px;
+                                colorize: Theme.on-accent;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "velru";
+                        font-size: 25px;
+                        font-weight: 800;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                Text {
+                                    text: AppData.session-badge;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: Theme.muted;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    VerticalLayout {
+                        alignment: center;
+                        VelruButton {
+                            label: Theme.dark ? "Light theme" : "Dark theme";
+                            quiet: true;
+                            clicked => { AppLogic.toggle-theme(); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.line;
+                }
+            }
+        }
+
+        // Body row: optional sidebar + scrollable main workspace
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            if AppData.page != "setup": Rectangle {
+                width: root.compact-nav ? 68px : 196px;
+                background: Theme.sidebar;
+
+                HorizontalLayout {
+                    spacing: 0px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        padding-top: 18px;
+                        padding-bottom: 16px;
+                        padding-left: root.compact-nav ? 8px : 12px;
+                        padding-right: root.compact-nav ? 8px : 12px;
+                        spacing: 6px;
+
+                        NavItem {
+                            label: "Catalogue";
+                            icon: @image-url("icons/catalogue.svg");
+                            active: AppData.page == "catalogue" || AppData.page == "import";
+                            compact: root.compact-nav;
+                            clicked => { AppLogic.navigate("catalogue"); }
+                        }
+                        NavItem {
+                            label: "Library";
+                            icon: @image-url("icons/library.svg");
+                            active: AppData.page == "library" || AppData.page == "verification" || AppData.page == "handoff" || AppData.page == "recovery";
+                            compact: root.compact-nav;
+                            clicked => { AppLogic.navigate("library"); }
+                        }
+                        NavItem {
+                            label: "Network";
+                            icon: @image-url("icons/network.svg");
+                            active: AppData.page == "network";
+                            compact: root.compact-nav;
+                            clicked => { AppLogic.navigate("network"); }
+                        }
+                        NavItem {
+                            label: "Diagnostics";
+                            icon: @image-url("icons/diagnostics.svg");
+                            active: AppData.page == "diagnostics";
+                            compact: root.compact-nav;
+                            clicked => { AppLogic.navigate("diagnostics"); }
+                        }
+                        NavItem {
+                            label: "Terminal";
+                            icon: @image-url("icons/terminal.svg");
+                            active: AppData.page == "terminal";
+                            compact: root.compact-nav;
+                            clicked => { AppLogic.navigate("terminal"); }
+                        }
+                        NavItem {
+                            label: "Settings";
+                            icon: @image-url("icons/settings.svg");
+                            active: AppData.page == "settings";
+                            compact: root.compact-nav;
+                            clicked => { AppLogic.navigate("settings"); }
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
+
+                        if !root.compact-nav: VerticalLayout {
+                            padding: 10px;
+                            spacing: 2px;
+                            Text {
+                                text: AppData.mode + " mode";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.ink;
+                            }
+                            Text {
+                                text: "One USB. Every supported OS.";
+                                font-size: 12px;
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 1px;
+                        background: Theme.line;
+                    }
+                }
+            }
+
+            ScrollView {
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 14px;
+                    alignment: start;
+
+                    if AppData.global-toast != "": NoticeBanner {
+                        body: AppData.global-toast;
+                    }
+
+                    if AppData.page == "setup": SetupView {}
+                    if AppData.page == "catalogue": CatalogueView {}
+                    if AppData.page == "library": LibraryView {}
+                    if AppData.page == "verification": VerificationView {}
+                    if AppData.page == "handoff": HandoffView {}
+                    if AppData.page == "diagnostics": DiagnosticsView {}
+                    if AppData.page == "network": VerticalLayout {
+                        spacing: 14px;
+                        SectionHeader {
+                            title: "Network";
+                            subtitle: "Connect before downloading.";
+                        }
+                        NetworkPanel {}
+                    }
+                    if AppData.page == "terminal": TerminalView {}
+                    if AppData.page == "settings": SettingsView {}
+                    if AppData.page == "import": ImportView {}
+                    if AppData.page == "recovery": RecoveryView {}
+                }
+            }
+        }
+
+        // Sticky bottom status bar
+        Rectangle {
+            height: 38px;
+            background: Theme.panel;
+
+            VerticalLayout {
+                spacing: 0px;
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.line;
+                }
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 22px;
+                    padding-right: 22px;
+                    spacing: 18px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: AppData.network-state == "Offline" ? Theme.warn : Theme.accent;
+                            }
+                        }
+                        Text {
+                            text: AppData.network-state == "Offline" ? "Offline" : AppData.network-state + " connected";
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: Theme.ink;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Text {
+                        text: "USB free: " + AppData.usb-free-label;
+                        font-size: 12px;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "Secure Boot: " + AppData.secure-boot-label;
+                        font-size: 12px;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Text {
+                        text: AppData.footer-note;
+                        font-size: 12px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    if AppData.active-modal != "none": ModalOverlay {
+        width: parent.width;
+        height: parent.height;
+    }
+}

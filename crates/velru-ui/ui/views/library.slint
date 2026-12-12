@@ -1,0 +1,453 @@
+import { CheckBox } from "std-widgets.slint";
+import { Theme } from "../tokens.slint";
+import { AppData, AppLogic } from "../state.slint";
+import {
+    VelruButton, StatusTag, NoticeBanner, StatRow, OsMark, ProgressBar, PanelCard, SectionHeader, StageRow, VelruTextInput
+} from "../components/common.slint";
+
+export component LibraryView inherits VerticalLayout {
+    spacing: 14px;
+
+    SectionHeader {
+        title: "Library";
+        subtitle: "Downloads and saved installation images, together.";
+    }
+
+    PanelCard {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 8px;
+
+            StatRow {
+                label: "USB available";
+                value: AppData.usb-free-label;
+                show-divider: false;
+            }
+            ProgressBar {
+                percent: Math.round(AppData.usb-used-ratio * 100);
+            }
+            Text {
+                text: AppData.usb-capacity-label;
+                font-size: 12px;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if AppData.has-job: PanelCard {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 12px;
+                OsMark {
+                    text: AppData.job-mark-text;
+                    kind: AppData.job-mark-kind;
+                    size: 42px;
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: AppData.job-name;
+                        font-size: 17px;
+                        font-weight: 700;
+                        color: Theme.ink;
+                    }
+                    Text {
+                        text: AppData.job-version-size;
+                        font-size: 12px;
+                        color: Theme.muted;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    StatusTag {
+                        label: AppData.job-tag-label;
+                        tone: AppData.job-tag-tone;
+                    }
+                }
+            }
+
+            if AppData.job-state == "ready": HorizontalLayout {
+                alignment: end;
+                spacing: 9px;
+                VelruButton {
+                    label: "Verification evidence";
+                    clicked => { AppLogic.navigate("verification"); }
+                }
+                VelruButton {
+                    label: "Prepare installer";
+                    primary: true;
+                    clicked => { AppLogic.navigate("handoff"); }
+                }
+            }
+
+            if AppData.job-state != "ready": VerticalLayout {
+                spacing: 10px;
+
+                Text {
+                    text: AppData.job-percent + "%";
+                    font-size: 28px;
+                    font-weight: 700;
+                    color: Theme.ink;
+                }
+
+                ProgressBar {
+                    percent: AppData.job-percent;
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: AppData.job-transferred-label;
+                        font-size: 12px;
+                        color: Theme.muted;
+                    }
+                    Text {
+                        text: AppData.job-rate-label;
+                        font-size: 12px;
+                        color: Theme.muted;
+                    }
+                }
+
+                if AppData.job-state == "verify": VerticalLayout {
+                    spacing: 8px;
+                    StageRow { badge: "✓"; title: "Download complete"; }
+                    StageRow { badge: "2"; title: "Verify integrity"; }
+                    StageRow { badge: "3"; title: "Verify publisher"; }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 9px;
+
+                    VelruButton {
+                        label: "Cancel";
+                        clicked => { AppLogic.open-cancel-modal(); }
+                    }
+
+                    if AppData.job-state == "failed": VelruButton {
+                        label: "Retry";
+                        primary: true;
+                        clicked => { AppLogic.retry-download(); }
+                    }
+
+                    if AppData.job-state == "verify" && AppData.job-is-demo: VelruButton {
+                        label: "Finish verification";
+                        primary: true;
+                        clicked => { AppLogic.finish-demo-verification(); }
+                    }
+
+                    if AppData.job-state != "failed" && AppData.job-state != "verify": HorizontalLayout {
+                        spacing: 9px;
+                        VelruButton {
+                            label: AppData.job-state == "paused" ? "Resume" : "Pause";
+                            clicked => { AppLogic.toggle-pause(); }
+                        }
+                        if AppData.job-is-demo: VelruButton {
+                            label: "Advance demo";
+                            primary: true;
+                            enabled: AppData.job-state != "paused";
+                            clicked => { AppLogic.advance-demo-download(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Text {
+        text: "Saved images";
+        font-size: 17px;
+        font-weight: 700;
+        color: Theme.ink;
+    }
+
+    if AppData.library-items.length == 0: PanelCard {
+        VerticalLayout {
+            padding: 18px;
+            Text {
+                text: "No saved images yet. Verified downloads will appear here after integrity checks finish.";
+                font-size: 14px;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    for entry in AppData.library-items: PanelCard {
+        HorizontalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            VerticalLayout {
+                alignment: center;
+                OsMark {
+                    text: entry.mark-text;
+                    kind: entry.mark-kind;
+                    size: 42px;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 3px;
+                Text {
+                    text: entry.name + " " + entry.version;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.ink;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: entry.size-label + " · " + entry.trust-label;
+                    font-size: 12px;
+                    color: Theme.muted;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+                    VelruButton {
+                        label: "Evidence";
+                        clicked => { AppLogic.view-evidence(entry.id); }
+                    }
+                    VelruButton {
+                        label: "Remove";
+                        clicked => { AppLogic.request-remove-item(entry.id); }
+                    }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        VelruButton {
+            label: "Browse catalogue";
+            quiet: true;
+            clicked => { AppLogic.navigate("catalogue"); }
+        }
+        VelruButton {
+            label: "Refresh USB library";
+            quiet: true;
+            clicked => { AppLogic.reconcile-usb(); }
+        }
+    }
+}
+
+export component VerificationView inherits VerticalLayout {
+    spacing: 14px;
+
+    SectionHeader {
+        title: "Verification result";
+        subtitle: "Integrity, authenticity and boot compatibility are separate checks.";
+    }
+
+    if !AppData.has-job && AppData.verify-name == "": VerticalLayout {
+        spacing: 12px;
+        NoticeBanner { body: "No image verification record is currently selected."; }
+        HorizontalLayout {
+            alignment: start;
+            VelruButton {
+                label: "Back to Library";
+                clicked => { AppLogic.navigate("library"); }
+            }
+        }
+    }
+
+    if AppData.verify-name != "": VerticalLayout {
+        spacing: 14px;
+
+        PanelCard {
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    OsMark {
+                        text: AppData.verify-mark-text;
+                        kind: AppData.verify-mark-kind;
+                        size: 42px;
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text {
+                            text: AppData.verify-name + " " + AppData.verify-version;
+                            font-size: 17px;
+                            font-weight: 700;
+                            color: Theme.ink;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            StatusTag {
+                                label: AppData.verify-badge-label;
+                                tone: AppData.verify-passed ? "good" : "bad";
+                            }
+                        }
+                    }
+                }
+
+                StatRow { label: "SHA-256"; value: AppData.verify-sha256; }
+                StatRow { label: "Publisher signature"; value: AppData.verify-signature; }
+                StatRow { label: "Evidence source"; value: AppData.verify-source; }
+                StatRow { label: "Boot eligibility"; value: AppData.verify-eligibility; show-divider: false; }
+
+                Text {
+                    text: AppData.verify-note;
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if !AppData.verify-passed: NoticeBanner {
+            tone: "bad";
+            body: "Checksum or signature mismatch cannot be overridden. The rejected artifact is never published to the Ventoy boot library.";
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 9px;
+            VelruButton {
+                label: "Back to Library";
+                clicked => { AppLogic.navigate("library"); }
+            }
+            if AppData.verify-passed: VelruButton {
+                label: "Prepare installer";
+                primary: true;
+                clicked => { AppLogic.navigate("handoff"); }
+            }
+            if !AppData.verify-passed: VelruButton {
+                label: "Retry download";
+                primary: true;
+                clicked => { AppLogic.retry-download(); }
+            }
+        }
+    }
+}
+
+export component ImportView inherits VerticalLayout {
+    spacing: 14px;
+
+    SectionHeader {
+        title: "Import custom image";
+        subtitle: "Advanced mode · direct HTTPS URL or an image already on the USB.";
+    }
+
+    NoticeBanner {
+        tone: "warn";
+        title: "Custom images can contain harmful code.";
+        body: "A matching supplied checksum is not proof of publisher authenticity. Strict Secure Boot remains in force.";
+    }
+
+    PanelCard {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            Text {
+                text: "From URL";
+                font-size: 17px;
+                font-weight: 700;
+                color: Theme.ink;
+            }
+
+            VerticalLayout {
+                spacing: 5px;
+                Text {
+                    text: "Direct HTTPS image URL";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: Theme.muted;
+                }
+                VelruTextInput {
+                    placeholder-text: "https://example.org/image.iso";
+                    text <=> AppData.import-url;
+                    edited(v) => { AppLogic.update-import-url(v); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 5px;
+                Text {
+                    text: "Expected SHA-256 (optional)";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: Theme.muted;
+                }
+                VelruTextInput {
+                    placeholder-text: "64 hexadecimal characters";
+                    text <=> AppData.import-hash;
+                    edited(v) => { AppLogic.update-import-hash(v); }
+                }
+            }
+
+            CheckBox {
+                text: "I understand that the publisher is not independently verified.";
+                checked <=> AppData.import-ack;
+                toggled => { AppLogic.toggle-import-ack(self.checked); }
+            }
+
+            Text {
+                text: "Unknown boot compatibility blocks managed hand-off under enabled Secure Boot.";
+                font-size: 12px;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                VelruButton {
+                    label: "Check and import image";
+                    primary: true;
+                    clicked => { AppLogic.submit-import-url(); }
+                }
+            }
+
+            if AppData.import-toast != "": Text {
+                text: AppData.import-toast;
+                font-size: 12px;
+                color: Theme.accent;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    PanelCard {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            Text {
+                text: "Local image";
+                font-size: 17px;
+                font-weight: 700;
+                color: Theme.ink;
+            }
+            Text {
+                text: "On verified live media this picker is strictly confined to the identified Velru USB data partition.";
+                font-size: 14px;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                VelruButton {
+                    label: "Use sample local image";
+                    clicked => { AppLogic.open-local-import-modal(); }
+                }
+            }
+        }
+    }
+}

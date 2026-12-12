@@ -1,0 +1,31 @@
+[package]
+name = "velru-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Slint GUI frontend for Velru"
+
+[[bin]]
+name = "velru-ui"
+path = "src/main.rs"
+
+[features]
+default = ["desktop"]
+desktop = ["slint/renderer-winit-software", "slint/software-renderer-systemfonts"]
+linuxkms = ["slint/backend-linuxkms-noseat", "slint/renderer-software", "slint/software-renderer-systemfonts"]
+
+[dependencies]
+velru-core.workspace = true
+velru-linux.workspace = true
+url.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slint = { version = "=1.8.0", default-features = false, features = ["compat-1-2", "std"] }
+
+[build-dependencies]
+slint-build = "=1.8.0"
+
+[dev-dependencies]
+i-slint-backend-testing = "=1.8.0"

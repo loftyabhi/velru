@@ -1,0 +1,337 @@
+import { Theme } from "../tokens.slint";
+import { AppData, AppLogic, OsCardItem } from "../state.slint";
+import {
+    VelruButton, StatusTag, NoticeBanner, StatRow, OsMark, PanelCard, SectionHeader, VelruTextInput
+} from "../components/common.slint";
+
+component OsListRow inherits Rectangle {
+    in property <OsCardItem> item;
+    in property <string> mode;
+    callback clicked();
+
+    border-radius: 7px;
+    border-width: item.selected || rfs.has-focus ? 2px : 1px;
+    border-color: rfs.has-focus ? Theme.focus
+        : item.selected ? Theme.accent
+        : rta.has-hover ? Theme.accent
+        : Theme.line;
+    background: Theme.panel;
+
+    accessible-role: button;
+    accessible-label: item.name + " " + item.edition + " " + item.version;
+    accessible-action-default => { root.clicked(); }
+
+    rfs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    rta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            rfs.focus();
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: center;
+            OsMark {
+                text: item.mark-text;
+                kind: item.mark-kind;
+                size: 40px;
+            }
+        }
+
+        VerticalLayout {
+            min-width: 140px;
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: item.name;
+                font-size: 15px;
+                font-weight: 700;
+                color: Theme.ink;
+                wrap: word-wrap;
+            }
+            Text {
+                text: item.edition != "" ? item.edition + " · " + item.version : item.version;
+                font-size: 12px;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 5px;
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 5px;
+                StatusTag { label: item.size-label; tone: "neutral"; }
+                StatusTag { label: item.fit-label; tone: item.fit-tone; }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 5px;
+                StatusTag { label: item.publisher-label; tone: "good"; }
+                if mode == "Advanced": StatusTag {
+                    label: item.compat-label;
+                    tone: item.compat-tone;
+                }
+            }
+        }
+    }
+}
+
+export component CatalogueView inherits VerticalLayout {
+    spacing: 12px;
+
+    SectionHeader {
+        title: "Choose an operating system";
+        subtitle: "Download an official installer to your Velru USB.";
+        show-mode-switch: true;
+        mode: AppData.mode;
+        mode-changed(m) => { AppLogic.set-mode(m); }
+    }
+
+    NoticeBanner {
+        body: AppData.catalogue-notice;
+        tone: AppData.catalogue-notice-tone;
+    }
+
+    HorizontalLayout {
+        spacing: 15px;
+        alignment: stretch;
+
+        // Left column: catalogue list (alignment: start keeps cards at natural intrinsic height)
+        VerticalLayout {
+            horizontal-stretch: 12;
+            alignment: start;
+            spacing: 10px;
+
+            if AppData.mode == "Smart" && AppData.show-recommendation: Rectangle {
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.accent;
+                background: Theme.soft;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "RECOMMENDED FOR THIS PC";
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: Theme.muted;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        OsMark {
+                            text: AppData.rec-mark-text;
+                            kind: AppData.rec-mark-kind;
+                            size: 40px;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: AppData.rec-title;
+                                font-size: 15px;
+                                font-weight: 700;
+                                color: Theme.ink;
+                            }
+                            Text {
+                                text: AppData.rec-subtitle;
+                                font-size: 12px;
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            VelruButton {
+                                label: "Select";
+                                quiet: true;
+                                clicked => { AppLogic.select-os(AppData.os-list.length > 0 ? AppData.os-list[0].id : ""); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            VelruTextInput {
+                placeholder-text: "Search operating systems";
+                text <=> AppData.search-query;
+                edited(v) => { AppLogic.search-changed(v); }
+            }
+
+            if AppData.os-list.length == 0: PanelCard {
+                VerticalLayout {
+                    padding: 16px;
+                    Text {
+                        text: "No matching operating systems.";
+                        font-size: 14px;
+                        color: Theme.muted;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: start;
+                spacing: 8px;
+                for item in AppData.os-list: OsListRow {
+                    item: item;
+                    mode: AppData.mode;
+                    clicked => { AppLogic.select-os(item.id); }
+                }
+            }
+
+            if AppData.mode == "Advanced": HorizontalLayout {
+                alignment: start;
+                VelruButton {
+                    label: "Import custom image";
+                    quiet: true;
+                    clicked => { AppLogic.navigate("import"); }
+                }
+            }
+        }
+
+        // Right column: selected OS inspector
+        VerticalLayout {
+            horizontal-stretch: 10;
+            alignment: start;
+
+            PanelCard {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 8px;
+                    alignment: start;
+
+                    if !AppData.has-selected-os: Text {
+                        text: "Select an operating system from the catalogue to review storage fit and verification details.";
+                        font-size: 14px;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+
+                    if AppData.has-selected-os: VerticalLayout {
+                        spacing: 4px;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            OsMark {
+                                text: AppData.selected-os.mark-text;
+                                kind: AppData.selected-os.mark-kind;
+                                size: 40px;
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: AppData.selected-os.edition != ""
+                                        ? AppData.selected-os.name + " " + AppData.selected-os.edition
+                                        : AppData.selected-os.name;
+                                    font-size: 17px;
+                                    font-weight: 700;
+                                    color: Theme.ink;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: AppData.selected-os.version + " · " + AppData.selected-os.arch;
+                                    font-size: 13px;
+                                    color: Theme.muted;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: AppData.selected-os.desc;
+                            font-size: 13px;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+
+                        StatRow {
+                            label: "Download size";
+                            value: AppData.selected-os.size-label;
+                        }
+                        StatRow {
+                            label: "USB storage";
+                            value: AppData.selected-os.fit-label;
+                        }
+                        StatRow {
+                            label: "Publisher";
+                            value: AppData.selected-os.publisher-label;
+                            badge-tone: "good";
+                        }
+                        StatRow {
+                            label: "Boot compatibility";
+                            value: AppData.selected-os.compat-label;
+                            badge-tone: AppData.selected-os.compat-tone;
+                            show-divider: AppData.mode == "Advanced";
+                        }
+
+                        if AppData.mode == "Advanced": VerticalLayout {
+                            spacing: 0px;
+                            StatRow {
+                                label: "Source";
+                                value: AppData.selected-os.source-label;
+                            }
+                            StatRow {
+                                label: "Secure Boot path";
+                                value: AppData.selected-os.secure-boot-label;
+                            }
+                            StatRow {
+                                label: "Evidence IDs";
+                                value: AppData.selected-os.evidence-label;
+                                show-divider: false;
+                            }
+                        }
+
+                        Text {
+                            text: "The downloaded image will still require integrity and authenticity checks before Ventoy publication.";
+                            font-size: 12px;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            padding-top: 4px;
+                            VelruButton {
+                                label: "Download image";
+                                primary: true;
+                                enabled: AppData.can-download;
+                                clicked => { AppLogic.start-download(); }
+                            }
+                        }
+
+                        if AppData.download-block-reason != "": Text {
+                            text: AppData.download-block-reason;
+                            font-size: 12px;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,486 @@
+import { Theme } from "../tokens.slint";
+
+export component VelruButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> quiet: false;
+    in property <bool> enabled: true;
+    in property <bool> pressed-state: false;
+    callback clicked();
+
+    border-radius: 6px;
+    min-height: 36px;
+    border-width: (primary && enabled) || pressed-state || fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus ? Theme.focus
+        : !enabled ? Theme.line
+        : primary ? Theme.accent
+        : pressed-state ? Theme.accent
+        : ta.has-hover ? Theme.accent
+        : Theme.line;
+    background: !enabled ? Theme.disabled-bg
+        : primary ? Theme.accent
+        : pressed-state ? Theme.soft
+        : quiet ? transparent
+        : Theme.panel;
+
+    accessible-role: button;
+    accessible-label: enabled ? label : label + " (unavailable)";
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == "\n") {
+                if (root.enabled) {
+                    root.clicked();
+                }
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            color: !root.enabled ? Theme.disabled-ink
+                : root.primary ? Theme.on-accent
+                : Theme.ink;
+        }
+    }
+}
+
+export component StatusTag inherits Rectangle {
+    in property <string> label;
+    in property <string> tone: "neutral"; // neutral | good | warn | bad
+
+    border-radius: 4px;
+    border-width: tone == "neutral" ? 1px : 0px;
+    border-color: Theme.line;
+    background: tone == "good" ? Theme.soft
+        : tone == "warn" ? Theme.warn-bg
+        : tone == "bad" ? Theme.bad-bg
+        : transparent;
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        padding-top: 3px;
+        padding-bottom: 3px;
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: 700;
+            color: tone == "good" ? Theme.accent
+                : tone == "warn" ? Theme.warn
+                : tone == "bad" ? Theme.bad
+                : Theme.muted;
+        }
+    }
+}
+
+export component NoticeBanner inherits Rectangle {
+    in property <string> title: "";
+    in property <string> body;
+    in property <string> tone: "info"; // info | warn | bad
+
+    background: tone == "warn" ? Theme.warn-bg
+        : tone == "bad" ? Theme.bad-bg
+        : Theme.soft;
+    border-radius: 4px;
+
+    HorizontalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        Rectangle {
+            width: 4px;
+            border-top-left-radius: 4px;
+            border-bottom-left-radius: 4px;
+            background: tone == "warn" ? Theme.warn
+                : tone == "bad" ? Theme.bad
+                : Theme.accent;
+        }
+
+        VerticalLayout {
+            padding-left: 13px;
+            padding-right: 13px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 4px;
+            horizontal-stretch: 1;
+
+            if title != "": Text {
+                text: root.title;
+                font-size: 13px;
+                font-weight: 700;
+                wrap: word-wrap;
+                color: tone == "warn" ? Theme.warn
+                    : tone == "bad" ? Theme.bad
+                    : Theme.ink;
+            }
+            Text {
+                text: root.body;
+                font-size: 13px;
+                wrap: word-wrap;
+                color: tone == "warn" ? Theme.warn
+                    : tone == "bad" ? Theme.bad
+                    : Theme.ink;
+            }
+        }
+    }
+}
+
+export component StatRow inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value: "";
+    in property <string> badge-tone: ""; // empty = plain value, otherwise StatusTag
+    in property <bool> show-divider: true;
+
+    spacing: 0px;
+    alignment: start;
+
+    HorizontalLayout {
+        padding-top: 7px;
+        padding-bottom: 7px;
+        spacing: 12px;
+        alignment: space-between;
+
+        Text {
+            text: root.label;
+            font-size: 13px;
+            color: Theme.muted;
+            vertical-alignment: center;
+            min-width: 110px;
+            horizontal-stretch: 0;
+        }
+
+        if root.badge-tone != "": StatusTag {
+            label: root.value;
+            tone: root.badge-tone;
+        }
+
+        if root.badge-tone == "": Text {
+            text: root.value;
+            font-size: 13px;
+            font-weight: 700;
+            color: Theme.ink;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            horizontal-stretch: 1;
+            wrap: word-wrap;
+        }
+    }
+
+    if root.show-divider: Rectangle {
+        height: 1px;
+        background: Theme.hairline;
+    }
+}
+
+export component VelruTextInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text: "";
+    in property <bool> password: false;
+    callback edited(string);
+
+    height: 38px;
+    border-radius: 6px;
+    border-width: ti.has-focus ? 2px : 1px;
+    border-color: ti.has-focus ? Theme.focus : Theme.line;
+    background: Theme.panel;
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        alignment: start;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+
+            ti := TextInput {
+                text <=> root.text;
+                font-size: 14px;
+                color: Theme.ink;
+                input-type: root.password ? InputType.password : InputType.text;
+                single-line: true;
+                edited => { root.edited(self.text); }
+            }
+        }
+    }
+
+    if root.text == "" && root.placeholder-text != "": Text {
+        x: 12px;
+        y: (parent.height - self.height) / 2;
+        text: root.placeholder-text;
+        font-size: 14px;
+        color: Theme.muted;
+        accessible-role: none;
+    }
+}
+
+export component OsMark inherits Rectangle {
+    in property <string> text;
+    in property <string> kind: "custom";
+    in property <length> size: 42px;
+
+    width: size;
+    height: size;
+    border-radius: 8px;
+    background: Theme.os-mark-color(kind);
+
+    Text {
+        text: root.text;
+        color: #ffffff;
+        font-size: size >= 42px ? 18px : 16px;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component ProgressBar inherits Rectangle {
+    in property <int> percent: 0;
+
+    height: 10px;
+    border-radius: 4px;
+    background: Theme.track;
+    border-width: 1px;
+    border-color: Theme.line;
+    clip: true;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        height: parent.height;
+        width: parent.width * Math.clamp(root.percent, 0, 100) / 100;
+        background: Theme.accent;
+    }
+}
+
+export component ModeSwitch inherits Rectangle {
+    in property <string> mode;
+    callback changed(string);
+
+    background: Theme.sidebar;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: 7px;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 4px;
+
+        for m in ["Smart", "Advanced"]: Rectangle {
+            border-radius: 5px;
+            border-width: (root.mode == m) || mfs.has-focus ? 1px : 0px;
+            border-color: mfs.has-focus ? Theme.focus : Theme.line;
+            background: root.mode == m ? Theme.panel : transparent;
+
+            accessible-role: button;
+            accessible-label: m + " mode";
+            accessible-action-default => { root.changed(m); }
+
+            mfs := FocusScope {
+                key-pressed(e) => {
+                    if (e.text == " " || e.text == "\n") {
+                        root.changed(m);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    mfs.focus();
+                    root.changed(m);
+                }
+            }
+            HorizontalLayout {
+                padding-left: 11px;
+                padding-right: 11px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                Text {
+                    text: m;
+                    font-size: 13px;
+                    font-weight: root.mode == m ? 700 : 600;
+                    color: root.mode == m ? Theme.ink : Theme.muted;
+                }
+            }
+        }
+    }
+}
+
+export component PanelCard inherits Rectangle {
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: 8px;
+}
+
+export component SectionHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> show-mode-switch: false;
+    in property <string> mode: "Smart";
+    callback mode-changed(string);
+
+    spacing: 16px;
+    alignment: space-between;
+
+    VerticalLayout {
+        spacing: 4px;
+        horizontal-stretch: 1;
+        Text {
+            text: root.title;
+            font-size: 26px;
+            font-weight: 700;
+            color: Theme.ink;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.subtitle;
+            font-size: 15px;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+    }
+
+    if root.show-mode-switch: VerticalLayout {
+        alignment: start;
+        ModeSwitch {
+            mode: root.mode;
+            changed(m) => { root.mode-changed(m); }
+        }
+    }
+}
+
+export component StageRow inherits HorizontalLayout {
+    in property <string> badge;
+    in property <string> title;
+    in property <string> detail: "";
+
+    spacing: 10px;
+    alignment: start;
+
+    Rectangle {
+        width: 26px;
+        height: 26px;
+        border-radius: 13px;
+        background: Theme.soft;
+        border-width: 1px;
+        border-color: Theme.line;
+        Text {
+            text: root.badge;
+            font-size: 13px;
+            font-weight: 700;
+            color: Theme.accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    VerticalLayout {
+        spacing: 2px;
+        horizontal-stretch: 1;
+        Text {
+            text: root.title;
+            font-size: 14px;
+            font-weight: 700;
+            color: Theme.ink;
+            wrap: word-wrap;
+        }
+        if root.detail != "": Text {
+            text: root.detail;
+            font-size: 13px;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> active: false;
+    in property <bool> compact: false;
+    callback clicked();
+
+    height: 40px;
+    border-radius: 6px;
+    border-width: nfs.has-focus ? 2px : (active ? 1px : 0px);
+    border-color: nfs.has-focus ? Theme.focus : Theme.line;
+    background: active ? Theme.soft
+        : nta.has-hover ? Theme.panel
+        : transparent;
+
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+
+    nfs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    nta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            nfs.focus();
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: compact ? 8px : 12px;
+        padding-right: compact ? 8px : 12px;
+        spacing: 10px;
+        alignment: compact ? center : start;
+
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                width: 18px;
+                height: 18px;
+                colorize: active ? Theme.ink : Theme.muted;
+            }
+        }
+        if !compact: Text {
+            text: root.label;
+            font-size: 14px;
+            font-weight: active ? 700 : 600;
+            color: active ? Theme.ink : Theme.muted;
+            vertical-alignment: center;
+        }
+    }
+}
