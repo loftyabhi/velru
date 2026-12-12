@@ -1,0 +1,18 @@
+# EXP-20261212-17: P7-01 signed static catalogue client, expiry, rollback, and key rotation
+
+- **Phase / requirement / ADR:** P7 (`P7-01`, ADR-009, §§6.2–6.3, §14)
+- **Hypothesis:** Verifying detached OpenPGP signatures on both `trust-root.json` (key rotation) and `catalogue.json` against pinned fingerprints via `gpgv`, enforcing monotonic `root_version` / `catalogue_version` (rollback protection), checking host wall-clock sanity and expiry bounds before atomically writing `/catalogue/`, and blocking curated Smart downloads when cached metadata expires prevent compromised hosts or stale mirrors from downgrading or spoofing releases while preserving offline browsing.
+- **Environment:**
+  - Toolchain: `1.85.0` pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) (MSRV `1.75` compatible, locked [`Cargo.lock`](../../Cargo.lock)).
+  - Core implementation: [`crates/velru-core/src/catalogue/signed.rs`](../../crates/velru-core/src/catalogue/signed.rs), [`crates/velru-core/src/app.rs`](../../crates/velru-core/src/app.rs), [`crates/velru-cli/src/main.rs`](../../crates/velru-cli/src/main.rs), static baseline manifest [`catalogue/catalogue.json`](../../catalogue/catalogue.json).
+- **Setup and reproducible steps:**
+  - Static PR schema validation pipeline (`velru catalogue validate catalogue/catalogue.json --json` executed in [`.github/workflows/rust-ci.yml`](../../.github/workflows/rust-ci.yml)): verifies schema version, duplicate release IDs, `expires_at_unix > published_at_unix`, strict mirror URLs, SHA-256 hex formatting, and pinned openpgp fingerprints cleanly without signing secrets.
+  - Core policy & negative suite ([`crates/velru-core/tests/p7_signed_catalogue.rs`](../../crates/velru-core/tests/p7_signed_catalogue.rs)): tests initial signed refresh (`v2`), rollback rejection (`v2 -> v1`) preserving cached `v2`, root-signed key rotation (`KEY_CAT_A -> KEY_CAT_B` retiring `KEY_CAT_A`), rejection of manifests signed by retired keys without mutating prior cache, expiry & invalid wall-clock rejection (`now < MINIMUM_SANE_UNIX_EPOCH`), offline expired-cache browsing (`CatalogueFreshness::Expired`), and Smart-download blocking on expired cached metadata.
+  - Real adapter integration ([`crates/velru-linux/tests/p7_catalogue_refresh.rs`](../../crates/velru-linux/tests/p7_catalogue_refresh.rs)): generates ephemeral `ed25519` OpenPGP root and catalogue keys with `gpg`, fetches `trust-root.json` + `.sig` and `catalogue.json` + `.sig` over real HTTP via `LinuxHttpAdapter`, verifies signatures through real `gpgv` (`LinuxGpgvVerifier`), and proves tampered payloads fail with `ErrorCode::SignatureInvalid`.
+- **Actual result / measurements:**
+  - Local checks (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`): **33/33 tests passed** (`velru-cli` `1`, `velru-core` `8 + 5 + 3 + 3 + 2 + 2`, `velru-linux` `3 + 2 + 2 + 1 + 1`).
+  - `./target/debug/velru catalogue validate catalogue/catalogue.json --check-expiry --json`: `valid: true`, `catalogue_version: 1`, `releases: 4`, `expires_at_unix: 1830297600`.
+- **Outcome:** Pass (P7-01 signed static catalogue client, schema validator, rollback/expiry/rotation policies, and offline cache handling; CI run links added upon push verification).
+- **Limitations and follow-up:**
+  - Production Velru root/catalogue signing keys remain unprovisioned until the P8 release signing ceremony; `velru catalogue refresh` requires explicit pinned `--keyring` / `--fingerprint` arguments cleanly without guessing an unpinned key.
+  - Rollback-resistant state on the USB data partition can still be altered by a caller with physical/root disk access (`§6.3`).

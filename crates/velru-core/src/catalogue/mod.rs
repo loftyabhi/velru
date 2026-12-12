@@ -1,6 +1,7 @@
 //! Typed catalogue models, strict schema validation, compatibility evaluation, and embedded fixture (`P3-01`).
 
 pub mod fixture;
+pub mod signed;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -11,6 +12,14 @@ use crate::policy::url_policy::{validate_url, UrlPolicy};
 use crate::verification::is_valid_sha256_hex;
 
 pub use fixture::embedded_fixture_catalogue;
+pub use signed::{
+    check_metadata_window, inspect_cached_manifest_status, parse_and_validate_catalogue_manifest,
+    parse_and_validate_trust_root, validate_catalogue_manifest_schema, CatalogueFreshness,
+    CatalogueRefreshReport, CatalogueTrustRoot, SignedCatalogueManifest, CACHE_CATALOGUE_REL,
+    CACHE_CATALOGUE_SIG_REL, CACHE_TRUST_ROOT_REL, CACHE_TRUST_ROOT_SIG_REL,
+    DEFAULT_CATALOGUE_SIG_URL, DEFAULT_CATALOGUE_URL, MAX_CATALOGUE_MANIFEST_BYTES,
+    MAX_TRUST_METADATA_BYTES, MINIMUM_SANE_UNIX_EPOCH,
+};
 
 /// Catalogue compatibility support classification (§6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

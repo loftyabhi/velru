@@ -6,7 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 use crate::catalogue::{
-    assess_compatibility, embedded_fixture_catalogue, CompatibilityAssessment, ReleaseEntry,
+    assess_compatibility, embedded_fixture_catalogue, inspect_cached_manifest_status,
+    parse_and_validate_catalogue_manifest, parse_and_validate_trust_root, CatalogueFreshness,
+    CatalogueRefreshReport, CatalogueTrustRoot, CompatibilityAssessment, ReleaseEntry,
+    CACHE_CATALOGUE_REL, CACHE_CATALOGUE_SIG_REL, CACHE_TRUST_ROOT_REL, CACHE_TRUST_ROOT_SIG_REL,
+    MAX_CATALOGUE_MANIFEST_BYTES, MAX_TRUST_METADATA_BYTES,
 };
 use crate::download::{plan_resume, JobRecord, JobState};
 use crate::error::{ErrorCode, VelruError};
@@ -227,7 +231,7 @@ pub fn inspect_recovery(
     Ok((report, active_session, verified_mount))
 }
 
-/// List embedded fixture catalogue releases with live host compatibility assessments (`velru catalogue list`).
+/// List embedded fixture catalogue releases with live host compatibility assessments.
 pub fn list_catalogue(
     probe: &dyn DeviceProbe,
 ) -> Result<Vec<(ReleaseEntry, CompatibilityAssessment)>, VelruError> {
@@ -241,7 +245,200 @@ pub fn list_catalogue(
         .collect())
 }
 
-/// Execute curated catalogue download (`P3-02`, `P3-03`, `P3-04`, `P3-05`).
+/// Inspect active USB catalogue cache (if present on a mounted verified USB) or fall back to the embedded baseline (`P7-01`, §6.3).
+pub fn list_active_catalogue(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+) -> Result<
+    (
+        CatalogueFreshness,
+        Vec<(ReleaseEntry, CompatibilityAssessment)>,
+    ),
+    VelruError,
+> {
+    let inventory = probe.inventory()?;
+    if let Ok((session, mount)) = ensure_verified_usb_mount(probe, mounter, false, false) {
+        if let Ok(Some((freshness, releases))) =
+            read_cached_catalogue(store, &session, &mount, now_unix_secs())
+        {
+            let items = releases
+                .into_iter()
+                .map(|entry| {
+                    let compat = assess_compatibility(&inventory, &entry);
+                    (entry, compat)
+                })
+                .collect();
+            return Ok((freshness, items));
+        }
+    }
+    let items = embedded_fixture_catalogue()
+        .into_iter()
+        .map(|entry| {
+            let compat = assess_compatibility(&inventory, &entry);
+            (entry, compat)
+        })
+        .collect();
+    Ok((CatalogueFreshness::EmbeddedBaseline, items))
+}
+
+fn read_cached_catalogue(
+    store: &dyn DurableUsbStore,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+    now_unix: u64,
+) -> Result<Option<(CatalogueFreshness, Vec<ReleaseEntry>)>, VelruError> {
+    if !store.file_exists(session, mount, CACHE_CATALOGUE_REL)?
+        || !store.file_exists(session, mount, CACHE_TRUST_ROOT_REL)?
+    {
+        return Ok(None);
+    }
+    let raw_root = store.read_bounded_file(
+        session,
+        mount,
+        CACHE_TRUST_ROOT_REL,
+        MAX_TRUST_METADATA_BYTES,
+    )?;
+    let trust_root: CatalogueTrustRoot = serde_json::from_slice(&raw_root).map_err(|e| {
+        VelruError::new(
+            ErrorCode::RecoveryRequired,
+            format!("Corrupt cached trust-root.json: {e}"),
+        )
+    })?;
+    let raw_cat = store.read_bounded_file(
+        session,
+        mount,
+        CACHE_CATALOGUE_REL,
+        MAX_CATALOGUE_MANIFEST_BYTES,
+    )?;
+    let (manifest, freshness) = inspect_cached_manifest_status(&raw_cat, &trust_root, now_unix)?;
+    Ok(Some((freshness, manifest.releases)))
+}
+
+/// Fetch, cryptographically verify, enforce rollback/expiry/key-rotation, and atomically cache signed static catalogue metadata (`P7-01`, §6.3).
+///
+/// Prior valid cached metadata on USB is preserved untouched if any network, signature, expiry, or rollback check fails.
+#[allow(clippy::too_many_arguments)]
+pub fn refresh_signed_catalogue(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    verifier: &dyn SignatureVerifierPort,
+    store: &dyn DurableUsbStore,
+    bootstrap_root: &CatalogueTrustRoot,
+    root_keyring: &[u8],
+    catalogue_keyring: &[u8],
+    catalogue_url: &str,
+    catalogue_sig_url: &str,
+    root_rotation: Option<(&str, &str)>,
+    url_policy_override: Option<UrlPolicy>,
+    now_unix_override: Option<u64>,
+) -> Result<CatalogueRefreshReport, VelruError> {
+    let now_unix = now_unix_override.unwrap_or_else(now_unix_secs);
+    let policy = url_policy_override.unwrap_or(UrlPolicy::StrictPublicHttps);
+    validate_url(catalogue_url, &policy)?;
+    validate_url(catalogue_sig_url, &policy)?;
+    if let Some((r_url, r_sig_url)) = root_rotation {
+        validate_url(r_url, &policy)?;
+        validate_url(r_sig_url, &policy)?;
+    }
+
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+
+    // Determine currently trusted root (persisted cache if higher version, else caller's pinned bootstrap root).
+    let mut active_root = bootstrap_root.clone();
+    if store.file_exists(&session, &mount, CACHE_TRUST_ROOT_REL)? {
+        let cached_root_raw = store.read_bounded_file(
+            &session,
+            &mount,
+            CACHE_TRUST_ROOT_REL,
+            MAX_TRUST_METADATA_BYTES,
+        )?;
+        if let Ok(cached_root) = serde_json::from_slice::<CatalogueTrustRoot>(&cached_root_raw) {
+            if cached_root.root_version >= active_root.root_version {
+                active_root = cached_root;
+            }
+        }
+    }
+
+    let min_cat_version = if store.file_exists(&session, &mount, CACHE_CATALOGUE_REL)? {
+        let raw_cat = store.read_bounded_file(
+            &session,
+            &mount,
+            CACHE_CATALOGUE_REL,
+            MAX_CATALOGUE_MANIFEST_BYTES,
+        )?;
+        serde_json::from_slice::<crate::catalogue::SignedCatalogueManifest>(&raw_cat)
+            .map(|m| m.catalogue_version)
+            .unwrap_or(1)
+    } else {
+        1
+    };
+
+    // Optional key rotation step: verify new trust-root signed by existing active root keys FIRST.
+    let mut rotated_root_bytes: Option<(Vec<u8>, Vec<u8>)> = None;
+    let mut rotated = false;
+    if let Some((r_url, r_sig_url)) = root_rotation {
+        let r_bytes = http.fetch_bounded_bytes(r_url, &policy, MAX_TRUST_METADATA_BYTES)?;
+        let r_sig_bytes = http.fetch_bounded_bytes(r_sig_url, &policy, MAX_TRUST_METADATA_BYTES)?;
+        let root_pins: Vec<&str> = active_root
+            .root_key_fingerprints
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let _ = verifier.verify_detached(&r_bytes, &r_sig_bytes, root_keyring, &root_pins)?;
+        let new_root = parse_and_validate_trust_root(&r_bytes, Some(&active_root), now_unix)?;
+        rotated = new_root.root_version > active_root.root_version
+            || new_root.catalogue_key_fingerprints != active_root.catalogue_key_fingerprints;
+        active_root = new_root;
+        rotated_root_bytes = Some((r_bytes, r_sig_bytes));
+    } else {
+        // Confirm active trust root itself is not expired before accepting manifest updates under it.
+        crate::catalogue::check_metadata_window(
+            active_root.published_at_unix,
+            active_root.expires_at_unix,
+            now_unix,
+            "catalogue trust-root",
+        )?;
+    }
+
+    // Fetch & verify signed catalogue.json against active catalogue signing keys BEFORE mutating USB cache.
+    let cat_bytes =
+        http.fetch_bounded_bytes(catalogue_url, &policy, MAX_CATALOGUE_MANIFEST_BYTES)?;
+    let cat_sig_bytes =
+        http.fetch_bounded_bytes(catalogue_sig_url, &policy, MAX_TRUST_METADATA_BYTES)?;
+    let cat_pins: Vec<&str> = active_root
+        .catalogue_key_fingerprints
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let sig_out =
+        verifier.verify_detached(&cat_bytes, &cat_sig_bytes, catalogue_keyring, &cat_pins)?;
+    let manifest = parse_and_validate_catalogue_manifest(&cat_bytes, min_cat_version, now_unix)?;
+
+    // All cryptographic, expiry, and rollback checks passed — atomically commit cache files.
+    if let Some((r_bytes, r_sig)) = rotated_root_bytes {
+        store.write_atomic_fsync(&session, &mount, CACHE_TRUST_ROOT_REL, &r_bytes)?;
+        store.write_atomic_fsync(&session, &mount, CACHE_TRUST_ROOT_SIG_REL, &r_sig)?;
+    } else if !store.file_exists(&session, &mount, CACHE_TRUST_ROOT_REL)? {
+        let bootstrap_bytes = serde_json::to_vec_pretty(&active_root)
+            .map_err(|e| VelruError::new(ErrorCode::Io, format!("Serialize trust-root: {e}")))?;
+        store.write_atomic_fsync(&session, &mount, CACHE_TRUST_ROOT_REL, &bootstrap_bytes)?;
+    }
+    store.write_atomic_fsync(&session, &mount, CACHE_CATALOGUE_REL, &cat_bytes)?;
+    store.write_atomic_fsync(&session, &mount, CACHE_CATALOGUE_SIG_REL, &cat_sig_bytes)?;
+
+    Ok(CatalogueRefreshReport {
+        catalogue_version: manifest.catalogue_version,
+        root_version: active_root.root_version,
+        release_count: manifest.releases.len(),
+        signer_fingerprint: sig_out.signer_fingerprint,
+        expires_at_unix: manifest.expires_at_unix,
+        rotated_trust_root: rotated,
+    })
+}
+
+/// Execute curated catalogue download (`P3-02`, `P3-03`, `P3-04`, `P3-05`, `P7-01`).
 #[allow(clippy::too_many_arguments)]
 pub fn download_curated_release(
     probe: &dyn DeviceProbe,
@@ -253,7 +450,21 @@ pub fn download_curated_release(
     url_policy_override: Option<UrlPolicy>,
     keyring_override: Option<&[u8]>,
 ) -> Result<(JobRecord, ImageReceipt), VelruError> {
-    let release = embedded_fixture_catalogue()
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let active_releases = match read_cached_catalogue(store, &session, &mount, now_unix_secs()) {
+        Ok(Some((CatalogueFreshness::Expired { reason, .. }, _))) => {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                format!(
+                    "Cached signed catalogue expired ({reason}); refresh catalogue metadata before starting a curated Smart download"
+                ),
+            ));
+        }
+        Ok(Some((CatalogueFreshness::Fresh { .. }, releases))) => releases,
+        _ => embedded_fixture_catalogue(),
+    };
+
+    let release = active_releases
         .into_iter()
         .find(|r| r.release_id == release_id)
         .ok_or_else(|| {
@@ -262,8 +473,6 @@ pub fn download_curated_release(
                 format!("Unknown release_id {release_id:?} in curated catalogue"),
             )
         })?;
-
-    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
     let url = release
         .image
         .mirrors

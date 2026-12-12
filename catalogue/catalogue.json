@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "catalogue_version": 1,
+  "published_at_unix": 1797080000,
+  "expires_at_unix": 1830297600,
+  "releases": [
+    {
+      "architecture": "x86_64",
+      "display_name": "Debian Live 13.6.0 (Standard)",
+      "distribution": "debian",
+      "image": {
+        "filename": "debian-live-13.6.0-amd64-standard.iso",
+        "format": "iso",
+        "mirrors": [
+          "https://cdimage.debian.org/cdimage/archive/13.6.0-live/amd64/iso-hybrid/debian-live-13.6.0-amd64-standard.iso",
+          "https://cdimage.debian.org/debian-cd/13.6.0-live/amd64/iso-hybrid/debian-live-13.6.0-amd64-standard.iso"
+        ],
+        "sha256": "00aaed9a8c77c42a6469a1a11f33765ebe3066b0331dcea6895d41d5fc591344",
+        "size_bytes": 2018148352
+      },
+      "installation": {
+        "mode": "guided",
+        "strategy": "ventoy-iso"
+      },
+      "publisher_requirements": {
+        "firmware": [
+          "uefi",
+          "legacy-bios"
+        ],
+        "minimum_disk_bytes": 10000000000,
+        "minimum_ram_mib": 2048
+      },
+      "publisher_verification": {
+        "checksum_url": "https://cdimage.debian.org/cdimage/archive/13.6.0-live/amd64/iso-hybrid/SHA512SUMS",
+        "key_fingerprint": "DF9B9C49EAA9298432589D76DA87E80D6294BE9B",
+        "method": "trusted-catalogue-digest",
+        "signature_url": "https://cdimage.debian.org/cdimage/archive/13.6.0-live/amd64/iso-hybrid/SHA512SUMS.sign"
+      },
+      "release_id": "debian-live-13.6.0-amd64-standard",
+      "release_notes_url": "https://www.debian.org/releases/trixie/",
+      "schema_version": 1,
+      "tested_compatibility": {
+        "evidence_ids": [
+          "EXP-20261211-02",
+          "EXP-20261211-04",
+          "EXP-20261212-11"
+        ],
+        "legacy_bios": "supported",
+        "secure_boot_strict": "supported",
+        "uefi": "supported",
+        "ventoy_version": "1.1.19"
+      },
+      "trusted_catalogue_version": 1,
+      "version": "13.6.0"
+    },
+    {
+      "architecture": "x86_64",
+      "display_name": "Linux Mint 22.3 Cinnamon",
+      "distribution": "linuxmint",
+      "image": {
+        "filename": "linuxmint-22.3-cinnamon-64bit.iso",
+        "format": "iso",
+        "mirrors": [
+          "https://mirrors.edge.kernel.org/linuxmint/stable/22.3/linuxmint-22.3-cinnamon-64bit.iso"
+        ],
+        "sha256": "a081ab202cfda17f6924128dbd2de8b63518ac0531bcfe3f1a1b88097c459bd4",
+        "size_bytes": 3091660800
+      },
+      "installation": {
+        "mode": "guided",
+        "strategy": "ventoy-iso"
+      },
+      "publisher_requirements": {
+        "firmware": [
+          "uefi",
+          "legacy-bios"
+        ],
+        "minimum_disk_bytes": 20000000000,
+        "minimum_ram_mib": 2048
+      },
+      "publisher_verification": {
+        "checksum_url": "https://mirrors.edge.kernel.org/linuxmint/stable/22.3/sha256sum.txt",
+        "key_fingerprint": "27DEB15644C6B3CF3BD7D291300F846BA25BAE09",
+        "method": "openpgp-checksum-file",
+        "signature_url": "https://mirrors.edge.kernel.org/linuxmint/stable/22.3/sha256sum.txt.gpg"
+      },
+      "release_id": "linuxmint-22.3-cinnamon-x86_64",
+      "release_notes_url": "https://linuxmint.com/rel_zena.php",
+      "schema_version": 1,
+      "tested_compatibility": {
+        "evidence_ids": [],
+        "legacy_bios": "untested",
+        "secure_boot_strict": "untested",
+        "uefi": "untested",
+        "ventoy_version": null
+      },
+      "trusted_catalogue_version": 1,
+      "version": "22.3"
+    },
+    {
+      "architecture": "x86_64",
+      "display_name": "Ubuntu 24.04.4 LTS Desktop",
+      "distribution": "ubuntu",
+      "image": {
+        "filename": "ubuntu-24.04.4-desktop-amd64.iso",
+        "format": "iso",
+        "mirrors": [
+          "https://releases.ubuntu.com/noble/ubuntu-24.04.4-desktop-amd64.iso"
+        ],
+        "sha256": "3a4c9877b483ab46d7c3fbe165a0db275e1ae3cfe56a5657e5a47c2f99a99d1e",
+        "size_bytes": 6655619072
+      },
+      "installation": {
+        "mode": "guided",
+        "strategy": "ventoy-iso"
+      },
+      "publisher_requirements": {
+        "firmware": [
+          "uefi",
+          "legacy-bios"
+        ],
+        "minimum_disk_bytes": 25000000000,
+        "minimum_ram_mib": 4096
+      },
+      "publisher_verification": {
+        "checksum_url": "https://releases.ubuntu.com/noble/SHA256SUMS",
+        "key_fingerprint": "843938DF228D22F7B3742BC0D94AA3F0EFE21092",
+        "method": "openpgp-checksum-file",
+        "signature_url": "https://releases.ubuntu.com/noble/SHA256SUMS.gpg"
+      },
+      "release_id": "ubuntu-24.04.4-desktop-amd64",
+      "release_notes_url": "https://discourse.ubuntu.com/t/noble-numbat-release-notes/39890",
+      "schema_version": 1,
+      "tested_compatibility": {
+        "evidence_ids": [],
+        "legacy_bios": "untested",
+        "secure_boot_strict": "untested",
+        "uefi": "untested",
+        "ventoy_version": null
+      },
+      "trusted_catalogue_version": 1,
+      "version": "24.04.4"
+    },
+    {
+      "architecture": "x86_64",
+      "display_name": "Fedora Workstation 44 Live",
+      "distribution": "fedora",
+      "image": {
+        "filename": "Fedora-Workstation-Live-44-1.7.x86_64.iso",
+        "format": "iso",
+        "mirrors": [
+          "https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Workstation/x86_64/iso/Fedora-Workstation-Live-44-1.7.x86_64.iso",
+          "https://mirrors.kernel.org/fedora/releases/44/Workstation/x86_64/iso/Fedora-Workstation-Live-44-1.7.x86_64.iso"
+        ],
+        "sha256": "1620295f6a00c27c3208f0c00b8ece4eab1ec69b9002152d97488bf26a426ddf",
+        "size_bytes": 2851612672
+      },
+      "installation": {
+        "mode": "guided",
+        "strategy": "ventoy-iso"
+      },
+      "publisher_requirements": {
+        "firmware": [
+          "uefi",
+          "legacy-bios"
+        ],
+        "minimum_disk_bytes": 20000000000,
+        "minimum_ram_mib": 2048
+      },
+      "publisher_verification": {
+        "checksum_url": "https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Workstation/x86_64/iso/Fedora-Workstation-44-1.7-x86_64-CHECKSUM",
+        "key_fingerprint": "36F612DCF27F7D1A48A835E4DBFCF71C6D9F90A6",
+        "method": "openpgp-clearsigned-checksum",
+        "signature_url": null
+      },
+      "release_id": "fedora-workstation-44-x86_64",
+      "release_notes_url": "https://docs.fedoraproject.org/en-US/fedora/latest/release-notes/",
+      "schema_version": 1,
+      "tested_compatibility": {
+        "evidence_ids": [],
+        "legacy_bios": "untested",
+        "secure_boot_strict": "untested",
+        "uefi": "untested",
+        "ventoy_version": null
+      },
+      "trusted_catalogue_version": 1,
+      "version": "44-1.7"
+    }
+  ]
+}

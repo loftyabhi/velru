@@ -11,9 +11,13 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use velru_core::app::{
     cancel_job, download_curated_release, execute_reboot_plan, import_custom_url, inspect_doctor,
-    inspect_recovery, inspect_status, inspect_ventoy_status, list_catalogue, list_jobs,
-    list_library, prepare_boot_plan, reconcile_usb_state, restore_ventoy_backup_cmd, resume_job,
-    sync_ventoy_config_cmd, verify_published_image,
+    inspect_recovery, inspect_status, inspect_ventoy_status, list_active_catalogue, list_jobs,
+    list_library, prepare_boot_plan, reconcile_usb_state, refresh_signed_catalogue,
+    restore_ventoy_backup_cmd, resume_job, sync_ventoy_config_cmd, verify_published_image,
+};
+use velru_core::catalogue::{
+    validate_catalogue_manifest_schema, CatalogueTrustRoot, DEFAULT_CATALOGUE_SIG_URL,
+    DEFAULT_CATALOGUE_URL, MAX_CATALOGUE_MANIFEST_BYTES,
 };
 use velru_core::error::{ErrorCode, VelruError};
 use velru_core::handoff::{BootPlanMode, VentoySyncReport};
@@ -156,8 +160,45 @@ struct CatalogueArgs {
 
 #[derive(Debug, Subcommand)]
 enum CatalogueSubcommand {
-    /// List embedded curated releases and live compatibility status
+    /// List active cached/embedded curated releases and live compatibility status
     List(OutputFlags),
+    /// Show freshness/expiry status of the USB catalogue cache
+    Status(OutputFlags),
+    /// Validate a static signed catalogue JSON manifest offline (PR CI schema check)
+    Validate {
+        path: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        min_version: u64,
+        #[arg(long)]
+        check_expiry: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch, OpenPGP-verify, check rollback/expiry/rotation, and atomically cache signed catalogue metadata
+    Refresh {
+        /// Public binary OpenPGP keyring path verifying catalogue.json.sig
+        #[arg(long)]
+        keyring: PathBuf,
+        /// Pinned 40-char uppercase hex OpenPGP key fingerprint for catalogue signing
+        #[arg(long)]
+        fingerprint: String,
+        /// Optional root OpenPGP keyring path for trust-root rotation
+        #[arg(long)]
+        root_keyring: Option<PathBuf>,
+        /// Optional pinned root key fingerprint for trust-root rotation
+        #[arg(long)]
+        root_fingerprint: Option<String>,
+        #[arg(long, default_value = DEFAULT_CATALOGUE_URL)]
+        catalogue_url: String,
+        #[arg(long, default_value = DEFAULT_CATALOGUE_SIG_URL)]
+        catalogue_sig_url: String,
+        #[arg(long)]
+        root_url: Option<String>,
+        #[arg(long)]
+        root_sig_url: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -473,33 +514,208 @@ fn main() -> ExitCode {
             }
         },
         TopCommand::Catalogue(c) => match c.action {
-            CatalogueSubcommand::List(flags) => match list_catalogue(&probe) {
-                Ok(items) => {
-                    if flags.json {
-                        let view: Vec<_> = items
-                            .iter()
-                            .map(|(r, a)| serde_json::json!({"release": r, "compatibility": a}))
-                            .collect();
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&view).expect("serialize catalogue")
-                        );
-                    } else {
-                        for (r, a) in &items {
+            CatalogueSubcommand::List(flags) => {
+                match list_active_catalogue(&probe, &mounter, &store) {
+                    Ok((freshness, items)) => {
+                        if flags.json {
+                            let view: Vec<_> = items
+                                .iter()
+                                .map(|(r, a)| serde_json::json!({"release": r, "compatibility": a}))
+                                .collect();
                             println!(
-                                "{} | {} | {} | {:?} | sha256={}",
-                                r.release_id,
-                                r.display_name,
-                                r.image.size_bytes.unwrap_or(0),
-                                a.verdict,
-                                r.image.sha256.as_deref().unwrap_or("-")
+                                "{}",
+                                serde_json::to_string_pretty(&view).expect("serialize catalogue")
+                            );
+                        } else {
+                            println!("catalogue freshness: {freshness:?}");
+                            for (r, a) in &items {
+                                println!(
+                                    "{} | {} | {} | {:?} | sha256={}",
+                                    r.release_id,
+                                    r.display_name,
+                                    r.image.size_bytes.unwrap_or(0),
+                                    a.verdict,
+                                    r.image.sha256.as_deref().unwrap_or("-")
+                                );
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => print_error(&err, flags.json),
+                }
+            }
+            CatalogueSubcommand::Status(flags) => {
+                match list_active_catalogue(&probe, &mounter, &store) {
+                    Ok((freshness, items)) => {
+                        if flags.json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "freshness": freshness,
+                                    "release_count": items.len(),
+                                }))
+                                .expect("serialize catalogue status")
+                            );
+                        } else {
+                            println!("catalogue status: {freshness:?} (releases={})", items.len());
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => print_error(&err, flags.json),
+                }
+            }
+            CatalogueSubcommand::Validate {
+                path,
+                min_version,
+                check_expiry,
+                json,
+            } => {
+                let res = (|| -> Result<_, VelruError> {
+                    let meta = std::fs::metadata(&path).map_err(|e| {
+                        VelruError::new(
+                            ErrorCode::Io,
+                            format!("Cannot stat {}: {e}", path.display()),
+                        )
+                    })?;
+                    if meta.len() > MAX_CATALOGUE_MANIFEST_BYTES as u64 {
+                        return Err(VelruError::new(
+                            ErrorCode::PolicyRejected,
+                            "Manifest exceeds 512 KiB schema cap",
+                        ));
+                    }
+                    let raw = std::fs::read(&path).map_err(|e| {
+                        VelruError::new(
+                            ErrorCode::Io,
+                            format!("Cannot read {}: {e}", path.display()),
+                        )
+                    })?;
+                    let now_opt = if check_expiry {
+                        Some(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                        )
+                    } else {
+                        None
+                    };
+                    validate_catalogue_manifest_schema(&raw, min_version, now_opt)
+                })();
+                match res {
+                    Ok(m) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "valid": true,
+                                    "catalogue_version": m.catalogue_version,
+                                    "releases": m.releases.len(),
+                                    "expires_at_unix": m.expires_at_unix,
+                                }))
+                                .expect("serialize validate")
+                            );
+                        } else {
+                            println!(
+                                "manifest valid: v{} releases={} expires={}",
+                                m.catalogue_version,
+                                m.releases.len(),
+                                m.expires_at_unix
                             );
                         }
+                        ExitCode::SUCCESS
                     }
-                    ExitCode::SUCCESS
+                    Err(err) => print_error(&err, json),
                 }
-                Err(err) => print_error(&err, flags.json),
-            },
+            }
+            CatalogueSubcommand::Refresh {
+                keyring,
+                fingerprint,
+                root_keyring,
+                root_fingerprint,
+                catalogue_url,
+                catalogue_sig_url,
+                root_url,
+                root_sig_url,
+                json,
+            } => {
+                let res = (|| -> Result<_, VelruError> {
+                    let cat_ring = std::fs::read(&keyring).map_err(|e| {
+                        VelruError::new(
+                            ErrorCode::Io,
+                            format!("Cannot read keyring {}: {e}", keyring.display()),
+                        )
+                    })?;
+                    let r_ring = match &root_keyring {
+                        Some(p) => std::fs::read(p).map_err(|e| {
+                            VelruError::new(
+                                ErrorCode::Io,
+                                format!("Cannot read root keyring {}: {e}", p.display()),
+                            )
+                        })?,
+                        None => cat_ring.clone(),
+                    };
+                    let r_fp = root_fingerprint.unwrap_or_else(|| fingerprint.clone());
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let bootstrap_root = CatalogueTrustRoot {
+                        schema_version: 1,
+                        root_version: 1,
+                        published_at_unix: now.saturating_sub(60),
+                        expires_at_unix: now.saturating_add(86_400 * 365),
+                        root_key_fingerprints: vec![r_fp],
+                        catalogue_key_fingerprints: vec![fingerprint],
+                        retired_key_fingerprints: vec![],
+                    };
+                    let rot = match (root_url.as_deref(), root_sig_url.as_deref()) {
+                        (Some(u), Some(s)) => Some((u, s)),
+                        (None, None) => None,
+                        _ => {
+                            return Err(VelruError::new(
+                                ErrorCode::PolicyRejected,
+                                "Both --root-url and --root-sig-url must be provided together",
+                            ));
+                        }
+                    };
+                    refresh_signed_catalogue(
+                        &probe,
+                        &mounter,
+                        &http,
+                        &verifier,
+                        &store,
+                        &bootstrap_root,
+                        &r_ring,
+                        &cat_ring,
+                        &catalogue_url,
+                        &catalogue_sig_url,
+                        rot,
+                        None,
+                        None,
+                    )
+                })();
+                match res {
+                    Ok(rep) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&rep).expect("serialize refresh")
+                            );
+                        } else {
+                            println!(
+                                "catalogue refreshed: v{} root=v{} releases={} rotated={} signer={}",
+                                rep.catalogue_version,
+                                rep.root_version,
+                                rep.release_count,
+                                rep.rotated_trust_root,
+                                rep.signer_fingerprint
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => print_error(&err, json),
+                }
+            }
         },
         TopCommand::Download { release_id, json } => {
             match download_curated_release(
@@ -876,6 +1092,25 @@ mod tests {
         assert!(Cli::try_parse_from(["velru", "recovery", "status", "--mount", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["velru", "recovery", "reconcile", "--mount"]).is_ok());
         assert!(Cli::try_parse_from(["velru", "catalogue", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["velru", "catalogue", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "velru",
+            "catalogue",
+            "validate",
+            "catalogue/catalogue.json",
+            "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "velru",
+            "catalogue",
+            "refresh",
+            "--keyring",
+            "catalogue/keys/key.gpg",
+            "--fingerprint",
+            "27DEB15644C6B3CF3BD7D291300F846BA25BAE09"
+        ])
+        .is_ok());
         assert!(
             Cli::try_parse_from(["velru", "download", "linuxmint-22.3-cinnamon-x86_64"]).is_ok()
         );

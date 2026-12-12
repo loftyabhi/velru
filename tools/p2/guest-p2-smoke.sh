@@ -50,6 +50,8 @@ grep -q '"usb_mountpoint": "/run/velru/data"' /tmp/status-mounted.json
 
 # 3b. P3/P4 CLI checks inside live Ventoy VM: catalogue, jobs, library, reconcile, import policy, and P4 hand-off.
 /tmp/velru catalogue list --json >/tmp/catalogue.json
+/tmp/velru catalogue status --json >/tmp/catalogue-status.json
+grep -q '"freshness":' /tmp/catalogue-status.json
 grep -q '"release_id": "debian-live-13.6.0-amd64-standard"' /tmp/catalogue.json
 grep -q '"release_id": "linuxmint-22.3-cinnamon-x86_64"' /tmp/catalogue.json
 grep -q '"release_id": "ubuntu-24.04.4-desktop-amd64"' /tmp/catalogue.json
