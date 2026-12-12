@@ -1,0 +1,170 @@
+name: P2 live VM smoke (P2-02 to P2-05)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: P1 launcher build run ID from 48838998239
+        required: true
+        default: '48838998239'
+      iso_sha256:
+        description: Custom launcher ISO SHA-256
+        required: true
+        default: '1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec'
+  push:
+    branches: ['p2/**']
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - crates/**
+      - tools/p2/**
+      - .github/workflows/p2-vm-smoke.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-velru:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+      - name: Build velru CLI binary (locked)
+        run: cargo build --release --workspace --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velru-p2-cli-bin
+          path: target/release/velru
+          retention-days: 3
+
+  p2-vm-smoke:
+    needs: [build-velru]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        case_mode: [normal-internal, toram]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install VM and media tools
+        run: |
+          sudo apt-get update -qq || (sleep 5 && sudo apt-get update -qq)
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs e2fsprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
+      - uses: actions/download-artifact@v4
+        with:
+          name: velru-p2-cli-bin
+          path: ${{ runner.temp }}/bin
+      - name: Provision virtual Ventoy USB and fixtures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run || '48838998239' }}
+          ISO_SHA256: ${{ inputs.iso_sha256 || '1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec' }}
+          CASE: ${{ matrix.case_mode }}
+        run: |
+          chmod 0755 "$RUNNER_TEMP/bin/velru"
+          mkdir -p "$RUNNER_TEMP/p2" "$RUNNER_TEMP/artifact"
+          cd "$RUNNER_TEMP/p2"
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name velru-p1-launcher-toram --dir "$RUNNER_TEMP/artifact"
+          ls -la "$RUNNER_TEMP/artifact"
+          sha256sum "$RUNNER_TEMP/artifact/velru-launcher.iso" | tee launcher.sha256
+          grep -q "^${ISO_SHA256} " launcher.sha256
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name ventoy-1.1.19-archive --dir "$RUNNER_TEMP/artifact" || {
+            mkdir -p "$RUNNER_TEMP/media"
+            bash "$GITHUB_WORKSPACE/tools/p1/fetch-media.sh" "$RUNNER_TEMP/media"
+            cp "$RUNNER_TEMP/media/ventoy-1.1.19-linux.tar.gz" "$RUNNER_TEMP/artifact/"
+          }
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" "$RUNNER_TEMP/artifact/velru-launcher.iso" "$RUNNER_TEMP/artifact/ventoy-1.1.19-linux.tar.gz" "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+          sudo chown "$(id -u):$(id -g)" stick.raw
+
+          # Seed an orphaned .part artifact on the Ventoy data partition for P2-05 recovery check.
+          loop=$(sudo losetup --find --show --partscan "$PWD/stick.raw")
+          mnt="$RUNNER_TEMP/p2/seed-mnt"
+          mkdir -p "$mnt"
+          sudo udevadm settle
+          sudo mount -t exfat "${loop}p1" "$mnt"
+          sudo mkdir -p "$mnt/downloads"
+          sudo truncate -s 4096 "$mnt/downloads/p2-partial.part"
+          sudo umount "$mnt"
+          sudo losetup -d "$loop"
+
+          if [[ $CASE == normal-internal ]]; then
+            # Create writable SATA + NVMe internal trap disks (same topology as P1-06).
+            truncate -s 256M sata.raw
+            parted -s sata.raw mklabel gpt \
+              mkpart persistence ext4 1MiB 80MiB \
+              mkpart SWAP_TRAP linux-swap 80MiB 144MiB \
+              mkpart DATA_TRAP fat32 144MiB 250MiB
+            loop=$(sudo losetup --find --show --partscan "$PWD/sata.raw")
+            sudo udevadm settle
+            sudo mkfs.ext4 -q -F -L persistence "${loop}p1"
+            sudo mkswap -q -L SWAP_TRAP "${loop}p2"
+            sudo mkfs.vfat -F 32 -n DATA_TRAP "${loop}p3"
+            sudo losetup -d "$loop"
+
+            truncate -s 128M nvme.raw
+            parted -s nvme.raw mklabel msdos mkpart primary ext4 1MiB 120MiB
+            loop=$(sudo losetup --find --show --partscan "$PWD/nvme.raw")
+            sudo udevadm settle
+            sudo mkfs.ext4 -q -F -L INTERNAL_EXT4 "${loop}p1"
+            sudo losetup -d "$loop"
+            sha256sum sata.raw nvme.raw > internal-before.sha256
+          fi
+      - name: Run live velru CLI checks in QEMU
+        env:
+          CASE: ${{ matrix.case_mode }}
+        run: |
+          cd "$RUNNER_TEMP/p2"
+          if [[ $CASE == normal-internal ]]; then
+            cat > mode.env <<EOF
+          P2_CASE=normal-internal
+          EXPECT_BOOT_MODE=normal
+          EXPECT_USB_DISK=sdb
+          EXPECT_USB_PART=sdb1
+          EXPECT_ORPHAN_PART=1
+          POWEROFF=1
+          EOF
+            extra_flags=(--disk "sata:$PWD/sata.raw" --disk "nvme:$PWD/nvme.raw" --wait-poweroff)
+          else
+            cat > mode.env <<EOF
+          P2_CASE=toram
+          EXPECT_BOOT_MODE=to_ram
+          EXPECT_USB_DISK=sda
+          EXPECT_USB_PART=sda1
+          EXPECT_ORPHAN_PART=1
+          POWEROFF=0
+          EOF
+            extra_flags=(--toram)
+          fi
+
+          genisoimage -quiet -R -V P1PROOF -o proof.iso -graft-points \
+            "proof.sh=$GITHUB_WORKSPACE/tools/p2/proof-bootstrap.sh" \
+            "run-p2.sh=$GITHUB_WORKSPACE/tools/p2/guest-p2-smoke.sh" \
+            "velru=$RUNNER_TEMP/bin/velru" \
+            "mode.env=$PWD/mode.env"
+
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-deep-probe.py" \
+            "$PWD/stick.raw" "$PWD/proof.iso" --ram-mib 4096 "${extra_flags[@]}"
+
+          if [[ $CASE == normal-internal ]]; then
+            sha256sum -c internal-before.sha256
+            echo "::notice::P2 internal fixture disks verified byte-identical after live velru CLI run"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p2-vm-${{ matrix.case_mode }}-evidence
+          path: |
+            ${{ runner.temp }}/p2/serial.log
+            ${{ runner.temp }}/p2/screen*.ppm
+          if-no-files-found: ignore
+          retention-days: 5

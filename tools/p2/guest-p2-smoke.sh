@@ -1,0 +1,70 @@
+#!/bin/sh
+# Live QEMU guest verification of P2-02 through P2-05 using compiled `velru` CLI.
+set -eu
+exec >/dev/ttyS0 2>&1
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "VELRU_DEEP_FAIL rc=$rc line=$LINENO"; fi' EXIT
+
+. /tmp/mode.env
+echo "VELRU_DEEP_BEGIN mode=${P2_CASE}"
+
+# 1. P2-02: Redacted diagnostics (doctor) must succeed and redact attached NVMe serial.
+/tmp/velru doctor --json >/tmp/doctor.json
+if grep -q 'VELRUNVME0' /tmp/doctor.json; then
+    echo "Raw NVMe serial leaked in velru doctor output!" >&2
+    exit 10
+fi
+grep -q '"architecture": "x86_64"' /tmp/doctor.json
+grep -q '"firmware": "uefi"' /tmp/doctor.json
+
+# 2. P2-02 / P2-03: Status must exit 0, confirm internal disk safety, and positively ID boot USB.
+/tmp/velru status --json >/tmp/status.json
+cat /tmp/status.json
+grep -q '"safe_to_operate": true' /tmp/status.json
+grep -q "\"boot_mode\": \"${EXPECT_BOOT_MODE}\"" /tmp/status.json
+grep -q "\"disk_kname\": \"${EXPECT_USB_DISK}\"" /tmp/status.json
+grep -q "\"data_part_kname\": \"${EXPECT_USB_PART}\"" /tmp/status.json
+grep -q '"efi_part_kname":' /tmp/status.json
+
+# 3. P2-04 / P2-05: Safely mount /dev/mapper/VentoyPart RW at /run/velru/data and inspect recovery.
+/tmp/velru recovery status --mount --read-write --json >/tmp/recovery.json
+cat /tmp/recovery.json
+grep -q '"mountpoint": "/run/velru/data"' /tmp/recovery.json
+grep -q '"launcher_iso_present": true' /tmp/recovery.json
+if [ "${EXPECT_ORPHAN_PART:-0}" = "1" ]; then
+    grep -q '"kind": "orphaned_download"' /tmp/recovery.json
+    grep -q '"relative_path": "downloads/p2-partial.part"' /tmp/recovery.json
+    grep -q '"needs_attention": true' /tmp/recovery.json
+fi
+
+# Re-running status while mounted via VentoyPart must still succeed with active mountpoint.
+/tmp/velru status --json >/tmp/status-mounted.json
+grep -q '"safe_to_operate": true' /tmp/status-mounted.json
+grep -q '"usb_mountpoint": "/run/velru/data"' /tmp/status-mounted.json
+
+# 4. Negative check (P2-04): competing physical partition mount must fail closed (non-zero).
+mkdir -p /tmp/badmnt
+mount -t exfat -o ro "/dev/${EXPECT_USB_PART}" /tmp/badmnt
+set +e
+/tmp/velru status --json >/tmp/status-competing.json
+competing_rc=$?
+set -e
+umount /tmp/badmnt
+rmdir /tmp/badmnt
+test "$competing_rc" -ne 0
+grep -q 'MountMismatch' /tmp/status-competing.json
+
+# Re-check clean recovery after competing mount removed.
+/tmp/velru status --json >/dev/null
+
+# Cleanly unmount managed data partition before shutdown/snapshot verification.
+umount /run/velru/data
+
+echo "IDENTIFIED_USB_DISK=${EXPECT_USB_DISK} USB_PART=${EXPECT_USB_PART}"
+echo "REMOUNT_DEVICE=/dev/mapper/VentoyPart BOOT_MODE=${EXPECT_BOOT_MODE}"
+echo "DISK_SAFETY_CLEAN=1"
+echo "VELRU_DEEP_OK"
+
+if [ "${POWEROFF:-0}" = "1" ]; then
+    sync
+    nohup /bin/sh -c 'sleep 1; poweroff' >/dev/null 2>&1 &
+fi
