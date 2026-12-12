@@ -44,7 +44,7 @@ Version: ${VERSION}
 Section: utils
 Priority: optional
 Architecture: ${ARCH}
-Depends: libc6 (>= 2.34), util-linux, tar, gzip, policykit-1 | pkexec, udisks2
+Depends: libc6 (>= 2.34), util-linux, tar, gzip, polkitd | policykit-1, pkexec | policykit-1, udisks2
 Maintainer: Velru Project <maintainers@velru.invalid>
 Description: One-click verified USB creator for Velru
  Fetches or loads verified Ventoy and velru-launcher.iso artifacts, enforces
