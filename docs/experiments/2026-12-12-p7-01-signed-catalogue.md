@@ -12,7 +12,9 @@
 - **Actual result / measurements:**
   - Local checks (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`): **33/33 tests passed** (`velru-cli` `1`, `velru-core` `8 + 5 + 3 + 3 + 2 + 2`, `velru-linux` `3 + 2 + 2 + 1 + 1`).
   - `./target/debug/velru catalogue validate catalogue/catalogue.json --check-expiry --json`: `valid: true`, `catalogue_version: 1`, `releases: 4`, `expires_at_unix: 1830297600`.
-- **Outcome:** Pass (P7-01 signed static catalogue client, schema validator, rollback/expiry/rotation policies, and offline cache handling; CI run links added upon push verification).
+  - [`Rust CI` run `48979388829`](https://github.com/loftyabhi/velru/actions/runs/48979388829): **Pass** (`41 s`, including static `velru catalogue validate catalogue/catalogue.json --json`).
+  - [`P2/P3/P4 live VM smoke` run `48979388830`](https://github.com/loftyabhi/velru/actions/runs/48979388830): **Pass** (`normal-internal` `173.1 s` and `toram` `171.2 s`, including live `velru catalogue status --json` and unprivileged `velrud` IPC checks).
+- **Outcome:** Pass (P7-01 signed static catalogue client, schema validator, rollback/expiry/rotation policies, and offline cache handling).
 - **Limitations and follow-up:**
   - Production Velru root/catalogue signing keys remain unprovisioned until the P8 release signing ceremony; `velru catalogue refresh` requires explicit pinned `--keyring` / `--fingerprint` arguments cleanly without guessing an unpinned key.
   - Rollback-resistant state on the USB data partition can still be altered by a caller with physical/root disk access (`§6.3`).
