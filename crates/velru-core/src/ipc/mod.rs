@@ -1,0 +1,353 @@
+//! Narrow typed privileged-helper IPC protocol (`P6-01`, §12).
+//!
+//! Enforces strict schemas (`deny_unknown_fields`), bounded frame sizes, ID sanitization,
+//! and independent re-verification of all policies (`S-01`–`S-09`) inside `dispatch_helper_request`.
+//! Never exposes generic command execution, arbitrary paths, raw device names, or `verified=true` flags.
+
+use std::io::{Read, Write};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::app::{
+    execute_reboot_plan, inspect_doctor, inspect_recovery, inspect_status, inspect_ventoy_status,
+    list_jobs, list_library, prepare_boot_plan, reconcile_usb_state, restore_ventoy_backup_cmd,
+    sync_ventoy_config_cmd, verify_published_image,
+};
+use crate::download::JobRecord;
+use crate::error::{ErrorCode, VelruError};
+use crate::handoff::{BootPlan, BootPlanMode, VentoySyncReport};
+use crate::library::ReconcileOutcome;
+use crate::model::{DoctorReport, RecoveryReport, StatusReport};
+use crate::ports::{DeviceProbe, DurableUsbStore, RebootPort, RecoveryStore, UsbMountPort};
+use crate::verification::ImageReceipt;
+
+/// Wire schema version for privilege-separated helper IPC.
+pub const HELPER_IPC_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum permitted serialized IPC request/response payload size (128 KiB).
+pub const MAX_IPC_FRAME_BYTES: usize = 128 * 1024;
+
+/// Maximum permitted identifier length (`image_id`, `job_id`, `plan_id`).
+pub const MAX_IDENTIFIER_LEN: usize = 120;
+
+/// Envelope sent from unprivileged frontend -> privileged helper daemon (`deny_unknown_fields`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelperRequestEnvelope {
+    pub schema_version: u32,
+    pub request: HelperRequest,
+}
+
+/// Strictly typed privileged operations supported by `velrud` (§12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HelperRequest {
+    Status,
+    Doctor,
+    RecoveryStatus {
+        mount: bool,
+        read_write: bool,
+    },
+    RecoveryReconcile {
+        mount: bool,
+    },
+    JobsList,
+    LibraryList,
+    LibraryVerify {
+        image_id: String,
+    },
+    VentoyStatus,
+    VentoySync,
+    VentoyRestore,
+    PrepareBootPlan {
+        image_id: String,
+        experimental_default: bool,
+    },
+    ConfirmReboot {
+        plan_id: String,
+        confirm: bool,
+        dry_run: bool,
+    },
+}
+
+/// Response payload returned by the privileged helper on success.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum HelperPayload {
+    Status(Box<StatusReport>),
+    Doctor(Box<DoctorReport>),
+    RecoveryStatus(Box<RecoveryReport>),
+    RecoveryReconcile(Box<ReconcileOutcome>),
+    JobsList(Vec<JobRecord>),
+    LibraryList(Vec<ImageReceipt>),
+    LibraryVerify(Box<ImageReceipt>),
+    VentoyStatus(Map<String, Value>),
+    VentoyReport(VentoySyncReport),
+    BootPlan(Box<BootPlan>),
+}
+
+/// Envelope returned from privileged helper -> unprivileged frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HelperResponseEnvelope {
+    Ok {
+        schema_version: u32,
+        payload: HelperPayload,
+    },
+    Err {
+        schema_version: u32,
+        error: VelruError,
+    },
+}
+
+/// Validate a managed opaque identifier (`image_id`, `job_id`, `plan_id`) strictly.
+pub fn validate_opaque_id(id: &str, label: &str) -> Result<(), VelruError> {
+    if id.is_empty()
+        || id.len() > MAX_IDENTIFIER_LEN
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || id.contains("..")
+    {
+        return Err(VelruError::new(
+            ErrorCode::InvalidManagedPath,
+            format!("Invalid {label} identifier"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate inbound IPC envelope version and request parameters before running privileged work.
+pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruError> {
+    if env.schema_version != HELPER_IPC_SCHEMA_VERSION {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("Unsupported IPC schema_version {}", env.schema_version),
+        ));
+    }
+    match &env.request {
+        HelperRequest::RecoveryStatus { mount, read_write } => {
+            if *read_write && !*mount {
+                return Err(VelruError::new(
+                    ErrorCode::PolicyRejected,
+                    "read_write requires mount=true",
+                ));
+            }
+        }
+        HelperRequest::LibraryVerify { image_id } => {
+            validate_opaque_id(image_id, "image_id")?;
+        }
+        HelperRequest::PrepareBootPlan { image_id, .. } => {
+            validate_opaque_id(image_id, "image_id")?;
+        }
+        HelperRequest::ConfirmReboot { plan_id, .. } => {
+            validate_opaque_id(plan_id, "plan_id")?;
+        }
+        HelperRequest::Status
+        | HelperRequest::Doctor
+        | HelperRequest::RecoveryReconcile { .. }
+        | HelperRequest::JobsList
+        | HelperRequest::LibraryList
+        | HelperRequest::VentoyStatus
+        | HelperRequest::VentoySync
+        | HelperRequest::VentoyRestore => {}
+    }
+    Ok(())
+}
+
+/// Reject any unknown or spoofed JSON keys explicitly (including unit enum variants where `serde(tag)` buffers).
+fn reject_unknown_ipc_keys(raw: &[u8]) -> Result<(), VelruError> {
+    let val: Value = serde_json::from_slice(raw).map_err(|e| {
+        VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("Malformed IPC JSON: {e}"),
+        )
+    })?;
+    let top = val.as_object().ok_or_else(|| {
+        VelruError::new(
+            ErrorCode::PolicyRejected,
+            "IPC envelope must be a JSON object",
+        )
+    })?;
+    if !top.keys().all(|k| k == "schema_version" || k == "request") {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Disallowed unknown key in IPC envelope",
+        ));
+    }
+    let req = top
+        .get("request")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            VelruError::new(ErrorCode::PolicyRejected, "IPC `request` must be an object")
+        })?;
+    let op = req
+        .get("op")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "IPC request missing `op`"))?;
+    let allowed: &[&str] = match op {
+        "status" | "doctor" | "jobs_list" | "library_list" | "ventoy_status" | "ventoy_sync"
+        | "ventoy_restore" => &["op"],
+        "recovery_status" => &["op", "mount", "read_write"],
+        "recovery_reconcile" => &["op", "mount"],
+        "library_verify" => &["op", "image_id"],
+        "prepare_boot_plan" => &["op", "image_id", "experimental_default"],
+        "confirm_reboot" => &["op", "plan_id", "confirm", "dry_run"],
+        other => {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                format!("Unsupported IPC operation {other:?}"),
+            ));
+        }
+    };
+    if !req.keys().all(|k| allowed.contains(&k.as_str())) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("Disallowed parameter key for IPC operation {op:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Parse and validate raw JSON request bytes strictly within bounds.
+pub fn decode_helper_request(raw: &[u8]) -> Result<HelperRequestEnvelope, VelruError> {
+    if raw.is_empty() || raw.len() > MAX_IPC_FRAME_BYTES {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "IPC request frame size out of bounds",
+        ));
+    }
+    reject_unknown_ipc_keys(raw)?;
+    let env: HelperRequestEnvelope = serde_json::from_slice(raw).map_err(|e| {
+        VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("Malformed or disallowed IPC request: {e}"),
+        )
+    })?;
+    validate_helper_request(&env)?;
+    Ok(env)
+}
+
+/// Write a length-prefixed JSON frame (`[4-byte BE len][payload]`), enforcing `MAX_IPC_FRAME_BYTES`.
+pub fn write_framed_json<T: Serialize>(
+    writer: &mut dyn Write,
+    value: &T,
+) -> Result<(), VelruError> {
+    let payload = serde_json::to_vec(value)
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("IPC serialization failed: {e}")))?;
+    if payload.len() > MAX_IPC_FRAME_BYTES {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "IPC frame exceeds MAX_IPC_FRAME_BYTES",
+        ));
+    }
+    let len = u32::try_from(payload.len())
+        .map_err(|_| VelruError::new(ErrorCode::PolicyRejected, "IPC frame length overflow"))?;
+    writer
+        .write_all(&len.to_be_bytes())
+        .and_then(|_| writer.write_all(&payload))
+        .and_then(|_| writer.flush())
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("IPC write failed: {e}")))
+}
+
+/// Read a single length-prefixed JSON frame strictly bounded to `MAX_IPC_FRAME_BYTES`.
+pub fn read_framed_bytes(reader: &mut dyn Read) -> Result<Vec<u8>, VelruError> {
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("IPC header read failed: {e}")))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_IPC_FRAME_BYTES {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("IPC frame length {len} exceeds 1..={MAX_IPC_FRAME_BYTES} bound"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("IPC payload read failed: {e}")))?;
+    Ok(buf)
+}
+
+/// Execute a validated [`HelperRequestEnvelope`] inside the privileged helper boundary.
+///
+/// Re-verifies every hardware, safety, path, digest, and confirmation invariant cleanly without trusting client assertions.
+pub fn dispatch_helper_request(
+    env: &HelperRequestEnvelope,
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    scanner: &dyn RecoveryStore,
+    store: &dyn DurableUsbStore,
+    rebooter: &dyn RebootPort,
+) -> HelperResponseEnvelope {
+    if let Err(err) = validate_helper_request(env) {
+        return HelperResponseEnvelope::Err {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            error: err,
+        };
+    }
+
+    let result: Result<HelperPayload, VelruError> = match &env.request {
+        HelperRequest::Status => {
+            inspect_status(probe).map(|(r, _)| HelperPayload::Status(Box::new(r)))
+        }
+        HelperRequest::Doctor => inspect_doctor(probe).map(|r| HelperPayload::Doctor(Box::new(r))),
+        HelperRequest::RecoveryStatus { mount, read_write } => {
+            inspect_recovery(probe, mounter, scanner, *mount, *read_write)
+                .map(|(r, _, _)| HelperPayload::RecoveryStatus(Box::new(r)))
+        }
+        HelperRequest::RecoveryReconcile { mount } => {
+            reconcile_usb_state(probe, mounter, store, *mount)
+                .map(|r| HelperPayload::RecoveryReconcile(Box::new(r)))
+        }
+        HelperRequest::JobsList => list_jobs(probe, mounter, store).map(HelperPayload::JobsList),
+        HelperRequest::LibraryList => {
+            list_library(probe, mounter, store).map(HelperPayload::LibraryList)
+        }
+        HelperRequest::LibraryVerify { image_id } => {
+            verify_published_image(probe, mounter, store, image_id)
+                .map(|r| HelperPayload::LibraryVerify(Box::new(r)))
+        }
+        HelperRequest::VentoyStatus => {
+            inspect_ventoy_status(probe, mounter, store).map(HelperPayload::VentoyStatus)
+        }
+        HelperRequest::VentoySync => {
+            sync_ventoy_config_cmd(probe, mounter, store, BootPlanMode::ManualGuided, None)
+                .map(HelperPayload::VentoyReport)
+        }
+        HelperRequest::VentoyRestore => {
+            restore_ventoy_backup_cmd(probe, mounter, store).map(HelperPayload::VentoyReport)
+        }
+        HelperRequest::PrepareBootPlan {
+            image_id,
+            experimental_default,
+        } => {
+            let mode = if *experimental_default {
+                BootPlanMode::ExperimentalPersistentDefault
+            } else {
+                BootPlanMode::ManualGuided
+            };
+            prepare_boot_plan(probe, mounter, store, image_id, mode)
+                .map(|p| HelperPayload::BootPlan(Box::new(p)))
+        }
+        HelperRequest::ConfirmReboot {
+            plan_id,
+            confirm,
+            dry_run,
+        } => execute_reboot_plan(probe, mounter, store, rebooter, plan_id, *confirm, *dry_run)
+            .map(|p| HelperPayload::BootPlan(Box::new(p))),
+    };
+
+    match result {
+        Ok(payload) => HelperResponseEnvelope::Ok {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            payload,
+        },
+        Err(error) => HelperResponseEnvelope::Err {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            error,
+        },
+    }
+}

@@ -1,13 +1,13 @@
 //! Safety preflight, status, doctor, and recovery report structures.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::system::{Architecture, BootMode, FirmwareMode, MemoryInfo, SecureBootState};
 use super::usb::UsbIdentity;
 use crate::error::ErrorCode;
 
 /// Severity level for internal disk safety and runtime preflight findings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetySeverity {
     Block,
@@ -15,7 +15,7 @@ pub enum SafetySeverity {
 }
 
 /// One concrete safety finding detected during system inspection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SafetyFinding {
     pub severity: SafetySeverity,
     pub code: ErrorCode,
@@ -24,7 +24,7 @@ pub struct SafetyFinding {
 }
 
 /// Result of internal storage safety policy evaluation (`S-01`, `S-04`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreflightReport {
     pub safe_to_operate: bool,
     pub active_swaps: usize,
@@ -34,7 +34,7 @@ pub struct PreflightReport {
 }
 
 /// High-level `velru status` machine-readable report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusReport {
     pub schema_version: u32,
     pub architecture: Architecture,
@@ -52,7 +52,7 @@ pub struct StatusReport {
 }
 
 /// Redacted `velru doctor` diagnostic snapshot (`S-11`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub schema_version: u32,
     pub kernel_release: String,
@@ -63,7 +63,7 @@ pub struct DoctorReport {
 }
 
 /// Safe structural summary of a block device with raw hardware serials redacted (`S-11`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactedBlockSummary {
     pub kname: String,
     pub devno: String,
@@ -81,7 +81,7 @@ pub struct RedactedBlockSummary {
 }
 
 /// Safe summary of a mounted filesystem.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactedMountSummary {
     pub mountpoint: String,
     pub source: String,
@@ -91,7 +91,7 @@ pub struct RedactedMountSummary {
 }
 
 /// Classification of recovered/pending artifacts on the USB data partition (§8.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryStatusKind {
     CleanLauncher,
@@ -104,7 +104,7 @@ pub enum RecoveryStatusKind {
 }
 
 /// One discovered artifact or recovery condition on the verified USB data partition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryEntry {
     pub kind: RecoveryStatusKind,
     pub relative_path: String,
@@ -113,7 +113,7 @@ pub struct RecoveryEntry {
 }
 
 /// Report emitted by `velru recovery status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryReport {
     pub schema_version: u32,
     pub usb_disk: String,

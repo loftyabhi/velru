@@ -12,7 +12,7 @@ on:
         required: true
         default: '1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec'
   push:
-    branches: ['p2/**', 'p3/**', 'p4/**', 'p5/**', 'main']
+    branches: ['p2/**', 'p3/**', 'p4/**', 'p5/**', 'p6/**', 'main']
     paths:
       - Cargo.toml
       - Cargo.lock
@@ -43,7 +43,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: velru-p2-cli-bin
-          path: target/release/velru
+          path: |
+            target/release/velru
+            target/release/velrud
           retention-days: 3
 
   p2-vm-smoke:
@@ -73,7 +75,7 @@ jobs:
           ISO_SHA256: ${{ inputs.iso_sha256 || '1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec' }}
           CASE: ${{ matrix.case_mode }}
         run: |
-          chmod 0755 "$RUNNER_TEMP/bin/velru"
+          chmod 0755 "$RUNNER_TEMP/bin/velru" "$RUNNER_TEMP/bin/velrud"
           mkdir -p "$RUNNER_TEMP/p2" "$RUNNER_TEMP/artifact"
           cd "$RUNNER_TEMP/p2"
           gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name velru-p1-launcher-toram --dir "$RUNNER_TEMP/artifact"
@@ -171,6 +173,7 @@ jobs:
             "proof.sh=$GITHUB_WORKSPACE/tools/p2/proof-bootstrap.sh" \
             "run-p2.sh=$GITHUB_WORKSPACE/tools/p2/guest-p2-smoke.sh" \
             "velru=$RUNNER_TEMP/bin/velru" \
+            "velrud=$RUNNER_TEMP/bin/velrud" \
             "mode.env=$PWD/mode.env"
 
           python3 "$GITHUB_WORKSPACE/tools/p1/p1-deep-probe.py" \

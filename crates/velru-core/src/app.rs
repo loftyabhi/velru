@@ -804,6 +804,12 @@ pub fn execute_reboot_plan(
     confirm: bool,
     dry_run: bool,
 ) -> Result<BootPlan, VelruError> {
+    if !confirm {
+        return Err(VelruError::new(
+            ErrorCode::AcknowledgmentRequired,
+            "Reboot hand-off requires explicit --confirm",
+        ));
+    }
     let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, !dry_run)?;
     let plan = prepare_for_reboot(store, &session, &mount, plan_id, confirm, dry_run)?;
     if !dry_run {

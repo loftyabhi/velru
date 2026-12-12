@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -14,16 +15,21 @@ use velru_core::app::{
     list_library, prepare_boot_plan, reconcile_usb_state, restore_ventoy_backup_cmd, resume_job,
     sync_ventoy_config_cmd, verify_published_image,
 };
-use velru_core::error::VelruError;
+use velru_core::error::{ErrorCode, VelruError};
 use velru_core::handoff::{BootPlanMode, VentoySyncReport};
+use velru_core::ipc::{HelperPayload, HelperRequest};
 use velru_linux::{
-    LinuxDeviceProbe, LinuxDurableStore, LinuxGpgvVerifier, LinuxHttpAdapter, LinuxMountAdapter,
-    LinuxRebootAdapter, LinuxRecoveryScanner,
+    current_effective_uid, is_helper_socket_ready, LinuxDeviceProbe, LinuxDurableStore,
+    LinuxGpgvVerifier, LinuxHelperClient, LinuxHttpAdapter, LinuxMountAdapter, LinuxRebootAdapter,
+    LinuxRecoveryScanner, DEFAULT_HELPER_SOCKET,
 };
 
 #[derive(Debug, Parser)]
 #[command(name = "velru", version, about = "Velru live launcher CLI")]
 struct Cli {
+    /// Route privileged operations through local velrud Unix socket
+    #[arg(long, global = true, value_name = "PATH")]
+    helper_socket: Option<PathBuf>,
     #[command(subcommand)]
     command: TopCommand,
 }
@@ -236,8 +242,40 @@ fn print_ventoy_report_result(
     }
 }
 
+fn resolve_helper_client(explicit: Option<&Path>) -> Option<LinuxHelperClient> {
+    if let Some(p) = explicit {
+        return Some(LinuxHelperClient::new(p));
+    }
+    if current_effective_uid() != 0 && is_helper_socket_ready(Path::new(DEFAULT_HELPER_SOCKET)) {
+        return Some(LinuxHelperClient::new(DEFAULT_HELPER_SOCKET));
+    }
+    None
+}
+
+fn unexpected_ipc_payload() -> VelruError {
+    VelruError::new(
+        ErrorCode::Io,
+        "Unexpected IPC payload type returned by velrud helper",
+    )
+}
+
+fn dispatch_helper<T>(
+    helper: &Option<LinuxHelperClient>,
+    req: HelperRequest,
+    extract: impl FnOnce(HelperPayload) -> Option<T>,
+    local: impl FnOnce() -> Result<T, VelruError>,
+) -> Result<T, VelruError> {
+    if let Some(client) = helper {
+        let payload = client.call(req)?;
+        extract(payload).ok_or_else(unexpected_ipc_payload)
+    } else {
+        local()
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let helper = resolve_helper_client(cli.helper_socket.as_deref());
     let probe = LinuxDeviceProbe;
     let mounter = LinuxMountAdapter;
     let scanner = LinuxRecoveryScanner;
@@ -247,125 +285,173 @@ fn main() -> ExitCode {
     let rebooter = LinuxRebootAdapter;
 
     match cli.command {
-        TopCommand::Status(flags) => match inspect_status(&probe) {
-            Ok((report, _session)) => {
-                if flags.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).expect("serialize status")
-                    );
-                } else {
-                    println!(
-                        "velru status: arch={:?} firmware={:?} sb={:?} mode={:?}",
-                        report.architecture, report.firmware, report.secure_boot, report.boot_mode
-                    );
-                    println!(
-                        "ram: total={} KiB available={} KiB",
-                        report.memory.total_kib, report.memory.available_kib
-                    );
-                    println!(
-                        "safety: safe={} swaps={} md={} unexpected_mounts={}",
-                        report.preflight.safe_to_operate,
-                        report.preflight.active_swaps,
-                        report.preflight.active_md_arrays,
-                        report.preflight.unexpected_mounts.len()
-                    );
-                    if let Some(usb) = &report.verified_usb {
-                        println!(
-                            "usb: disk={} data={} efi={} fstype={} mount={}",
-                            usb.disk_kname,
-                            usb.data_part_kname,
-                            usb.efi_part_kname,
-                            usb.fstype,
-                            report.usb_mountpoint.as_deref().unwrap_or("unmounted")
-                        );
-                    } else if let Some(err) = &report.usb_error {
-                        println!("usb: unverified ({err})");
-                    }
-                }
-                if !report.preflight.safe_to_operate {
-                    ExitCode::from(2)
-                } else if report.verified_usb.is_none() {
-                    ExitCode::from(3)
-                } else {
-                    ExitCode::SUCCESS
-                }
-            }
-            Err(err) => print_error(&err, flags.json),
-        },
-        TopCommand::Doctor(flags) => match inspect_doctor(&probe) {
-            Ok(doc) => {
-                if flags.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&doc).expect("serialize doctor")
-                    );
-                } else {
-                    println!("velru doctor (schema v{})", doc.schema_version);
-                    println!("kernel: {}", doc.kernel_release);
-                    println!("cmdline: {}", doc.redacted_cmdline);
-                    println!(
-                        "safety: safe={} findings={}",
-                        doc.status.preflight.safe_to_operate,
-                        doc.status.preflight.findings.len()
-                    );
-                    for f in &doc.status.preflight.findings {
-                        println!("  - [{:?}] {}: {}", f.code, f.summary, f.detail);
-                    }
-                    println!("blocks ({}):", doc.block_summaries.len());
-                    for b in &doc.block_summaries {
-                        println!(
-                            "  - {} ({}) {} bytes transport={} fs={} label={}",
-                            b.kname,
-                            b.devno,
-                            b.size_bytes,
-                            b.transport,
-                            b.fstype.as_deref().unwrap_or("-"),
-                            b.label.as_deref().unwrap_or("-")
-                        );
-                    }
-                }
-                ExitCode::SUCCESS
-            }
-            Err(err) => print_error(&err, flags.json),
-        },
-        TopCommand::Recovery(args) => match args.action {
-            RecoverySubcommand::Status {
-                mount,
-                read_write,
-                json,
-            } => match inspect_recovery(&probe, &mounter, &scanner, mount, read_write) {
-                Ok((rep, _session, _mount)) => {
-                    if json {
+        TopCommand::Status(flags) => {
+            let res = dispatch_helper(
+                &helper,
+                HelperRequest::Status,
+                |p| match p {
+                    HelperPayload::Status(r) => Some(*r),
+                    _ => None,
+                },
+                || inspect_status(&probe).map(|(r, _)| r),
+            );
+            match res {
+                Ok(report) => {
+                    if flags.json {
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&rep).expect("serialize recovery")
+                            serde_json::to_string_pretty(&report).expect("serialize status")
                         );
                     } else {
                         println!(
-                            "velru recovery: usb={} part={} mount={}",
-                            rep.usb_disk, rep.data_partition, rep.mountpoint
+                            "velru status: arch={:?} firmware={:?} sb={:?} mode={:?}",
+                            report.architecture,
+                            report.firmware,
+                            report.secure_boot,
+                            report.boot_mode
                         );
                         println!(
-                            "launcher_iso: present={} bytes={:?} baseline_backup={} needs_attention={}",
-                            rep.launcher_iso_present,
-                            rep.launcher_iso_bytes,
-                            rep.baseline_backup_present,
-                            rep.needs_attention
+                            "ram: total={} KiB available={} KiB",
+                            report.memory.total_kib, report.memory.available_kib
                         );
-                        for entry in &rep.entries {
+                        println!(
+                            "safety: safe={} swaps={} md={} unexpected_mounts={}",
+                            report.preflight.safe_to_operate,
+                            report.preflight.active_swaps,
+                            report.preflight.active_md_arrays,
+                            report.preflight.unexpected_mounts.len()
+                        );
+                        if let Some(usb) = &report.verified_usb {
                             println!(
-                                "  - [{:?}] {} ({} B): {}",
-                                entry.kind, entry.relative_path, entry.size_bytes, entry.note
+                                "usb: disk={} data={} efi={} fstype={} mount={}",
+                                usb.disk_kname,
+                                usb.data_part_kname,
+                                usb.efi_part_kname,
+                                usb.fstype,
+                                report.usb_mountpoint.as_deref().unwrap_or("unmounted")
+                            );
+                        } else if let Some(err) = &report.usb_error {
+                            println!("usb: unverified ({err})");
+                        }
+                    }
+                    if !report.preflight.safe_to_operate {
+                        ExitCode::from(2)
+                    } else if report.verified_usb.is_none() {
+                        ExitCode::from(3)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(err) => print_error(&err, flags.json),
+            }
+        }
+        TopCommand::Doctor(flags) => {
+            let res = dispatch_helper(
+                &helper,
+                HelperRequest::Doctor,
+                |p| match p {
+                    HelperPayload::Doctor(d) => Some(*d),
+                    _ => None,
+                },
+                || inspect_doctor(&probe),
+            );
+            match res {
+                Ok(doc) => {
+                    if flags.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&doc).expect("serialize doctor")
+                        );
+                    } else {
+                        println!("velru doctor (schema v{})", doc.schema_version);
+                        println!("kernel: {}", doc.kernel_release);
+                        println!("cmdline: {}", doc.redacted_cmdline);
+                        println!(
+                            "safety: safe={} findings={}",
+                            doc.status.preflight.safe_to_operate,
+                            doc.status.preflight.findings.len()
+                        );
+                        for f in &doc.status.preflight.findings {
+                            println!("  - [{:?}] {}: {}", f.code, f.summary, f.detail);
+                        }
+                        println!("blocks ({}):", doc.block_summaries.len());
+                        for b in &doc.block_summaries {
+                            println!(
+                                "  - {} ({}) {} bytes transport={} fs={} label={}",
+                                b.kname,
+                                b.devno,
+                                b.size_bytes,
+                                b.transport,
+                                b.fstype.as_deref().unwrap_or("-"),
+                                b.label.as_deref().unwrap_or("-")
                             );
                         }
                     }
                     ExitCode::SUCCESS
                 }
-                Err(err) => print_error(&err, json),
-            },
+                Err(err) => print_error(&err, flags.json),
+            }
+        }
+        TopCommand::Recovery(args) => match args.action {
+            RecoverySubcommand::Status {
+                mount,
+                read_write,
+                json,
+            } => {
+                let res = dispatch_helper(
+                    &helper,
+                    HelperRequest::RecoveryStatus { mount, read_write },
+                    |p| match p {
+                        HelperPayload::RecoveryStatus(r) => Some(*r),
+                        _ => None,
+                    },
+                    || {
+                        inspect_recovery(&probe, &mounter, &scanner, mount, read_write)
+                            .map(|(r, _, _)| r)
+                    },
+                );
+                match res {
+                    Ok(rep) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&rep).expect("serialize recovery")
+                            );
+                        } else {
+                            println!(
+                                "velru recovery: usb={} part={} mount={}",
+                                rep.usb_disk, rep.data_partition, rep.mountpoint
+                            );
+                            println!(
+                                "launcher_iso: present={} bytes={:?} baseline_backup={} needs_attention={}",
+                                rep.launcher_iso_present,
+                                rep.launcher_iso_bytes,
+                                rep.baseline_backup_present,
+                                rep.needs_attention
+                            );
+                            for entry in &rep.entries {
+                                println!(
+                                    "  - [{:?}] {} ({} B): {}",
+                                    entry.kind, entry.relative_path, entry.size_bytes, entry.note
+                                );
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => print_error(&err, json),
+                }
+            }
             RecoverySubcommand::Reconcile { mount, json } => {
-                match reconcile_usb_state(&probe, &mounter, &store, mount) {
+                let res = dispatch_helper(
+                    &helper,
+                    HelperRequest::RecoveryReconcile { mount },
+                    |p| match p {
+                        HelperPayload::RecoveryReconcile(o) => Some(*o),
+                        _ => None,
+                    },
+                    || reconcile_usb_state(&probe, &mounter, &store, mount),
+                );
+                match res {
                     Ok(out) => {
                         if json {
                             println!(
@@ -450,29 +536,40 @@ fn main() -> ExitCode {
             }
         }
         TopCommand::Jobs(j) => match j.action {
-            JobsSubcommand::List(flags) => match list_jobs(&probe, &mounter, &store) {
-                Ok(jobs) => {
-                    if flags.json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&jobs).expect("serialize jobs")
-                        );
-                    } else {
-                        for job in &jobs {
+            JobsSubcommand::List(flags) => {
+                let res = dispatch_helper(
+                    &helper,
+                    HelperRequest::JobsList,
+                    |p| match p {
+                        HelperPayload::JobsList(v) => Some(v),
+                        _ => None,
+                    },
+                    || list_jobs(&probe, &mounter, &store),
+                );
+                match res {
+                    Ok(jobs) => {
+                        if flags.json {
                             println!(
-                                "{} | {} | {:?} | offset={}/{:?}",
-                                job.job_id,
-                                job.release_id,
-                                job.state,
-                                job.durable_offset,
-                                job.expected_size
+                                "{}",
+                                serde_json::to_string_pretty(&jobs).expect("serialize jobs")
                             );
+                        } else {
+                            for job in &jobs {
+                                println!(
+                                    "{} | {} | {:?} | offset={}/{:?}",
+                                    job.job_id,
+                                    job.release_id,
+                                    job.state,
+                                    job.durable_offset,
+                                    job.expected_size
+                                );
+                            }
                         }
+                        ExitCode::SUCCESS
                     }
-                    ExitCode::SUCCESS
+                    Err(err) => print_error(&err, flags.json),
                 }
-                Err(err) => print_error(&err, flags.json),
-            },
+            }
             JobsSubcommand::Resume { job_id, json } => {
                 match resume_job(&probe, &mounter, &http, &store, &job_id, None) {
                     Ok((job, receipt)) => {
@@ -513,31 +610,53 @@ fn main() -> ExitCode {
             }
         },
         TopCommand::Library(l) => match l.action {
-            LibrarySubcommand::List(flags) => match list_library(&probe, &mounter, &store) {
-                Ok(receipts) => {
-                    if flags.json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&receipts).expect("serialize library")
-                        );
-                    } else {
-                        for r in &receipts {
+            LibrarySubcommand::List(flags) => {
+                let res = dispatch_helper(
+                    &helper,
+                    HelperRequest::LibraryList,
+                    |p| match p {
+                        HelperPayload::LibraryList(v) => Some(v),
+                        _ => None,
+                    },
+                    || list_library(&probe, &mounter, &store),
+                );
+                match res {
+                    Ok(receipts) => {
+                        if flags.json {
                             println!(
-                                "{} | {} | {:?} | {} B | sha256={}",
-                                r.image_id,
-                                r.release_id,
-                                r.trust_tier,
-                                r.size_bytes,
-                                r.actual_sha256
+                                "{}",
+                                serde_json::to_string_pretty(&receipts).expect("serialize library")
                             );
+                        } else {
+                            for r in &receipts {
+                                println!(
+                                    "{} | {} | {:?} | {} B | sha256={}",
+                                    r.image_id,
+                                    r.release_id,
+                                    r.trust_tier,
+                                    r.size_bytes,
+                                    r.actual_sha256
+                                );
+                            }
                         }
+                        ExitCode::SUCCESS
                     }
-                    ExitCode::SUCCESS
+                    Err(err) => print_error(&err, flags.json),
                 }
-                Err(err) => print_error(&err, flags.json),
-            },
+            }
             LibrarySubcommand::Verify { image_id, json } => {
-                match verify_published_image(&probe, &mounter, &store, &image_id) {
+                let res = dispatch_helper(
+                    &helper,
+                    HelperRequest::LibraryVerify {
+                        image_id: image_id.clone(),
+                    },
+                    |p| match p {
+                        HelperPayload::LibraryVerify(r) => Some(*r),
+                        _ => None,
+                    },
+                    || verify_published_image(&probe, &mounter, &store, &image_id),
+                );
+                match res {
                     Ok(r) => {
                         if json {
                             println!(
@@ -597,7 +716,16 @@ fn main() -> ExitCode {
         }
         TopCommand::Ventoy(args) => match args.action {
             VentoySubcommand::Status(flags) => {
-                match inspect_ventoy_status(&probe, &mounter, &store) {
+                let res = dispatch_helper(
+                    &helper,
+                    HelperRequest::VentoyStatus,
+                    |p| match p {
+                        HelperPayload::VentoyStatus(m) => Some(m),
+                        _ => None,
+                    },
+                    || inspect_ventoy_status(&probe, &mounter, &store),
+                );
+                match res {
                     Ok(cfg) => {
                         if flags.json {
                             println!(
@@ -616,17 +744,35 @@ fn main() -> ExitCode {
                 }
             }
             VentoySubcommand::Sync { json } => {
-                let res = sync_ventoy_config_cmd(
-                    &probe,
-                    &mounter,
-                    &store,
-                    BootPlanMode::ManualGuided,
-                    None,
+                let res = dispatch_helper(
+                    &helper,
+                    HelperRequest::VentoySync,
+                    |p| match p {
+                        HelperPayload::VentoyReport(r) => Some(r),
+                        _ => None,
+                    },
+                    || {
+                        sync_ventoy_config_cmd(
+                            &probe,
+                            &mounter,
+                            &store,
+                            BootPlanMode::ManualGuided,
+                            None,
+                        )
+                    },
                 );
                 print_ventoy_report_result("sync", res, json)
             }
             VentoySubcommand::Restore { json } => {
-                let res = restore_ventoy_backup_cmd(&probe, &mounter, &store);
+                let res = dispatch_helper(
+                    &helper,
+                    HelperRequest::VentoyRestore,
+                    |p| match p {
+                        HelperPayload::VentoyReport(r) => Some(r),
+                        _ => None,
+                    },
+                    || restore_ventoy_backup_cmd(&probe, &mounter, &store),
+                );
                 print_ventoy_report_result("restore", res, json)
             }
         },
@@ -640,7 +786,19 @@ fn main() -> ExitCode {
             } else {
                 BootPlanMode::ManualGuided
             };
-            match prepare_boot_plan(&probe, &mounter, &store, &image_id, mode) {
+            let res = dispatch_helper(
+                &helper,
+                HelperRequest::PrepareBootPlan {
+                    image_id: image_id.clone(),
+                    experimental_default,
+                },
+                |p| match p {
+                    HelperPayload::BootPlan(plan) => Some(*plan),
+                    _ => None,
+                },
+                || prepare_boot_plan(&probe, &mounter, &store, &image_id, mode),
+            );
+            match res {
                 Ok(plan) => {
                     if json {
                         println!(
@@ -667,9 +825,24 @@ fn main() -> ExitCode {
             dry_run,
             json,
         } => {
-            match execute_reboot_plan(
-                &probe, &mounter, &store, &rebooter, &plan_id, confirm, dry_run,
-            ) {
+            let res = dispatch_helper(
+                &helper,
+                HelperRequest::ConfirmReboot {
+                    plan_id: plan_id.clone(),
+                    confirm,
+                    dry_run,
+                },
+                |p| match p {
+                    HelperPayload::BootPlan(plan) => Some(*plan),
+                    _ => None,
+                },
+                || {
+                    execute_reboot_plan(
+                        &probe, &mounter, &store, &rebooter, &plan_id, confirm, dry_run,
+                    )
+                },
+            );
+            match res {
                 Ok(plan) => {
                     if json {
                         println!(
@@ -729,6 +902,15 @@ mod tests {
             "plan-1",
             "--confirm",
             "--dry-run",
+            "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "velru",
+            "--helper-socket",
+            "/run/velru/helper.sock",
+            "ventoy",
+            "restore",
             "--json"
         ])
         .is_ok());

@@ -3,6 +3,10 @@
 set -eu
 cp /mnt/velru /tmp/velru
 chmod 0755 /tmp/velru
+if [ -f /mnt/velrud ]; then
+    cp /mnt/velrud /tmp/velrud
+    chmod 0755 /tmp/velrud
+fi
 cp /mnt/mode.env /tmp/mode.env
 cp /mnt/run-p2.sh /tmp/run-p2.sh
 chmod 0755 /tmp/run-p2.sh

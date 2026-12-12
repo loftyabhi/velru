@@ -97,6 +97,29 @@ if [ "${EXPECT_P4_HANDOFF:-0}" = "1" ]; then
     /tmp/velru ventoy restore --json >/tmp/ventoy-restore.json
     grep -q '"config_written": true' /tmp/ventoy-restore.json
     /tmp/velru ventoy status --json >/dev/null
+
+    # P6-01 live privilege separation: run velrud as UID 0 allowing UID 65534 (`nobody`),
+    # then invoke velru completely unprivileged as `nobody` via /run/velru/helper.sock.
+    if [ -x /tmp/velrud ]; then
+        /tmp/velrud --socket /run/velru/helper.sock --allow-uid 65534 --mode 666 --max-requests 4 &
+        velrud_pid=$!
+        i=0
+        while [ ! -S /run/velru/helper.sock ] && [ "$i" -lt 20 ]; do
+            i=$((i + 1))
+            sleep 0.2
+        done
+        test -S /run/velru/helper.sock
+        su -s /bin/sh nobody -c '/tmp/velru --helper-socket /run/velru/helper.sock status --json' >/tmp/p6-unpriv-status.json
+        grep -q '"safe_to_operate": true' /tmp/p6-unpriv-status.json
+        su -s /bin/sh nobody -c '/tmp/velru --helper-socket /run/velru/helper.sock ventoy status --json' >/tmp/p6-unpriv-ventoy.json
+        su -s /bin/sh nobody -c '/tmp/velru --helper-socket /run/velru/helper.sock prepare p4-smoke-debian --json' >/tmp/p6-unpriv-prepare.json
+        unpriv_plan=$(sed -n 's/.*"plan_id": "\([^"]*\)".*/\1/p' /tmp/p6-unpriv-prepare.json | head -n1)
+        test -n "$unpriv_plan"
+        su -s /bin/sh nobody -c "/tmp/velru --helper-socket /run/velru/helper.sock reboot $unpriv_plan --confirm --dry-run --json" >/tmp/p6-unpriv-reboot.json
+        grep -q '"state": "ready"' /tmp/p6-unpriv-reboot.json
+        wait "$velrud_pid"
+        rm -f /run/velru/helper.sock
+    fi
 fi
 
 # 4. Negative check (P2-04): mounting VentoyPart at an unexpected mountpoint must fail closed.
