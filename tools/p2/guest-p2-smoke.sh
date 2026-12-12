@@ -2,7 +2,13 @@
 # Live QEMU guest verification of P2-02 through P2-05 using compiled `velru` CLI.
 set -eu
 exec >/dev/ttyS0 2>&1
-trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "VELRU_DEEP_FAIL rc=$rc line=$LINENO"; fi' EXIT
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then
+    echo "--- DEBUG DUMP (rc=$rc) ---"
+    for f in /tmp/doctor.json /tmp/status.json /tmp/recovery.json /tmp/status-mounted.json /tmp/status-competing.json; do
+        if [ -f "$f" ]; then echo "=== $f ==="; cat "$f"; fi
+    done
+    echo "VELRU_DEEP_FAIL rc=$rc"
+fi' EXIT
 
 . /tmp/mode.env
 echo "VELRU_DEEP_BEGIN mode=${P2_CASE}"
