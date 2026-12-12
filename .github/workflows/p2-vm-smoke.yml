@@ -19,6 +19,7 @@ on:
       - rust-toolchain.toml
       - catalogue/**
       - crates/**
+      - live/ventoy/ventoy.json
       - tools/p2/**
       - .github/workflows/p2-vm-smoke.yml
 
