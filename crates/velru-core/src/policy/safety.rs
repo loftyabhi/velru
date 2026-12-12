@@ -112,6 +112,21 @@ pub fn evaluate_internal_safety(
         })
         .unwrap_or_default();
 
+    // 2b. No non-Ventoy active device-mapper / LVM / LUKS activations (S-01 / P1-06).
+    for b in &inventory.blocks {
+        if b.transport == crate::model::TransportKind::DeviceMapper
+            && !allowed_usb_devnos.contains(&b.devno)
+        {
+            findings.push(SafetyFinding {
+                severity: SafetySeverity::Block,
+                code: ErrorCode::InternalStoragePolicyFailed,
+                summary: "Active non-Ventoy device-mapper (LVM/dm-crypt) target detected"
+                    .to_string(),
+                detail: format!("{} (dm={:?})", b.kname, b.dm_name),
+            });
+        }
+    }
+
     let vtoyefi_devnos: HashSet<DevNo> = inventory
         .blocks
         .iter()

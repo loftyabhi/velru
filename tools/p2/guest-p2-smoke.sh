@@ -83,6 +83,20 @@ if [ "${EXPECT_P4_HANDOFF:-0}" = "1" ]; then
     grep -q 'ACKNOWLEDGMENT_REQUIRED' /tmp/reboot-unconfirmed.json
     /tmp/velru reboot "$plan_id" --confirm --dry-run --json >/tmp/reboot-dryrun.json
     grep -q '"state": "ready"' /tmp/reboot-dryrun.json
+
+    # P5-01 live fault recovery: corrupt /ventoy/ventoy.json, confirm sync fails closed, then recover via ventoy restore.
+    printf '{broken_json' > /run/velru/data/ventoy/ventoy.json
+    set +e
+    /tmp/velru ventoy status --json >/tmp/ventoy-corrupt.json 2>&1
+    corrupt_rc=$?
+    /tmp/velru ventoy sync --json >/tmp/ventoy-sync-corrupt.json 2>&1
+    sync_corrupt_rc=$?
+    set -e
+    test "$corrupt_rc" -ne 0
+    test "$sync_corrupt_rc" -ne 0
+    /tmp/velru ventoy restore --json >/tmp/ventoy-restore.json
+    grep -q '"config_written": true' /tmp/ventoy-restore.json
+    /tmp/velru ventoy status --json >/dev/null
 fi
 
 # 4. Negative check (P2-04): mounting VentoyPart at an unexpected mountpoint must fail closed.
