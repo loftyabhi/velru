@@ -92,7 +92,7 @@ Use a fresh USB working copy and run QEMU without OVMF pflash drives, with its d
 
 - Record one dated [experiment report](../experiments/TEMPLATE.md) per case: exact commands, versions, hashes, VM profile, screenshots/logs, actual outcome, blockers.
 - Separate the upstream Debian control from the custom launcher results. Do not mark a test passed based on configuration alone.
-- P1-05–11 remain in the [tracker](P1.md), including disk-safety fixtures, same-USB remount and installed-OS leakage. P1-11 uses a separate disposable install target, never a disk-safety sentinel.
-- No product Rust code until the P1 gate disposition.
+- P1-05–P1-11 are tracked in [P1.md](P1.md) with dated experiment reports (`EXP-20261211-02` through `EXP-20261212-11`), including disk-safety fixtures, same-USB remount, fault/recovery, and installed-OS leakage on a separate disposable target.
+- P1 exit-gate disposition is recorded in [P1.md](P1.md); product Rust code begins in P2 (`P2-01` onward).
 
 References: [QEMU USB emulation](https://www.qemu.org/docs/master/system/devices/usb.html), [QEMU boot index](https://www.qemu.org/docs/master/system/bootindex.html), [Ventoy control plugin](https://www.ventoy.net/en/plugin_control.html), [Ventoy Secure Boot](https://www.ventoy.net/en/doc_secure.html).
