@@ -56,7 +56,7 @@ grep -q '"release_id": "linuxmint-22.3-cinnamon-x86_64"' /tmp/catalogue.json
 /tmp/velru library list --json >/tmp/library.json
 /tmp/velru recovery reconcile --mount --json >/tmp/reconcile.json
 set +e
-/tmp/velru import-url http://127.0.0.1/test.iso --acknowledge-unverified --json >/tmp/import-bad.json
+/tmp/velru import-url http://127.0.0.1/test.iso --acknowledge-unverified --json >/tmp/import-bad.json 2>&1
 bad_import_rc=$?
 set -e
 test "$bad_import_rc" -ne 0
