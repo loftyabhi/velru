@@ -1,0 +1,28 @@
+# EXP-20261212-15: P5 fault-injection harness, expanded storage safety traps, and repeatable release benchmarks
+
+- **Phase / requirement / ADR:** P5 (`P5-01`, `P5-02`, `P5-03`, S-01–S-10, §§15.1–15.3)
+- **Hypothesis:** Injecting deterministic network resets, poisoned HTTP ranges, oversized streams, corrupt `/ventoy/ventoy.json` and tampered backups, active internal LVM/`dm-crypt`/RAID/swap traps, mid-operation USB unplug/RO shifts, and real-time corrupted images exposes failure boundaries cleanly while `P5-03` benchmarks confirm sustained streaming throughput (`>= 180 MiB/s` on local NVMe/tmp loopback) under `<= 4 MiB` peak resident RAM (`VmHWM`).
+- **Environment:**
+  - Local workstation: Intel(R) Core(TM) i5-3570K CPU @ 3.40GHz (4 CPUs, `x86_64`), Linux `7.0.0-44-generic`, `rustc`/`cargo` `1.75.0` local MSRV + `1.85.0` CI (`rust-toolchain.toml`, locked `Cargo.lock`).
+  - Live VM media: `velru-launcher.iso` (`build_run: 48838998239`, SHA-256 `1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec`) booted via Ventoy `1.1.19` in QEMU/OVMF (`normal-internal` & `toram`).
+- **Setup, bug caught in P5, and reproducible steps:**
+  - Safety fix caught by `P5-02`: `evaluate_internal_safety` previously blocked mounted filesystems, swaps, and `mdstat` arrays, but allowed unmounted non-Ventoy active `device-mapper` nodes (`LVM` / `dm-crypt`) on internal disks. Added non-Ventoy `TransportKind::DeviceMapper` blocking (`safety.rs`) excluding only verified `dm_ventoy_part_devno` and `dm_ventoy_iso_devno`.
+  - Added `restore_ventoy_backup` (`velru ventoy restore`) and fail-closed refusal in `sync_ventoy_config` when `/ventoy/ventoy.json` is corrupt/truncated so unknown broken files are never silently overwritten without validated backup recovery from `/state/recovery/ventoy.last-good.json`.
+  - Fault harnesses: [`crates/velru-core/tests/p5_fault_injection.rs`](../../crates/velru-core/tests/p5_fault_injection.rs) and [`crates/velru-linux/tests/p5_faults_and_benchmarks.rs`](../../crates/velru-linux/tests/p5_faults_and_benchmarks.rs).
+  - Live QEMU fault check ([`tools/p2/guest-p2-smoke.sh`](../../tools/p2/guest-p2-smoke.sh)): corrupts live `/run/velru/data/ventoy/ventoy.json`, verifies both `velru ventoy status` and `velru ventoy sync` exit nonzero cleanly, then recovers hardened config via `velru ventoy restore`.
+  - Repeatable 3-run release benchmark: `cargo run --release --locked -p velru-linux --example p5_bench` (`64 MiB` sequential HTTP loopback stream + `sync_data`, full sequential `64 KiB`-buffered SHA-256 readback, peak `VmHWM` from `/proc/self/status`, and `gpgv` subprocess latency).
+- **Actual result / measurements:**
+  - Local checks (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`): **27/27 tests passed** (`velru-cli` `1`, `velru-core` `8 + 5 + 3 + 3`, `velru-linux` `3 + 2 + 2`).
+  - `P5-03` Release Benchmark (`64 MiB` sequential payload, 3 comparable runs on host workstation):
+    - **HTTP streaming + `sync_data` throughput:** Run 1: `184.7 MiB/s` (`346.6 ms`), Run 2: `207.0 MiB/s` (`309.2 ms`), Run 3: `195.5 MiB/s` (`327.3 ms`) — **Median `195.5 MiB/s`** (range `184.7..207.0 MiB/s`).
+    - **Streaming SHA-256 readback throughput (`64 KiB` buffer):** Run 1: `187.8 MiB/s` (`340.8 ms`), Run 2: `192.5 MiB/s` (`332.5 ms`), Run 3: `191.3 MiB/s` (`334.5 ms`) — **Median `191.3 MiB/s`** (range `187.8..192.5 MiB/s`).
+    - **Peak resident memory (`VmHWM`):** `3668–3744 KiB` across all runs (well below 1 GiB / 64 MiB payload).
+    - **Isolated `gpgv` subprocess verification failure latency:** `5.34 ms`, `4.13 ms`, `4.00 ms` — **Median `4.13 ms`**.
+  - [`Rust CI` run `48960783353`](https://github.com/loftyabhi/velru/actions/runs/48960783353) (`f3d1420`): **Pass** (`37 s`).
+  - [`P2/P3/P4 live VM smoke` run `48960783312`](https://github.com/loftyabhi/velru/actions/runs/48960783312) (`f3d1420`):
+    - `normal-internal` (`180.4 s` guest probe): **Pass** — all P2/P3/P4/P5 checks including live `ventoy restore` fault recovery and `sata.raw`/`nvme.raw` byte-identical verification.
+    - `toram` (`123.4 s` guest probe): **Pass** — all checks under RAM boot.
+- **Outcome:** Pass (fault-injection harness, internal storage topology guards, live VM config corruption/restore recovery, and `P5-03` release benchmarks).
+- **Limitations and follow-up:**
+  - `P5-03` benchmarks ran against local loopback HTTP and host filesystem storage (`/tmp`) rather than physical USB 2.0/3.0 flash media; real USB write throughput remains bounded by the target flash controller.
+  - Physical hardware smoke across diverse consumer UEFI/legacy PCs, USB2/USB3 hubs, and real Wi-Fi drivers remains an operator-executed disposable-hardware verification step prior to the P8 public release gate (`P5-02` / `P8-03`).
