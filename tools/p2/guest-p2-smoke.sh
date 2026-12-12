@@ -48,16 +48,8 @@ fi
 grep -q '"safe_to_operate": true' /tmp/status-mounted.json
 grep -q '"usb_mountpoint": "/run/velru/data"' /tmp/status-mounted.json
 
-# 4. Negative check (P2-04): symlink trap inside /downloads must be ignored by recovery scan.
-ln -s /etc/passwd /run/velru/data/downloads/symlink-trap.part
-/tmp/velru recovery status --json >/tmp/recovery-symlink.json
-if grep -q 'symlink-trap.part' /tmp/recovery-symlink.json; then
-    echo "Symlink inside downloads was not ignored!" >&2
-    exit 11
-fi
-rm -f /run/velru/data/downloads/symlink-trap.part
-
-# 5. Negative check (P2-04): mounting VentoyPart at an unexpected mountpoint must fail closed.
+# 4. Negative check (P2-04): mounting VentoyPart at an unexpected mountpoint must fail closed.
+# (exFAT natively forbids POSIX symlinks; symlink traversal checks are covered in velru-linux tests.)
 umount /run/velru/data
 mkdir -p /tmp/badmnt
 mount -t exfat -o ro /dev/mapper/VentoyPart /tmp/badmnt
