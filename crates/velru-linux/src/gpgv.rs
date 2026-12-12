@@ -22,11 +22,11 @@ impl Drop for TempDirGuard {
     }
 }
 
-impl SignatureVerifierPort for LinuxGpgvVerifier {
-    fn verify_detached(
+impl LinuxGpgvVerifier {
+    fn run_gpgv(
         &self,
         data: &[u8],
-        signature: &[u8],
+        signature: Option<&[u8]>,
         keyring_bytes: &[u8],
         pinned_fingerprints: &[&str],
     ) -> Result<GpgvOutcome, VelruError> {
@@ -51,11 +51,8 @@ impl SignatureVerifierPort for LinuxGpgvVerifier {
 
         let keyring_path = dir.join("trusted.gpg");
         let data_path = dir.join("payload");
-        let sig_path = dir.join("payload.sig");
-
         fs::write(&keyring_path, keyring_bytes)
             .and_then(|_| fs::write(&data_path, data))
-            .and_then(|_| fs::write(&sig_path, signature))
             .map_err(|e| {
                 VelruError::new(
                     ErrorCode::Io,
@@ -63,21 +60,51 @@ impl SignatureVerifierPort for LinuxGpgvVerifier {
                 )
             })?;
 
-        let out = Command::new("gpgv")
-            .args(["--status-fd", "1", "--keyring"])
-            .arg(&keyring_path)
-            .arg("--")
-            .arg(&sig_path)
-            .arg(&data_path)
-            .output()
-            .map_err(|e| {
+        let mut cmd = Command::new("gpgv");
+        cmd.args(["--status-fd", "1", "--keyring"])
+            .arg(&keyring_path);
+        if let Some(sig) = signature {
+            let sig_path = dir.join("payload.sig");
+            fs::write(&sig_path, sig).map_err(|e| {
                 VelruError::new(
-                    ErrorCode::CommandFailed,
-                    format!("Failed executing gpgv: {e}"),
+                    ErrorCode::Io,
+                    format!("Failed staging gpgv signature file: {e}"),
                 )
             })?;
+            cmd.arg("--").arg(&sig_path).arg(&data_path);
+        } else {
+            cmd.args(["--output", "/dev/null", "--"]).arg(&data_path);
+        }
+
+        let out = cmd.output().map_err(|e| {
+            VelruError::new(
+                ErrorCode::CommandFailed,
+                format!("Failed executing gpgv: {e}"),
+            )
+        })?;
 
         let status_stdout = String::from_utf8_lossy(&out.stdout);
         parse_gpgv_status(out.status.code(), &status_stdout, pinned_fingerprints)
+    }
+}
+
+impl SignatureVerifierPort for LinuxGpgvVerifier {
+    fn verify_detached(
+        &self,
+        data: &[u8],
+        signature: &[u8],
+        keyring_bytes: &[u8],
+        pinned_fingerprints: &[&str],
+    ) -> Result<GpgvOutcome, VelruError> {
+        self.run_gpgv(data, Some(signature), keyring_bytes, pinned_fingerprints)
+    }
+
+    fn verify_clearsigned(
+        &self,
+        clearsigned_data: &[u8],
+        keyring_bytes: &[u8],
+        pinned_fingerprints: &[&str],
+    ) -> Result<GpgvOutcome, VelruError> {
+        self.run_gpgv(clearsigned_data, None, keyring_bytes, pinned_fingerprints)
     }
 }

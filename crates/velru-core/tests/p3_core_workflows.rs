@@ -331,16 +331,30 @@ impl DurableUsbStore for MemUsbStore {
 fn catalogue_fixture_validates_and_separates_supported_from_untested() {
     let (mut inv, _, _) = test_inventory_and_mount();
     let releases = embedded_fixture_catalogue();
-    assert_eq!(releases.len(), 2);
+    assert_eq!(releases.len(), 4);
 
     let debian = &releases[0];
     let mint = &releases[1];
+    let ubuntu = &releases[2];
+    let fedora = &releases[3];
     assert_eq!(
         assess_compatibility(&inv, debian).verdict,
         CompatibilitySupport::Supported
     );
+    // test_inventory_and_mount() has 4_096_000 KiB (~4000 MiB): Untested for 2048 MiB distros, Incompatible for 4096 MiB Ubuntu.
+    for rel in [mint, fedora] {
+        assert_eq!(
+            assess_compatibility(&inv, rel).verdict,
+            CompatibilitySupport::Untested
+        );
+    }
     assert_eq!(
-        assess_compatibility(&inv, mint).verdict,
+        assess_compatibility(&inv, ubuntu).verdict,
+        CompatibilitySupport::Incompatible
+    );
+    inv.memory.total_kib = 8 * 1024 * 1024;
+    assert_eq!(
+        assess_compatibility(&inv, ubuntu).verdict,
         CompatibilitySupport::Untested
     );
 

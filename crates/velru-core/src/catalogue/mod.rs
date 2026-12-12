@@ -208,7 +208,7 @@ pub fn validate_release_entry(entry: &ReleaseEntry) -> Result<(), VelruError> {
     }
 
     match entry.publisher_verification.method.as_str() {
-        "openpgp-checksum-file" => {
+        "openpgp-checksum-file" | "openpgp-clearsigned-checksum" => {
             let fp = entry
                 .publisher_verification
                 .key_fingerprint
@@ -216,7 +216,7 @@ pub fn validate_release_entry(entry: &ReleaseEntry) -> Result<(), VelruError> {
                 .ok_or_else(|| {
                     VelruError::new(
                         ErrorCode::PolicyRejected,
-                        "openpgp-checksum-file requires pinned key_fingerprint",
+                        "OpenPGP verification requires pinned key_fingerprint",
                     )
                 })?;
             if fp.len() != 40
@@ -229,17 +229,29 @@ pub fn validate_release_entry(entry: &ReleaseEntry) -> Result<(), VelruError> {
                     "Pinned key_fingerprint must be 40 uppercase hex characters",
                 ));
             }
-            for u_opt in [
-                entry.publisher_verification.checksum_url.as_deref(),
-                entry.publisher_verification.signature_url.as_deref(),
-            ] {
-                let raw = u_opt.ok_or_else(|| {
+            let cs = entry
+                .publisher_verification
+                .checksum_url
+                .as_deref()
+                .ok_or_else(|| {
                     VelruError::new(
                         ErrorCode::PolicyRejected,
-                        "openpgp-checksum-file requires checksum_url and signature_url",
+                        "OpenPGP verification requires checksum_url",
                     )
                 })?;
-                validate_url(raw, &UrlPolicy::StrictPublicHttps)?;
+            validate_url(cs, &UrlPolicy::StrictPublicHttps)?;
+            if entry.publisher_verification.method == "openpgp-checksum-file" {
+                let sig = entry
+                    .publisher_verification
+                    .signature_url
+                    .as_deref()
+                    .ok_or_else(|| {
+                        VelruError::new(
+                            ErrorCode::PolicyRejected,
+                            "openpgp-checksum-file requires signature_url",
+                        )
+                    })?;
+                validate_url(sig, &UrlPolicy::StrictPublicHttps)?;
             }
         }
         "trusted-catalogue-digest" => {}

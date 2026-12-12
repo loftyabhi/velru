@@ -96,7 +96,7 @@ pub trait HttpDownloadPort {
     ) -> Result<StreamTransferOutcome, VelruError>;
 }
 
-/// Detached OpenPGP verifier using an isolated pinned keyring (`P3-04`).
+/// Detached and clearsigned OpenPGP verifier using an isolated pinned keyring (`P3-04`, `P4-04`).
 pub trait SignatureVerifierPort {
     fn verify_detached(
         &self,
@@ -105,6 +105,18 @@ pub trait SignatureVerifierPort {
         keyring_bytes: &[u8],
         pinned_fingerprints: &[&str],
     ) -> Result<GpgvOutcome, VelruError>;
+
+    fn verify_clearsigned(
+        &self,
+        _clearsigned_data: &[u8],
+        _keyring_bytes: &[u8],
+        _pinned_fingerprints: &[&str],
+    ) -> Result<GpgvOutcome, VelruError> {
+        Err(VelruError::new(
+            crate::error::ErrorCode::SignatureInvalid,
+            "Clearsigned OpenPGP verification is not supported by this verifier",
+        ))
+    }
 }
 
 /// Durable storage adapter bound strictly to [`VerifiedUsbSession`] + [`VerifiedMount`] (`P3-03`, `P3-05`).
@@ -174,4 +186,9 @@ pub trait DurableUsbStore {
         mount: &VerifiedMount,
         staging_rel: &str,
     ) -> Result<Box<dyn DownloadSink>, VelruError>;
+}
+
+/// Normal OS/firmware reboot port (`P4-02`, §9.2). Never writes EFI BootOrder variables.
+pub trait RebootPort {
+    fn trigger_reboot(&self) -> Result<(), VelruError>;
 }

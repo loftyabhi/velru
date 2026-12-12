@@ -9,14 +9,16 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use velru_core::app::{
-    cancel_job, download_curated_release, import_custom_url, inspect_doctor, inspect_recovery,
-    inspect_status, list_catalogue, list_jobs, list_library, reconcile_usb_state, resume_job,
+    cancel_job, download_curated_release, execute_reboot_plan, import_custom_url, inspect_doctor,
+    inspect_recovery, inspect_status, inspect_ventoy_status, list_catalogue, list_jobs,
+    list_library, prepare_boot_plan, reconcile_usb_state, resume_job, sync_ventoy_config_cmd,
     verify_published_image,
 };
 use velru_core::error::VelruError;
+use velru_core::handoff::BootPlanMode;
 use velru_linux::{
     LinuxDeviceProbe, LinuxDurableStore, LinuxGpgvVerifier, LinuxHttpAdapter, LinuxMountAdapter,
-    LinuxRecoveryScanner,
+    LinuxRebootAdapter, LinuxRecoveryScanner,
 };
 
 #[derive(Debug, Parser)]
@@ -57,6 +59,46 @@ enum TopCommand {
         /// Explicit confirmation that unverified/custom images carry no publisher signature trust
         #[arg(long)]
         acknowledge_unverified: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or synchronize /ventoy/ventoy.json cleanly with backup and security policy enforcement
+    Ventoy(VentoyArgs),
+    /// Re-verify USB, image digest, and Secure Boot policy and create a guided boot plan
+    Prepare {
+        image_id: String,
+        /// Opt into experimental persistent Ventoy default ISO selection (P4-05; curated releases only)
+        #[arg(long)]
+        experimental_default: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revalidate USB identity, transactions, SHA-256, and Ventoy config and perform OS reboot
+    Reboot {
+        plan_id: String,
+        /// Required explicit confirmation before unmounting USB and triggering reboot
+        #[arg(long)]
+        confirm: bool,
+        /// Perform all pre-reboot verification checks without unmounting or rebooting
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct VentoyArgs {
+    #[command(subcommand)]
+    action: VentoySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum VentoySubcommand {
+    /// Validate and display /ventoy/ventoy.json on the verified USB
+    Status(OutputFlags),
+    /// Enforce baseline search root + Secure Boot security policy and create last-good backup
+    Sync {
         #[arg(long)]
         json: bool,
     },
@@ -173,6 +215,7 @@ fn main() -> ExitCode {
     let http = LinuxHttpAdapter::default();
     let verifier = LinuxGpgvVerifier;
     let store = LinuxDurableStore::default();
+    let rebooter = LinuxRebootAdapter;
 
     match cli.command {
         TopCommand::Status(flags) => match inspect_status(&probe) {
@@ -523,6 +566,112 @@ fn main() -> ExitCode {
                 Err(err) => print_error(&err, json),
             }
         }
+        TopCommand::Ventoy(args) => match args.action {
+            VentoySubcommand::Status(flags) => {
+                match inspect_ventoy_status(&probe, &mounter, &store) {
+                    Ok(cfg) => {
+                        if flags.json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&cfg).expect("serialize ventoy cfg")
+                            );
+                        } else {
+                            println!(
+                                "ventoy.json valid (keys={})",
+                                cfg.keys().cloned().collect::<Vec<_>>().join(", ")
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => print_error(&err, flags.json),
+                }
+            }
+            VentoySubcommand::Sync { json } => {
+                match sync_ventoy_config_cmd(
+                    &probe,
+                    &mounter,
+                    &store,
+                    BootPlanMode::ManualGuided,
+                    None,
+                ) {
+                    Ok(report) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&report)
+                                    .expect("serialize ventoy sync")
+                            );
+                        } else {
+                            println!(
+                                "ventoy sync complete: default={} search_root={} backup_written={}",
+                                report.default_image, report.search_root, report.backup_written
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => print_error(&err, json),
+                }
+            }
+        },
+        TopCommand::Prepare {
+            image_id,
+            experimental_default,
+            json,
+        } => {
+            let mode = if experimental_default {
+                BootPlanMode::ExperimentalPersistentDefault
+            } else {
+                BootPlanMode::ManualGuided
+            };
+            match prepare_boot_plan(&probe, &mounter, &store, &image_id, mode) {
+                Ok(plan) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&plan).expect("serialize boot plan")
+                        );
+                    } else {
+                        println!(
+                            "boot plan {} ready for {} (mode={:?}, next: `velru reboot {} --confirm`)",
+                            plan.plan_id, plan.generated_name, plan.mode, plan.plan_id
+                        );
+                        for line in &plan.instructions {
+                            println!("  {line}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => print_error(&err, json),
+            }
+        }
+        TopCommand::Reboot {
+            plan_id,
+            confirm,
+            dry_run,
+            json,
+        } => {
+            match execute_reboot_plan(
+                &probe, &mounter, &store, &rebooter, &plan_id, confirm, dry_run,
+            ) {
+                Ok(plan) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&plan).expect("serialize reboot plan")
+                        );
+                    } else if dry_run {
+                        println!(
+                            "dry-run passed for {} (usb={}, image={})",
+                            plan.plan_id, plan.usb_disk_kname, plan.generated_name
+                        );
+                    } else {
+                        println!("reboot initiated for {}", plan.plan_id);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => print_error(&err, json),
+            }
+        }
     }
 }
 
@@ -549,7 +698,24 @@ mod tests {
             "--acknowledge-unverified"
         ])
         .is_ok());
+        assert!(Cli::try_parse_from(["velru", "ventoy", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["velru", "ventoy", "sync", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["velru", "prepare", "debian-13", "--json"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["velru", "prepare", "debian-13", "--experimental-default"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from([
+            "velru",
+            "reboot",
+            "plan-1",
+            "--confirm",
+            "--dry-run",
+            "--json"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["velru", "status", "--force"]).is_err());
         assert!(Cli::try_parse_from(["velru", "status", "--device", "/dev/sdb"]).is_err());
+        assert!(Cli::try_parse_from(["velru", "reboot", "plan-1", "--force"]).is_err());
     }
 }

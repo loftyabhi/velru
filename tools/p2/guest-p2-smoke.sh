@@ -48,10 +48,12 @@ fi
 grep -q '"safe_to_operate": true' /tmp/status-mounted.json
 grep -q '"usb_mountpoint": "/run/velru/data"' /tmp/status-mounted.json
 
-# 3b. P3 CLI checks inside live Ventoy VM: catalogue, jobs, library, reconcile, and import policy.
+# 3b. P3/P4 CLI checks inside live Ventoy VM: catalogue, jobs, library, reconcile, import policy, and P4 hand-off.
 /tmp/velru catalogue list --json >/tmp/catalogue.json
 grep -q '"release_id": "debian-live-13.6.0-amd64-standard"' /tmp/catalogue.json
 grep -q '"release_id": "linuxmint-22.3-cinnamon-x86_64"' /tmp/catalogue.json
+grep -q '"release_id": "ubuntu-24.04.4-desktop-amd64"' /tmp/catalogue.json
+grep -q '"release_id": "fedora-workstation-44-x86_64"' /tmp/catalogue.json
 /tmp/velru jobs list --json >/tmp/jobs.json
 /tmp/velru library list --json >/tmp/library.json
 /tmp/velru recovery reconcile --mount --json >/tmp/reconcile.json
@@ -61,6 +63,27 @@ bad_import_rc=$?
 set -e
 test "$bad_import_rc" -ne 0
 grep -q 'TLS_INVALID' /tmp/import-bad.json
+
+if [ "${EXPECT_P4_HANDOFF:-0}" = "1" ]; then
+    /tmp/velru ventoy status --json >/tmp/ventoy-status.json
+    /tmp/velru ventoy sync --json >/tmp/ventoy-sync.json
+    grep -q '"default_image": "/bootable/velru-launcher.iso"' /tmp/ventoy-sync.json
+    grep -q '"backup_written": true' /tmp/ventoy-sync.json
+    /tmp/velru library verify p4-smoke-debian --json >/tmp/verify-p4.json
+    /tmp/velru prepare p4-smoke-debian --json >/tmp/prepare-p4.json
+    cat /tmp/prepare-p4.json
+    grep -q '"state": "ready"' /tmp/prepare-p4.json
+    plan_id=$(sed -n 's/.*"plan_id": "\([^"]*\)".*/\1/p' /tmp/prepare-p4.json | head -n1)
+    test -n "$plan_id"
+    set +e
+    /tmp/velru reboot "$plan_id" --json >/tmp/reboot-unconfirmed.json 2>&1
+    unconf_rc=$?
+    set -e
+    test "$unconf_rc" -ne 0
+    grep -q 'ACKNOWLEDGMENT_REQUIRED' /tmp/reboot-unconfirmed.json
+    /tmp/velru reboot "$plan_id" --confirm --dry-run --json >/tmp/reboot-dryrun.json
+    grep -q '"state": "ready"' /tmp/reboot-dryrun.json
+fi
 
 # 4. Negative check (P2-04): mounting VentoyPart at an unexpected mountpoint must fail closed.
 # (exFAT natively forbids POSIX symlinks; symlink traversal checks are covered in velru-linux tests.)

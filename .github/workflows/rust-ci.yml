@@ -44,7 +44,11 @@ jobs:
         run: |
           cargo build --workspace --locked
           ./target/debug/velru doctor --json > /dev/null
-          ./target/debug/velru catalogue list --json | grep -q 'linuxmint-22.3-cinnamon-x86_64'
+          cat_out=$(./target/debug/velru catalogue list --json)
+          printf '%s\n' "$cat_out" | grep -q 'debian-live-13.6.0-amd64-standard'
+          printf '%s\n' "$cat_out" | grep -q 'linuxmint-22.3-cinnamon-x86_64'
+          printf '%s\n' "$cat_out" | grep -q 'ubuntu-24.04.4-desktop-amd64'
+          printf '%s\n' "$cat_out" | grep -q 'fedora-workstation-44-x86_64'
           set +e
           ./target/debug/velru status --json > /dev/null
           rc=$?
