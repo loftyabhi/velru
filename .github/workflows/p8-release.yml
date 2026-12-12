@@ -99,7 +99,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/p8-bin" "$RUNNER_TEMP/p8-build"
           for b in velru velrud velru-ui; do
-            cp "downloaded/$b" "$RUNNER_TEMP/p8-bin/$b"
+            src=$(find downloaded -name "$b" -type f | head -n1)
+            [[ -n "$src" ]] || { echo "Missing $b under downloaded/" >&2; exit 1; }
+            cp "$src" "$RUNNER_TEMP/p8-bin/$b"
             chmod 0755 "$RUNNER_TEMP/p8-bin/$b"
           done
           docker run --rm --privileged \
