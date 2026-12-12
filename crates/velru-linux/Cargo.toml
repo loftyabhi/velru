@@ -1,0 +1,14 @@
+[package]
+name = "velru-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Linux sysfs, udev, mount, and USB recovery adapters for Velru"
+
+[dependencies]
+velru-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
