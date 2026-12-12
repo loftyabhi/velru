@@ -155,13 +155,73 @@ def write_line(line):
     key("ret")
 
 
-def capture():
-    hmp(f"screendump {screen}")
+def capture(psm="11", image=None):
+    target = image or screen
+    if target == screen:
+        hmp(f"screendump {screen}")
     return subprocess.check_output(
-        ["tesseract", str(screen), "stdout", "--psm", "11"],
+        ["tesseract", str(target), "stdout", "--psm", str(psm)],
         stderr=subprocess.DEVNULL,
         text=True,
     ).lower()
+
+
+def ppm_to_clean_pgm(src: Path, dst: Path) -> None:
+    """Threshold bright GRUB menu/editor text into a 2x upscaled black-on-white PGM for reliable OCR."""
+    raw = src.read_bytes()
+    pos = 0
+    tokens = []
+    while len(tokens) < 4:
+        while pos < len(raw) and raw[pos] in b" \t\r\n":
+            pos += 1
+        if raw[pos:pos + 1] == b"#":
+            pos = raw.index(b"\n", pos) + 1
+            continue
+        end = pos
+        while end < len(raw) and raw[end] not in b" \t\r\n":
+            end += 1
+        tokens.append(raw[pos:end])
+        pos = end
+    pos += 1
+    if tokens[0] != b"P6":
+        raise ValueError(f"Expected P6 PPM, got {tokens[0]!r}")
+    w, h = int(tokens[1]), int(tokens[2])
+    rgb = raw[pos:]
+    out_rows = bytearray()
+    for y in range(h):
+        row = bytearray(w * 2)
+        base = y * w * 3
+        for x in range(w):
+            i = base + x * 3
+            val = 0 if (rgb[i] + rgb[i + 1] + rgb[i + 2]) >= 400 else 255
+            row[x * 2] = val
+            row[x * 2 + 1] = val
+        out_rows.extend(row)
+        out_rows.extend(row)
+    dst.write_bytes(f"P5\n{w * 2} {h * 2}\n255\n".encode() + bytes(out_rows))
+
+
+def capture_grub():
+    hmp(f"screendump {screen}")
+    clean = Path("screen_clean.pgm")
+    ppm_to_clean_pgm(screen, clean)
+    return capture(psm="6", image=clean) + "\n" + capture(psm="11", image=clean)
+
+
+def wait_for_grub(tokens, timeout=12.0, retry_key=None):
+    deadline = time.monotonic() + timeout
+    last_attempt = time.monotonic()
+    state = ""
+    while time.monotonic() < deadline:
+        time.sleep(0.8)
+        state = capture_grub()
+        if any(tok in state for tok in tokens):
+            return state
+        now = time.monotonic()
+        if retry_key and (now - last_attempt) >= 5.0:
+            key(retry_key)
+            last_attempt = now
+    return state
 
 
 def serial_text():
@@ -263,14 +323,26 @@ try:
             raise RuntimeError("Did not reach Debian Live GRUB menu for installer")
 
         # Enter Advanced install options -> Text installer -> select Automated install -> edit
-        for k in ("a", "t"):
-            key(k)
-            time.sleep(1.0)
-        capture()
+        key("a")
+        adv_state = wait_for_grub(("text installer", "graphical install"), retry_key="a")
+        if not any(tok in adv_state for tok in ("text installer", "graphical install")):
+            shutil.copyfile(screen, f"d-i-menu-{args.source_kind}.ppm")
+            raise RuntimeError(f"Did not enter Advanced install options; OCR: {adv_state.strip()[:300]}")
+
+        key("t")
+        txt_state = wait_for_grub(("automated install", "rescue mode"), retry_key="t")
         shutil.copyfile(screen, f"d-i-menu-{args.source_kind}.ppm")
+        if "automated install" not in txt_state:
+            raise RuntimeError(f"Did not enter Text installer menu; OCR: {txt_state.strip()[:300]}")
+
         for k in ("down", "down", "e"):
             key(k)
             time.sleep(0.5)
+        edit_box = wait_for_grub(("setparams", "vmlinuz", "initrd.gz"))
+        if not any(tok in edit_box for tok in ("setparams", "vmlinuz")):
+            shutil.copyfile(screen, f"d-i-cmdline-{args.source_kind}.ppm")
+            raise RuntimeError(f"Did not enter GRUB edit screen; OCR: {edit_box.strip()[:300]}")
+
         # Line 1 is setparams, line 2 is blank, line 3 is 'linux /install/vmlinuz ...'
         key("down")
         time.sleep(0.3)
@@ -280,10 +352,10 @@ try:
         time.sleep(0.3)
         write_text(f" auto=true priority=critical url=http://10.0.2.2:{http_port}/preseed.cfg")
         time.sleep(0.5)
-        edited_state = capture()
+        edited_state = capture_grub()
         shutil.copyfile(screen, f"d-i-cmdline-{args.source_kind}.ppm")
-        if "preseed.cfg" not in edited_state:
-            raise RuntimeError(f"GRUB edit did not land on linux cmdline; screen OCR: {edited_state[-300:]}")
+        if not any(tok in edited_state for tok in ("preseed.cfg", "preseed", "10.0.2.2")):
+            raise RuntimeError(f"GRUB edit did not land on linux cmdline; screen OCR: {edited_state.strip()[:300]}")
         key("ctrl-x")
 
         # Wait up to 300s for d-i to boot and fetch preseed.cfg, then up to 1800s total for install poweroff
@@ -307,15 +379,16 @@ try:
         else:
             capture()
             shutil.copyfile(screen, f"d-i-timeout-{args.source_kind}.ppm")
-            raise RuntimeError("Debian Installer timed out after 1200s")
+            raise RuntimeError("Debian Installer timed out after 1800s")
         if not preseed_served.is_set():
             raise RuntimeError("Debian Installer exited before fetching preseed.cfg")
         if rc != 0:
             raise RuntimeError(f"Installer QEMU exited with status {rc}")
         print(f"::notice::P1-11 automated install ({args.source_kind}) completed in {time.monotonic()-started:.1f}s", flush=True)
 except Exception as exc:
+    msg = str(exc).replace("\r", "").replace("\n", " | ")
     tail_ser = serial_text()[-1000:].replace("\r", "").replace("\n", " | ")
-    print(f"::error::{exc} || serial_tail: {tail_ser}", flush=True)
+    print(f"::error::{msg} || serial_tail: {tail_ser}", flush=True)
     raise
 finally:
     if httpd is not None:
