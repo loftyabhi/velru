@@ -1,0 +1,26 @@
+# EXP-20261212-16: P6 privileged helper boundary, SO_PEERCRED IPC, and dependency/security audit
+
+- **Phase / requirement / ADR:** P6 (`P6-01`, `P6-02`, S-01–S-11, §12)
+- **Hypothesis:** Separating privileged USB mount, state commit, Ventoy config synchronization, and reboot confirmation into a narrow typed Unix-socket helper daemon (`velrud`) checked by kernel `SO_PEERCRED` and explicit JSON object-key validation allows unprivileged frontends (`velru` CLI / future P7 Slint UI) to drive safe operations without root privileges or shell escape surfaces.
+- **Environment:**
+  - Workspace (`0.2.0`): `velru-core` (`#![forbid(unsafe_code)]`), `velru-linux` (`#![deny(unsafe_code)]`), `velru-cli` binaries `velru` & `velrud` (`#![forbid(unsafe_code)]`).
+  - Toolchain: `1.85.0` pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) (MSRV `1.75` compatible locally), `68` locked packages in [`Cargo.lock`](../../Cargo.lock) (`65` third-party crates).
+  - Live VM media: `velru-launcher.iso` (`build_run: 48838998239`) booted via Ventoy `1.1.19` in QEMU/OVMF (`normal-internal` & `toram`).
+- **Setup, bug caught during P6, and reproducible steps:**
+  - Serde unit-variant tag finding: Testing `crates/velru-core/tests/p6_ipc_policy.rs` revealed that `#[serde(tag = "op", deny_unknown_fields)]` on an enum with unit variants (`HelperRequest::Status`) allows unknown fields when buffered internally by Serde (`{"op":"status","verified":true}`). Fixed by adding strict pre-deserialization object-key allowlist enforcement in [`reject_unknown_ipc_keys`](../../crates/velru-core/src/ipc/mod.rs), rejecting any unknown envelope/parameter keys with `ErrorCode::PolicyRejected`.
+  - Privilege boundary (`P6-01`):
+    - [`crates/velru-core/src/ipc/mod.rs`](../../crates/velru-core/src/ipc/mod.rs): 12 narrow typed `HelperRequest` variants, `128 KiB` hard frame cap, opaque ID charset checks, and independent server-side policy re-verification (`dispatch_helper_request`).
+    - [`crates/velru-linux/src/peer_cred.rs`](../../crates/velru-linux/src/peer_cred.rs) & [`crates/velru-linux/src/ipc.rs`](../../crates/velru-linux/src/ipc.rs): kernel `SO_PEERCRED` UID verification, symlink refusal on parent/socket path, `0600` default mode, `30s`/`60s` socket I/O timeouts, and single-flight operation locking.
+    - [`crates/velru-cli/src/bin/velrud.rs`](../../crates/velru-cli/src/bin/velrud.rs) & [`crates/velru-cli/src/main.rs`](../../crates/velru-cli/src/main.rs): `velrud` helper daemon and non-root `--helper-socket` / auto-socket routing.
+    - Live VM test ([`tools/p2/guest-p2-smoke.sh`](../../tools/p2/guest-p2-smoke.sh)): launches `velrud` as UID `0` allowing UID `65534`, then executes `velru status`, `velru ventoy status`, `velru prepare`, and `velru reboot --confirm --dry-run` purely as unprivileged user `nobody` (`su -s /bin/sh nobody`) via `/run/velru/helper.sock`.
+  - Security & dependency audit (`P6-02`): audited all `68` locked packages via `cargo metadata --format-version 1 --locked`, verified all `unsafe` blocks exist exclusively inside `fs_stat.rs` and `peer_cred.rs` with explicit `// SAFETY:` invariants, confirmed zero non-test `.unwrap()`, and updated [`SECURITY.md`](../../SECURITY.md) & [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
+- **Actual result / measurements:**
+  - Local checks (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`): **30/30 tests passed** (`velru-cli` `1`, `velru-core` `8 + 5 + 3 + 3 + 2`, `velru-linux` `3 + 2 + 2 + 1`).
+  - [`Rust CI` run `48975436997`](https://github.com/loftyabhi/velru/actions/runs/48975436997): **Pass** (`44 s`).
+  - [`P2/P3/P4 live VM smoke` run `48975436855`](https://github.com/loftyabhi/velru/actions/runs/48975436855):
+    - `normal-internal` (`114.3 s` guest probe): **Pass** — unprivileged `nobody` UID `65534` -> `velrud` `/run/velru/helper.sock` flow + byte-identical `sata.raw` & `nvme.raw`.
+    - `toram` (`90.3 s` guest probe): **Pass** — unprivileged `nobody` -> `velrud` flow under RAM boot.
+- **Outcome:** Pass
+- **Limitations and follow-up:**
+  - Unprivileged HTTPS streaming downloads writing directly into `/run/velru/data/downloads/` on exFAT when root-owned (`0755`) is handled cleanly either by a dedicated unprivileged staging group or an upcoming FD-passing / chunk-commit helper method alongside the P7 UI (`P7-02`).
+  - Pre-distribution signed release packaging, full Debian binary package SBOM, and Windows/Linux installer documentation remain scoped to P8 (`P8-01`, `P8-02`, `P8-03`).
