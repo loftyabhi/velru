@@ -26,7 +26,7 @@ Velru is an open-source universal OS installer built on upstream Ventoy, a minim
 
 - **P1 (`P1-01`–`P1-11`):** **Passed** in disposable QEMU/OVMF/SeaBIOS VMs (strict Secure Boot positive/negative, legacy BIOS, normal/`toram` at 2–8 GiB RAM, internal SATA/NVMe zero-write safety, `/dev/mapper/VentoyPart` remount, NetworkManager HTTPS, fault recovery, Debian 13 installed-OS non-leakage). See [P1 tracker](docs/testing/P1.md) and [P1 runbook](docs/testing/P1_BOOT_RUNBOOK.md).
 - **P2 (`P2-01`–`P2-05`):** **Passed** and merged — Rust workspace locked (`1.85.0` / MSRV `1.75`), live `velru` CLI verified inside `velru-launcher.iso` Ventoy normal + `toram` QEMU VMs with byte-identical internal trap disks. See [P2 tracker](docs/testing/P2.md) and [`EXP-20261212-12`](docs/experiments/2026-12-12-p2-rust-usb-identity-safety.md).
-- **P3 (`P3-01`–`P3-06`):** Verified catalogue fixtures, streaming HTTPS/Range resume, Mint `gpgv` verification, crash-injected durable commit/reconciliation, and custom HTTPS import tests in `p3/download-verify` (pending final CI/merge; see [`docs/testing/P3.md`](docs/testing/P3.md)).
+- **P3 (`P3-01`–`P3-06`):** **Passed** and merged — validated catalogue fixtures (Debian 13.6 + Mint 22.3 GPG-verified metadata), bounded streaming HTTPS/Range resume (`ureq` + `rustls`), pinned `gpgv` verification, crash-injected durable commit/reconciliation, and custom HTTPS import tests. See [P3 tracker](docs/testing/P3.md) and [`EXP-20261212-13`](docs/experiments/2026-12-12-p3-download-verify-commit.md).
 - **Next:** P4 installer hand-off & distro install matrix (`linuxmint`, `ubuntu`, `fedora`), P5 fault injection & physical hardware smoke, P6 privileged helper hardening, P7 Rust + Slint UI.
 
 To run Rust workspace checks locally:
