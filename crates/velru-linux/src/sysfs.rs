@@ -437,14 +437,18 @@ fn scan_sysfs_blocks() -> Result<Vec<BlockDeviceSnapshot>, VelruError> {
         let mut fs_uuid = udev.get("ID_FS_UUID").cloned();
         let mut part_uuid = udev.get("ID_PART_ENTRY_UUID").cloned();
 
-        // In minimal environments without udev DB for a partition/mapper, fall back safely to fixed-arg `blkid`.
-        if fstype.is_none() && size_bytes > 0 && (is_partition || dm_name.is_some()) {
+        // In minimal environments or when Ventoy/initramfs rules omit udev DB fields on a
+        // partition/mapper, fall back safely to fixed-arg `blkid`.
+        if (fstype.is_none() || label.is_none() || fs_uuid.is_none())
+            && size_bytes > 0
+            && (is_partition || dm_name.is_some())
+        {
             let dev_node = Path::new("/dev").join(&kname);
             if let Some(blkid_kv) = probe_blkid_export(&dev_node) {
-                fstype = blkid_kv.get("TYPE").cloned().or(fstype);
-                label = blkid_kv.get("LABEL").cloned().or(label);
-                fs_uuid = blkid_kv.get("UUID").cloned().or(fs_uuid);
-                part_uuid = blkid_kv.get("PARTUUID").cloned().or(part_uuid);
+                fstype = fstype.or_else(|| blkid_kv.get("TYPE").cloned());
+                label = label.or_else(|| blkid_kv.get("LABEL").cloned());
+                fs_uuid = fs_uuid.or_else(|| blkid_kv.get("UUID").cloned());
+                part_uuid = part_uuid.or_else(|| blkid_kv.get("PARTUUID").cloned());
             }
         }
 
@@ -483,11 +487,21 @@ fn scan_sysfs_blocks() -> Result<Vec<BlockDeviceSnapshot>, VelruError> {
 }
 
 fn probe_blkid_export(dev_node: &Path) -> Option<HashMap<String, String>> {
-    let out = Command::new("blkid")
-        .args(["-o", "export", "-p"])
-        .arg(dev_node)
-        .output()
-        .ok()?;
+    let mut out = None;
+    for bin in ["blkid", "/sbin/blkid", "/usr/sbin/blkid"] {
+        match Command::new(bin)
+            .args(["-o", "export", "-p"])
+            .arg(dev_node)
+            .output()
+        {
+            Ok(res) => {
+                out = Some(res);
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    let out = out?;
     if !out.status.success() {
         return None;
     }
