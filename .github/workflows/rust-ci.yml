@@ -49,6 +49,8 @@ jobs:
           printf '%s\n' "$cat_out" | grep -q 'linuxmint-22.3-cinnamon-x86_64'
           printf '%s\n' "$cat_out" | grep -q 'ubuntu-24.04.4-desktop-amd64'
           printf '%s\n' "$cat_out" | grep -q 'fedora-workstation-44-x86_64'
+          ./target/debug/velru catalogue status --json > /dev/null
+          ./target/debug/velru catalogue validate catalogue/catalogue.json --json > /dev/null
           set +e
           ./target/debug/velru status --json > /dev/null
           rc=$?
