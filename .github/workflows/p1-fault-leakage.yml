@@ -120,7 +120,7 @@ jobs:
 
   p1-11-leakage:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -247,7 +247,11 @@ jobs:
       - name: Compare Ventoy vs Direct Debian Live & Target inventories
         run: |
           echo "=== LIVE INVENTORY DIFF (ventoy vs direct) ==="
-          diff -u direct/live-inventory-direct.txt ventoy/live-inventory-ventoy.txt || true
+          live_diff_lines=$(diff -u direct/live-inventory-direct.txt ventoy/live-inventory-ventoy.txt | tee live.diff | wc -l || true)
+          cat live.diff
           echo "=== OFFLINE TARGET INVENTORY DIFF (ventoy vs direct) ==="
           diff -u direct/offline-target-direct.txt ventoy/offline-target-ventoy.txt
-          echo "::notice::P1-11 offline target udev/systemd/fstab match direct control with zero Ventoy/Velru leakage"
+          echo "=== INSTALLED TARGET BOOT DIFF (ventoy vs direct) ==="
+          target_boot_diff_lines=$(diff -u direct/target-boot-direct.txt ventoy/target-boot-ventoy.txt | tee target-boot.diff | wc -l || true)
+          cat target-boot.diff
+          echo "::notice::P1-11 comparison: live_diff_lines=$live_diff_lines | offline_target_diff=0 | target_boot_diff_lines=$target_boot_diff_lines"

@@ -144,7 +144,7 @@ def write_text(text):
     symbols = {
         " ": "spc", "/": "slash", "-": "minus", ".": "dot",
         "=": "equal", ":": "shift-semicolon", "_": "shift-minus",
-        "|": "shift-backslash",
+        ",": "comma", "|": "shift-backslash",
     }
     for char in text:
         key(symbols.get(char, "shift-" + char.lower() if char.isupper() else char))
@@ -266,24 +266,50 @@ try:
         for k in ("a", "t"):
             key(k)
             time.sleep(1.0)
+        capture()
         shutil.copyfile(screen, f"d-i-menu-{args.source_kind}.ppm")
         for k in ("down", "down", "e"):
             key(k)
             time.sleep(0.5)
+        # Line 1 is setparams, line 2 is blank, line 3 is 'linux /install/vmlinuz ...'
+        key("down")
+        time.sleep(0.3)
         key("down")
         time.sleep(0.3)
         key("ctrl-e")
         time.sleep(0.3)
-        write_text(f" url=http://10.0.2.2:{http_port}/preseed.cfg")
+        write_text(f" auto=true priority=critical url=http://10.0.2.2:{http_port}/preseed.cfg")
         time.sleep(0.5)
-        capture()
+        edited_state = capture()
         shutil.copyfile(screen, f"d-i-cmdline-{args.source_kind}.ppm")
+        if "preseed.cfg" not in edited_state:
+            raise RuntimeError(f"GRUB edit did not land on linux cmdline; screen OCR: {edited_state[-300:]}")
         key("ctrl-x")
 
-        # Wait for preseed fetch + full automated installation poweroff
-        rc = vm.wait(timeout=1200)
+        # Wait up to 300s for d-i to boot and fetch preseed.cfg, then up to 1800s total for install poweroff
+        install_deadline = time.monotonic() + 1800
+        fetch_deadline = time.monotonic() + 300
+        last_snap = 0.0
+        while time.monotonic() < install_deadline:
+            rc = vm.poll()
+            if rc is not None:
+                break
+            now = time.monotonic()
+            if (not preseed_served.is_set()) and now > fetch_deadline:
+                capture()
+                shutil.copyfile(screen, f"d-i-timeout-{args.source_kind}.ppm")
+                raise RuntimeError("Debian Installer did not fetch preseed.cfg within 300s")
+            if now - last_snap >= 60:
+                last_snap = now
+                state = capture()
+                print(f"[{time.monotonic()-started:.0f}s] d-i screen tail: {state.strip()[-140:]!r}", flush=True)
+            time.sleep(5)
+        else:
+            capture()
+            shutil.copyfile(screen, f"d-i-timeout-{args.source_kind}.ppm")
+            raise RuntimeError("Debian Installer timed out after 1200s")
         if not preseed_served.is_set():
-            raise RuntimeError("Debian Installer never fetched preseed.cfg")
+            raise RuntimeError("Debian Installer exited before fetching preseed.cfg")
         if rc != 0:
             raise RuntimeError(f"Installer QEMU exited with status {rc}")
         print(f"::notice::P1-11 automated install ({args.source_kind}) completed in {time.monotonic()-started:.1f}s", flush=True)
