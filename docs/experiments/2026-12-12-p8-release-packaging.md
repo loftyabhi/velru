@@ -13,6 +13,11 @@
   - Local checks (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`): **40/40 tests passed** (`velru-cli` `1`, `velru-core` `23`, `velru-flasher` `3`, `velru-linux` `9`, `velru-ui` `4`).
   - Licence & SBOM audit (`tools/p8/audit-and-sbom.py`): **`243` total Linux `x86_64` workspace packages (`4` workspace, `239` external)**, `0` unknown/incompatible licences, CycloneDX 1.5 JSON SBOM generated cleanly.
   - Local Debian package verification (`tools/p8/build-deb.sh` + `dpkg-deb --contents`): built valid `velru-flasher_0.2.0_amd64.deb` with `.desktop`, SVG icon, `THIRD_PARTY_NOTICES.md`, and `DEBIAN/control`.
+  - [`Rust CI` run `48986727114`](https://github.com/loftyabhi/velru/actions/runs/48986727114): **Pass** (`ubuntu-24.04`, Rust `1.85.0`, fmt + clippy + `40/40` workspace tests + licence/SBOM audit + CLI smoke).
+  - [`P8 Cross-Platform Release & Packaging` run `48987852214`](https://github.com/loftyabhi/velru/actions/runs/48987852214): **Pass** across all 3 jobs:
+    - `linux-packages` (`150675355856`): release stripped binaries (`velru`, `velrud`, `velru-ui`, `velru-flasher`), `velru-sbom.cdx.json`, `.deb`, `AppDir` tarball, and `SHA256SUMS`.
+    - `windows-provisioner` (`150675355615`): passed `velru-core` + `velru-flasher` tests on `windows-latest` and packaged `velru-flasher-0.2.0-windows-x86_64.zip`.
+    - `p8-live-iso` (`150676132761`): built graphical Debian `trixie` `velru-launcher.iso` (`505,413,632` bytes / `482 MiB`, SHA-256 `266bfd2a24dfcb6bc4f47b2bb19591ef52bd0bc7fc00f5ec01622bd5ab1d5287`, bundling `velru`, `velrud.service`, `velru-ui`, Xorg/Openbox, `xterm`, `polkitd`/`pkexec`) uploaded as artifact `velru-p8-launcher`.
 - **Outcome:** Pass for software, packaging, SBOM, and CI validation (CI links appended once GitHub Actions finishes).
 - **Limitations and follow-up:**
   - Physical USB/BIOS MOK enrollment, hardware Wi-Fi matrix, and production GPG signing keys remain human operator release checks on disposable hardware prior to tagging a public `v1.0` release.
