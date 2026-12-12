@@ -11,8 +11,8 @@ use crate::catalogue::{
 use crate::download::{plan_resume, JobRecord, JobState};
 use crate::error::{ErrorCode, VelruError};
 use crate::handoff::{
-    create_boot_plan, parse_and_validate_ventoy_json, prepare_for_reboot, sync_ventoy_config,
-    BootPlan, BootPlanMode, VentoySyncReport, VENTOY_CONFIG_REL_PATH,
+    create_boot_plan, parse_and_validate_ventoy_json, prepare_for_reboot, restore_ventoy_backup,
+    sync_ventoy_config, BootPlan, BootPlanMode, VentoySyncReport, VENTOY_CONFIG_REL_PATH,
 };
 use crate::library::{
     persist_job, publish_verified_image, reconcile_transactions, verify_library_image,
@@ -760,6 +760,16 @@ pub fn sync_ventoy_config_cmd(
 ) -> Result<VentoySyncReport, VelruError> {
     let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
     sync_ventoy_config(store, &session, &mount, mode, default_iso_menu_path)
+}
+
+/// Restore `/ventoy/ventoy.json` from validated `/state/recovery/ventoy.last-good.json` (`velru ventoy restore`).
+pub fn restore_ventoy_backup_cmd(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+) -> Result<VentoySyncReport, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    restore_ventoy_backup(store, &session, &mount)
 }
 
 /// Re-verify image + USB + firmware rules and persist a guided [`BootPlan`] (`velru prepare <image-id>`).

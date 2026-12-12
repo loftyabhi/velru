@@ -237,6 +237,44 @@ pub fn sync_ventoy_config(
     })
 }
 
+/// Restore `/ventoy/ventoy.json` from validated `/state/recovery/ventoy.last-good.json` (`P5-01`, §8.1 / §9.1).
+pub fn restore_ventoy_backup(
+    store: &dyn DurableUsbStore,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+) -> Result<VentoySyncReport, VelruError> {
+    if !store.file_exists(session, mount, "bootable/velru-launcher.iso")? {
+        return Err(VelruError::new(
+            ErrorCode::RecoveryRequired,
+            "Cannot restore Ventoy config: baseline bootable/velru-launcher.iso is missing",
+        ));
+    }
+    if !store.file_exists(session, mount, VENTOY_BACKUP_REL_PATH)? {
+        return Err(VelruError::new(
+            ErrorCode::RecoveryRequired,
+            "No /state/recovery/ventoy.last-good.json backup exists on verified USB",
+        ));
+    }
+
+    let raw_backup = store.read_bounded_file(session, mount, VENTOY_BACKUP_REL_PATH, 64 * 1024)?;
+    let parsed_backup = parse_and_validate_ventoy_json(&raw_backup)?;
+    let hardened = build_managed_ventoy_config(
+        Some(&parsed_backup),
+        Some(VELRU_LAUNCHER_ISO_MENU_PATH),
+        Some(10),
+    )?;
+    let _ = parse_and_validate_ventoy_json(&hardened)?;
+    store.write_atomic_fsync(session, mount, VENTOY_CONFIG_REL_PATH, &hardened)?;
+
+    Ok(VentoySyncReport {
+        backup_written: false,
+        config_written: true,
+        default_image: VELRU_LAUNCHER_ISO_MENU_PATH.to_string(),
+        search_root: VELRU_SEARCH_ROOT.to_string(),
+        secure_boot_policy: "1".to_string(),
+    })
+}
+
 /// Create and persist a verified guided [`BootPlan`] (`P4-02`, §9.2 / §9.4).
 #[allow(clippy::too_many_arguments)]
 pub fn create_boot_plan(

@@ -12,7 +12,7 @@ on:
         required: true
         default: '1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec'
   push:
-    branches: ['p2/**', 'p3/**', 'p4/**', 'main']
+    branches: ['p2/**', 'p3/**', 'p4/**', 'p5/**', 'main']
     paths:
       - Cargo.toml
       - Cargo.lock

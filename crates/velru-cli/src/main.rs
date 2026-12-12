@@ -11,11 +11,11 @@ use clap::{Args, Parser, Subcommand};
 use velru_core::app::{
     cancel_job, download_curated_release, execute_reboot_plan, import_custom_url, inspect_doctor,
     inspect_recovery, inspect_status, inspect_ventoy_status, list_catalogue, list_jobs,
-    list_library, prepare_boot_plan, reconcile_usb_state, resume_job, sync_ventoy_config_cmd,
-    verify_published_image,
+    list_library, prepare_boot_plan, reconcile_usb_state, restore_ventoy_backup_cmd, resume_job,
+    sync_ventoy_config_cmd, verify_published_image,
 };
 use velru_core::error::VelruError;
-use velru_core::handoff::BootPlanMode;
+use velru_core::handoff::{BootPlanMode, VentoySyncReport};
 use velru_linux::{
     LinuxDeviceProbe, LinuxDurableStore, LinuxGpgvVerifier, LinuxHttpAdapter, LinuxMountAdapter,
     LinuxRebootAdapter, LinuxRecoveryScanner,
@@ -99,6 +99,11 @@ enum VentoySubcommand {
     Status(OutputFlags),
     /// Enforce baseline search root + Secure Boot security policy and create last-good backup
     Sync {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore /ventoy/ventoy.json from validated /state/recovery/ventoy.last-good.json backup
+    Restore {
         #[arg(long)]
         json: bool,
     },
@@ -205,6 +210,30 @@ fn print_error(err: &VelruError, json: bool) -> ExitCode {
     }
     let code = u8::try_from(err.exit_code()).unwrap_or(1);
     ExitCode::from(code)
+}
+
+fn print_ventoy_report_result(
+    op: &str,
+    res: Result<VentoySyncReport, VelruError>,
+    json: bool,
+) -> ExitCode {
+    match res {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).expect("serialize ventoy report")
+                );
+            } else {
+                println!(
+                    "ventoy {op} complete: default={} search_root={} backup_written={}",
+                    report.default_image, report.search_root, report.backup_written
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => print_error(&err, json),
+    }
 }
 
 fn main() -> ExitCode {
@@ -587,30 +616,18 @@ fn main() -> ExitCode {
                 }
             }
             VentoySubcommand::Sync { json } => {
-                match sync_ventoy_config_cmd(
+                let res = sync_ventoy_config_cmd(
                     &probe,
                     &mounter,
                     &store,
                     BootPlanMode::ManualGuided,
                     None,
-                ) {
-                    Ok(report) => {
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&report)
-                                    .expect("serialize ventoy sync")
-                            );
-                        } else {
-                            println!(
-                                "ventoy sync complete: default={} search_root={} backup_written={}",
-                                report.default_image, report.search_root, report.backup_written
-                            );
-                        }
-                        ExitCode::SUCCESS
-                    }
-                    Err(err) => print_error(&err, json),
-                }
+                );
+                print_ventoy_report_result("sync", res, json)
+            }
+            VentoySubcommand::Restore { json } => {
+                let res = restore_ventoy_backup_cmd(&probe, &mounter, &store);
+                print_ventoy_report_result("restore", res, json)
             }
         },
         TopCommand::Prepare {
@@ -700,6 +717,7 @@ mod tests {
         .is_ok());
         assert!(Cli::try_parse_from(["velru", "ventoy", "status", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["velru", "ventoy", "sync", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["velru", "ventoy", "restore", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["velru", "prepare", "debian-13", "--json"]).is_ok());
         assert!(
             Cli::try_parse_from(["velru", "prepare", "debian-13", "--experimental-default"])
