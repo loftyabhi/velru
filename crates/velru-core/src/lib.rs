@@ -1,4 +1,4 @@
-//! Core domain models, safety/identity policies, and OS effect ports for Velru.
+//! Core domain models, safety/identity policies, verification, downloads, and OS ports.
 //!
 //! `velru-core` contains no Linux commands, no direct filesystem mutations, and no GUI logic.
 //! Security-critical capabilities such as [`model::VerifiedUsbSession`] and
@@ -8,7 +8,11 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod catalogue;
+pub mod download;
 pub mod error;
+pub mod library;
 pub mod model;
 pub mod policy;
 pub mod ports;
+pub mod verification;

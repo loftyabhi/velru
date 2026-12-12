@@ -1,0 +1,26 @@
+# EXP-20261212-13: P3 catalogue, HTTPS Range/resume, Mint OpenPGP verification, durable publish, and custom import
+
+- **Phase / requirement / ADR:** P3 (`P3-01`–`P3-06`, F-03, F-04, F-05, F-07, F-08, S-05, S-07, S-09, S-10, S-11, ADR-004, ADR-007)
+- **Hypothesis:** Streaming HTTPS transfers (`ureq` + `rustls`, bounded 64 KiB chunk buffer, identity encoding, RFC 9110 `Range`/`If-Range`), isolated `gpgv --status-fd 1` verification against pinned publisher fingerprints, transactional publish intents (`PublishIntent` -> image rename -> receipt -> commit), and explicit trust tiers enable recoverable USB image acquisition without buffering full ISOs in RAM or exposing corrupt/unacknowledged artifacts.
+- **Environment:**
+  - Toolchain: `1.85.0` pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) (MSRV `1.75` compatible, locked [`Cargo.lock`](../../Cargo.lock)); dependencies `sha2 0.10.9`, `ureq 2.10.1`, `rustls 0.23.49`, `url 2.5.0`, `idna 0.5.0`, `zeroize 1.8.1`.
+  - Pinned Mint keyring: [`catalogue/keys/linuxmint-signing.gpg`](../../catalogue/keys/linuxmint-signing.gpg) (SHA-256 `a0c7ebc8e2866a16580e92f959939f0c6475863066e96262b00d6b43a3413421`, fingerprint `27DEB15644C6B3CF3BD7D291300F846BA25BAE09`).
+  - Live VM media: `velru-launcher.iso` (`build_run: 48838998239`) booted via Ventoy `1.1.19` in QEMU/OVMF (`normal-internal` & `toram`).
+- **Setup and reproducible steps:**
+  - Embedded trusted catalogue validation (`velru-core::catalogue`): verified `debian-live-13.6.0-amd64-standard` (`2018148352` B, SHA-256 `00aaed9a8c77c42a6469a1a11f33765ebe3066b0331dcea6895d41d5fc591344`, `Supported`) and `linuxmint-22.3-cinnamon-x86_64` (`3091660800` B, SHA-256 `a081ab202cfda17f6924128dbd2de8b63518ac0531bcfe3f1a1b88097c459bd4` verified locally with `gpgv` `RC=0` `GOODSIG`+`VALIDSIG` on upstream `sha256sum.txt` + `sha256sum.txt.gpg`; marked `Untested` until P4).
+  - Unit & crash-injection suite (`crates/velru-core/tests/p3_core_workflows.rs`): compatibility rules, SSRF/credential/HTTP URL rejections, weak/strong ETag `plan_resume`, `206`/`200`/`416` responses, Mint `sha256sum.txt` & `gpgv` status parsing, crash injection at `AfterIntentPrepared`, `AfterImageMoved` (both valid and corrupted-target paths), `AfterReceiptWritten`, and unacknowledged custom-image rejection.
+  - Adapter integration suite (`crates/velru-linux/tests/p3_adapters.rs`): ephemeral local `TcpListener` HTTP/1.1 server testing partial interrupt + `206 Partial Content` resume, server ignoring `Range` (`200 OK` truncate-restart), `416` complete verification, and `>5` redirect loop rejection; plus ephemeral `gpg` keygen signing + real `gpgv` positive/tampered/unpinned-key tests.
+  - CI static, CLI & live VM checks: [`Rust CI` (`48955267791`)](https://github.com/loftyabhi/velru/actions/runs/48955267791) and [`P2/P3 live VM smoke` (`48955768185`)](https://github.com/loftyabhi/velru/actions/runs/48955768185).
+- **Expected result / pass criteria:** `19/19` workspace tests pass (`clippy -D warnings`, `cargo fmt --check`, locked build), live `velru` CLI executes P3 catalogue/jobs/library/reconcile/import-url checks cleanly inside `velru-launcher.iso` Ventoy VMs with zero internal trap-disk mutations.
+- **Actual result / measurements:**
+  - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked` passed **`19/19`** tests cleanly (`velru-cli` `1`, `velru-core` `8 + 5`, `velru-linux` `3 + 2`).
+  - [`Rust CI` run `48955267791`](https://github.com/loftyabhi/velru/actions/runs/48955267791): **Pass**.
+  - [`P2/P3 live VM smoke` run `48955768185`](https://github.com/loftyabhi/velru/actions/runs/48955768185):
+    - `normal-internal` (`136.9 s`): passed all P2/P3 checks (`velru catalogue list`, `jobs list`, `library list`, `recovery reconcile`, fail-closed `import-url` `TLS_INVALID`), internal trap disks verified byte-identical after clean `poweroff`.
+    - `toram` (`141.9 s`): passed all P2/P3 checks under RAM boot.
+- **Evidence and artifact hashes:**
+  - Mint signing keyring: `catalogue/keys/linuxmint-signing.gpg` (`a0c7ebc8e2866a16580e92f959939f0c6475863066e96262b00d6b43a3413421`)
+  - CI runs [`48955267791`](https://github.com/loftyabhi/velru/actions/runs/48955267791) and [`48955768185`](https://github.com/loftyabhi/velru/actions/runs/48955768185)
+- **Safety observations:** Non-HTTPS URLs, private/loopback IPs, embedded URL credentials, unpinned OpenPGP signers, corrupted post-crash images, and unacknowledged custom imports all fail closed without exposing untrusted artifacts in `/bootable/images/`.
+- **Outcome:** Pass
+- **Limitations and follow-up:** Live multi-GB ISO mirror downloads inside a networked QEMU VM and Mint/Ubuntu/Fedora official installer runs are scheduled for P4 (`P4-03`, `P4-04`). Remote TUF-signed catalogue refresh belongs to P7 (`P7-01`).

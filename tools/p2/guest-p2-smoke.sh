@@ -48,6 +48,20 @@ fi
 grep -q '"safe_to_operate": true' /tmp/status-mounted.json
 grep -q '"usb_mountpoint": "/run/velru/data"' /tmp/status-mounted.json
 
+# 3b. P3 CLI checks inside live Ventoy VM: catalogue, jobs, library, reconcile, and import policy.
+/tmp/velru catalogue list --json >/tmp/catalogue.json
+grep -q '"release_id": "debian-live-13.6.0-amd64-standard"' /tmp/catalogue.json
+grep -q '"release_id": "linuxmint-22.3-cinnamon-x86_64"' /tmp/catalogue.json
+/tmp/velru jobs list --json >/tmp/jobs.json
+/tmp/velru library list --json >/tmp/library.json
+/tmp/velru recovery reconcile --mount --json >/tmp/reconcile.json
+set +e
+/tmp/velru import-url http://127.0.0.1/test.iso --acknowledge-unverified --json >/tmp/import-bad.json 2>&1
+bad_import_rc=$?
+set -e
+test "$bad_import_rc" -ne 0
+grep -q 'TLS_INVALID' /tmp/import-bad.json
+
 # 4. Negative check (P2-04): mounting VentoyPart at an unexpected mountpoint must fail closed.
 # (exFAT natively forbids POSIX symlinks; symlink traversal checks are covered in velru-linux tests.)
 umount /run/velru/data
