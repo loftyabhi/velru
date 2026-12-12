@@ -3,6 +3,7 @@ members = [
     "crates/velru-core",
     "crates/velru-linux",
     "crates/velru-cli",
+    "crates/velru-ui",
 ]
 resolver = "2"
 

@@ -1,0 +1,502 @@
+import { ComboBox } from "std-widgets.slint";
+import { Theme } from "../tokens.slint";
+import { AppData, AppLogic } from "../state.slint";
+import {
+    VelruButton, StatusTag, NoticeBanner, StatRow, OsMark, ModeSwitch, PanelCard, SectionHeader, StageRow
+} from "../components/common.slint";
+
+export component HandoffView inherits VerticalLayout {
+    spacing: 14px;
+
+    SectionHeader {
+        title: "Prepare installer";
+        subtitle: "Review the hand-off before restarting.";
+    }
+
+    if AppData.handoff-name == "": VerticalLayout {
+        spacing: 12px;
+        NoticeBanner { body: "No verified ready image is currently selected."; }
+        HorizontalLayout {
+            alignment: start;
+            VelruButton {
+                label: "Back to Library";
+                clicked => { AppLogic.navigate("library"); }
+            }
+        }
+    }
+
+    if AppData.handoff-name != "": VerticalLayout {
+        spacing: 14px;
+
+        NoticeBanner {
+            title: "Velru does not partition or format internal disks.";
+            body: "The official installer controls disk selection and changes after hand-off.";
+        }
+
+        if !AppData.handoff-eligible: NoticeBanner {
+            tone: "warn";
+            title: "Managed hand-off blocked.";
+            body: AppData.handoff-block-reason;
+        }
+
+        PanelCard {
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    OsMark {
+                        text: AppData.handoff-mark-text;
+                        kind: AppData.handoff-mark-kind;
+                        size: 42px;
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: AppData.handoff-name + " " + AppData.handoff-version;
+                            font-size: 17px;
+                            font-weight: 700;
+                            color: Theme.ink;
+                        }
+                        Text {
+                            text: "Official installer hand-off";
+                            font-size: 14px;
+                            color: Theme.muted;
+                        }
+                    }
+                }
+
+                StageRow {
+                    badge: "1";
+                    title: "Keep the Velru USB connected.";
+                    detail: "Save any work and connect laptop power.";
+                }
+                StageRow {
+                    badge: "2";
+                    title: "Restart into your USB.";
+                    detail: "Select the entry below in Ventoy's boot menu; use the firmware boot menu if needed.";
+                }
+
+                // Simulated / illustrative Ventoy menu preview box matching index.html
+                Rectangle {
+                    border-radius: 5px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    background: Theme.console-bg;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 4px;
+                        Text {
+                            text: "Ventoy · boot menu selection";
+                            font-family: "monospace";
+                            font-size: 13px;
+                            color: Theme.console-ink;
+                        }
+                        Text {
+                            text: "velru-launcher.iso";
+                            font-family: "monospace";
+                            font-size: 13px;
+                            color: Theme.console-ink;
+                        }
+                        Rectangle {
+                            border-radius: 3px;
+                            background: Theme.console-pick-bg;
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                padding-top: 2px;
+                                padding-bottom: 2px;
+                                Text {
+                                    text: "> " + AppData.handoff-menu-file;
+                                    font-family: "monospace";
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: Theme.console-pick-ink;
+                                }
+                            }
+                        }
+                        Text {
+                            text: "Use arrow keys and Enter";
+                            font-family: "monospace";
+                            font-size: 12px;
+                            color: Theme.console-ink;
+                        }
+                    }
+                }
+
+                StageRow {
+                    badge: "3";
+                    title: "Choose the target drive in the official installer.";
+                    detail: "Read its erase and partition warnings carefully.";
+                }
+                StageRow {
+                    badge: "4";
+                    title: "Remove the USB only when the installer says it is safe.";
+                    detail: "Then boot the installed OS.";
+                }
+
+                Text {
+                    text: "Return to Velru: If installation fails or you need another image, reboot from the USB and select velru-launcher.iso.";
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 9px;
+            VelruButton {
+                label: "Back to Library";
+                clicked => { AppLogic.navigate("library"); }
+            }
+            VelruButton {
+                label: "Restart now";
+                primary: true;
+                enabled: AppData.handoff-eligible;
+                clicked => { AppLogic.open-restart-modal(); }
+            }
+        }
+    }
+}
+
+export component RecoveryView inherits VerticalLayout {
+    spacing: 14px;
+
+    SectionHeader {
+        title: AppData.fault-kind == "return" ? "Returned to Velru after a failed boot"
+            : AppData.fault-kind == "full" ? "Not enough USB storage"
+            : "Download interrupted";
+        subtitle: "Your recovery options are available without modifying internal disks.";
+    }
+
+    NoticeBanner {
+        tone: AppData.fault-kind == "return" ? "warn" : "bad";
+        body: AppData.fault-kind == "return"
+            ? "Velru cannot automatically determine whether an independent installer succeeded. Review your options safely below."
+            : AppData.fault-kind == "full"
+            ? "The selected image will not fit. No download has started."
+            : "The incomplete file is retained outside the boot menu. Retry validates the saved digest/ETag metadata before resuming.";
+    }
+
+    PanelCard {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            if AppData.fault-kind == "full": VerticalLayout {
+                spacing: 10px;
+                StatRow { label: "Available"; value: AppData.recovery-available-label; }
+                StatRow { label: "Required"; value: AppData.recovery-required-label; show-divider: false; }
+                Text {
+                    text: "Remove an unneeded cached image or use a larger USB. Do not write to an internal disk to make room.";
+                    font-size: 14px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 9px;
+                    VelruButton { label: "Choose another OS"; clicked => { AppLogic.navigate("catalogue"); } }
+                    VelruButton { label: "Manage Library"; primary: true; clicked => { AppLogic.navigate("library"); } }
+                }
+            }
+
+            if AppData.fault-kind == "return": VerticalLayout {
+                spacing: 10px;
+                Text {
+                    text: "Keep the USB connected. Review the failure, recheck verification evidence or choose a different image. No installer outcome has been detected.";
+                    font-size: 14px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 9px;
+                    VelruButton { label: "Diagnostics"; clicked => { AppLogic.navigate("diagnostics"); } }
+                    VelruButton { label: "Back to catalogue"; primary: true; clicked => { AppLogic.navigate("catalogue"); } }
+                }
+            }
+
+            if AppData.fault-kind != "full" && AppData.fault-kind != "return": VerticalLayout {
+                spacing: 10px;
+                Text {
+                    text: "Retry or leave the partial download for later. In the core engine, the server response and stored validators determine whether Range resume is safe.";
+                    font-size: 14px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 9px;
+                    VelruButton { label: "Back to Library"; clicked => { AppLogic.navigate("library"); } }
+                    VelruButton { label: "Retry download"; primary: true; clicked => { AppLogic.retry-download(); } }
+                }
+            }
+        }
+    }
+}
+
+export component DiagnosticsView inherits VerticalLayout {
+    spacing: 14px;
+
+    SectionHeader {
+        title: "Diagnostics";
+        subtitle: "Read-only system information and a privacy-safe report.";
+    }
+
+    HorizontalLayout {
+        spacing: 15px;
+
+        PanelCard {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 2px;
+                alignment: start;
+                Text {
+                    text: "Boot environment";
+                    font-size: 17px;
+                    font-weight: 700;
+                    color: Theme.ink;
+                }
+                StatRow { label: "Architecture"; value: AppData.diag-arch; }
+                StatRow { label: "Firmware"; value: AppData.diag-firmware; }
+                StatRow {
+                    label: "Secure Boot";
+                    value: AppData.secure-boot-label;
+                    badge-tone: AppData.secure-boot-tone;
+                }
+                StatRow { label: "Ventoy policy"; value: AppData.diag-ventoy-policy; }
+                StatRow { label: "RAM"; value: AppData.diag-ram; }
+                StatRow { label: "Boot mode"; value: AppData.diag-boot-mode; }
+                StatRow { label: "USB filesystem"; value: AppData.diag-usb-fs; show-divider: false; }
+            }
+        }
+
+        PanelCard {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    text: "Disk protection";
+                    font-size: 17px;
+                    font-weight: 700;
+                    color: Theme.ink;
+                }
+                StatRow { label: "Internal mounts"; value: AppData.diag-internal-mounts; }
+                StatRow { label: "Internal swap"; value: AppData.diag-internal-swap; }
+                StatRow { label: "RAID activation"; value: AppData.diag-raid-arrays; }
+                StatRow { label: "Boot source"; value: AppData.diag-boot-source; show-divider: false; }
+
+                Text {
+                    text: AppData.diag-note;
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                HorizontalLayout {
+                    padding-top: 8px;
+                    spacing: 9px;
+                    alignment: end;
+                    VelruButton {
+                        label: "Refresh";
+                        clicked => { AppLogic.refresh-diagnostics(); }
+                    }
+                    VelruButton {
+                        label: "Copy redacted report";
+                        primary: true;
+                        clicked => { AppLogic.copy-redacted-report(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component TerminalView inherits VerticalLayout {
+    spacing: 14px;
+
+    SectionHeader {
+        title: "Terminal";
+        subtitle: "Access the native Debian live shell.";
+    }
+
+    PanelCard {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            Text {
+                text: "System terminal";
+                font-size: 17px;
+                font-weight: 700;
+                color: Theme.ink;
+            }
+            Text {
+                text: "Use GNU Bash and standard Linux commands in the live environment. The terminal opens a separate system console as an unprivileged user and returns to Velru on exit.";
+                font-size: 14px;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.line;
+                background: #171e22;
+                VerticalLayout {
+                    padding: 16px;
+                    Text {
+                        text: "Debian GNU/Linux — Velru live session\nvelru@live:~$ whoami\nvelru\nvelru@live:~$ _";
+                        font-family: "monospace";
+                        font-size: 13px;
+                        color: #e1f2ea;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            NoticeBanner {
+                tone: "warn";
+                body: "The production terminal launches strictly unprivileged without escalating to root or unlocking internal disk writes.";
+            }
+
+            if AppData.terminal-status != "": Text {
+                text: AppData.terminal-status;
+                font-size: 12px;
+                color: Theme.accent;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 9px;
+                VelruButton {
+                    label: "Back to catalogue";
+                    clicked => { AppLogic.navigate("catalogue"); }
+                }
+                VelruButton {
+                    label: "Open system terminal";
+                    primary: true;
+                    clicked => { AppLogic.launch-terminal(); }
+                }
+            }
+        }
+    }
+}
+
+export component SettingsView inherits VerticalLayout {
+    spacing: 14px;
+
+    SectionHeader {
+        title: "Settings";
+        subtitle: "Experience preferences and non-destructive test scenarios.";
+    }
+
+    HorizontalLayout {
+        spacing: 15px;
+
+        PanelCard {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                Text {
+                    text: "Experience";
+                    font-size: 17px;
+                    font-weight: 700;
+                    color: Theme.ink;
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "Mode";
+                        font-size: 14px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    ModeSwitch {
+                        mode: AppData.mode;
+                        changed(m) => { AppLogic.set-mode(m); }
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.hairline; }
+                StatRow { label: "Language"; value: AppData.language; }
+                StatRow { label: "Keyboard"; value: AppData.keyboard; show-divider: false; }
+
+                HorizontalLayout {
+                    spacing: 9px;
+                    alignment: start;
+                    VelruButton {
+                        label: "Run first-boot setup again";
+                        clicked => { AppLogic.setup-reset(); }
+                    }
+                    if AppData.mode == "Advanced": VelruButton {
+                        label: "Import custom image";
+                        primary: true;
+                        clicked => { AppLogic.navigate("import"); }
+                    }
+                }
+            }
+        }
+
+        PanelCard {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                Text {
+                    text: "Preview scenarios";
+                    font-size: 17px;
+                    font-weight: 700;
+                    color: Theme.ink;
+                }
+                Text {
+                    text: "Simulate non-destructive UI states for verification. These never modify disks, firmware, or real USB hardware checks.";
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                VerticalLayout {
+                    spacing: 5px;
+                    Text {
+                        text: "Simulated Secure Boot overlay";
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: Theme.muted;
+                    }
+                    ComboBox {
+                        model: ["Host measured", "Enabled", "Disabled", "Unknown"];
+                        selected(v) => { AppLogic.set-preview-boot(v); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    VelruButton { label: "Storage full"; clicked => { AppLogic.trigger-scenario("full"); } }
+                    VelruButton { label: "Normal storage"; clicked => { AppLogic.trigger-scenario("normal"); } }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    VelruButton { label: "Interrupted"; clicked => { AppLogic.trigger-scenario("interrupted"); } }
+                    VelruButton { label: "Hash mismatch"; clicked => { AppLogic.trigger-scenario("mismatch"); } }
+                    VelruButton { label: "Failed boot"; clicked => { AppLogic.trigger-scenario("return"); } }
+                }
+            }
+        }
+    }
+}

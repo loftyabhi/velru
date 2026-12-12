@@ -1,0 +1,186 @@
+export struct OsCardItem {
+    id: string,
+    name: string,
+    edition: string,
+    version: string,
+    arch: string,
+    size-label: string,
+    mark-text: string,
+    mark-kind: string,
+    desc: string,
+    fit: bool,
+    fit-label: string,
+    fit-tone: string,
+    compat-label: string,
+    compat-tone: string,
+    publisher-label: string,
+    source-label: string,
+    secure-boot-label: string,
+    evidence-label: string,
+    selected: bool,
+}
+
+export struct LibraryItem {
+    id: string,
+    name: string,
+    version: string,
+    size-label: string,
+    mark-text: string,
+    mark-kind: string,
+    trust-label: string,
+    trust-tone: string,
+    filename: string,
+}
+
+export global AppData {
+    // Active route: setup | catalogue | library | verification | handoff | diagnostics | network | terminal | settings | import | recovery
+    in-out property <string> page: "setup";
+    in-out property <int> setup-step: 0;
+
+    // Header & status bar
+    in-out property <string> session-badge: "HOST PREVIEW · FAIL-CLOSED";
+    in-out property <string> footer-note: "Read-only inspection · no verified USB";
+    in-out property <string> network-state: "Ethernet";
+    in-out property <string> usb-free-label: "No verified USB";
+    in-out property <string> usb-capacity-label: "USB storage unavailable outside verified Velru media";
+    in-out property <float> usb-used-ratio: 0.0;
+    in-out property <string> secure-boot-label: "Unknown";
+    in-out property <string> secure-boot-tone: "warn";
+
+    // Preferences
+    in-out property <string> mode: "Smart"; // Smart | Advanced
+    in-out property <string> language: "English";
+    in-out property <string> keyboard: "English (US)";
+    in-out property <string> keyboard-test-text: "";
+
+    // Catalogue state
+    in-out property <string> catalogue-notice: "Embedded signed fixture catalogue · Verify USB before writing.";
+    in-out property <string> catalogue-notice-tone: "info"; // info | warn | bad
+    in-out property <string> search-query: "";
+    in-out property <bool> show-recommendation: true;
+    in-out property <string> rec-title: "Linux Mint Cinnamon";
+    in-out property <string> rec-subtitle: "Recommended compatible release for this PC";
+    in-out property <string> rec-mark-text: "lm";
+    in-out property <string> rec-mark-kind: "mint";
+    in-out property <[OsCardItem]> os-list: [];
+    in-out property <OsCardItem> selected-os;
+    in-out property <bool> has-selected-os: false;
+    in-out property <bool> can-download: false;
+    in-out property <string> download-block-reason: "";
+
+    // Library & job state
+    in-out property <bool> has-job: false;
+    in-out property <string> job-name: "";
+    in-out property <string> job-version-size: "";
+    in-out property <string> job-mark-text: "lm";
+    in-out property <string> job-mark-kind: "mint";
+    in-out property <string> job-state: "none"; // none | downloading | paused | verify | ready | failed
+    in-out property <string> job-tag-label: "";
+    in-out property <string> job-tag-tone: "neutral";
+    in-out property <int> job-percent: 0;
+    in-out property <string> job-transferred-label: "";
+    in-out property <string> job-rate-label: "";
+    in-out property <bool> job-is-demo: false;
+    in-out property <[LibraryItem]> library-items: [];
+
+    // Verification details
+    in-out property <string> verify-name: "";
+    in-out property <string> verify-version: "";
+    in-out property <string> verify-mark-text: "ISO";
+    in-out property <string> verify-mark-kind: "custom";
+    in-out property <bool> verify-passed: false;
+    in-out property <string> verify-badge-label: "";
+    in-out property <string> verify-sha256: "";
+    in-out property <string> verify-signature: "";
+    in-out property <string> verify-source: "";
+    in-out property <string> verify-eligibility: "";
+    in-out property <string> verify-note: "";
+
+    // Handoff state
+    in-out property <string> handoff-name: "";
+    in-out property <string> handoff-version: "";
+    in-out property <string> handoff-mark-text: "lm";
+    in-out property <string> handoff-mark-kind: "mint";
+    in-out property <string> handoff-menu-file: "linuxmint-22.3-cinnamon-64bit.iso";
+    in-out property <bool> handoff-eligible: false;
+    in-out property <string> handoff-block-reason: "";
+
+    // Diagnostics (live redacted values)
+    in-out property <string> diag-firmware: "Unknown";
+    in-out property <string> diag-arch: "x86_64";
+    in-out property <string> diag-ventoy-policy: "Strict (default)";
+    in-out property <string> diag-ram: "Unknown";
+    in-out property <string> diag-boot-mode: "Normal";
+    in-out property <string> diag-usb-fs: "Unavailable";
+    in-out property <string> diag-internal-mounts: "Checked";
+    in-out property <string> diag-internal-swap: "Checked";
+    in-out property <string> diag-raid-arrays: "Checked";
+    in-out property <string> diag-boot-source: "Not verified";
+    in-out property <string> diag-kernel: "";
+    in-out property <string> diag-note: "Redacted inspection excludes serials, SSIDs, and credentials.";
+
+    // Import custom image
+    in-out property <string> import-url: "";
+    in-out property <string> import-hash: "";
+    in-out property <bool> import-ack: false;
+    in-out property <string> import-toast: "";
+
+    // Recovery state
+    in-out property <string> fault-kind: "none"; // full | interrupted | return
+    in-out property <string> recovery-available-label: "0.0 GB";
+    in-out property <string> recovery-required-label: "0.0 GB";
+
+    // Terminal & toast
+    in-out property <string> global-toast: "";
+    in-out property <string> terminal-status: "";
+
+    // Modal state: none | wifi | cancel-job | remove-item | restart | local-import | report
+    in-out property <string> active-modal: "none";
+    in-out property <string> modal-title: "";
+    in-out property <string> modal-body: "";
+    in-out property <string> modal-item-id: "";
+    in-out property <string> modal-input: "";
+}
+
+export global AppLogic {
+    callback toggle-theme();
+    callback navigate(string);
+    callback setup-next();
+    callback setup-back();
+    callback setup-reset();
+    callback select-language(string);
+    callback select-keyboard(string);
+    callback set-mode(string);
+    callback set-network(string);
+    callback search-changed(string);
+    callback select-os(string);
+    callback start-download();
+    callback toggle-pause();
+    callback advance-demo-download();
+    callback finish-demo-verification();
+    callback open-cancel-modal();
+    callback keep-partial();
+    callback discard-job();
+    callback retry-download();
+    callback reconcile-usb();
+    callback view-evidence(string);
+    callback request-remove-item(string);
+    callback confirm-remove-item();
+    callback open-restart-modal();
+    callback confirm-restart();
+    callback open-wifi-modal();
+    callback confirm-wifi-modal();
+    callback close-modal();
+    callback open-report-modal();
+    callback copy-redacted-report();
+    callback refresh-diagnostics();
+    callback launch-terminal();
+    callback update-import-url(string);
+    callback update-import-hash(string);
+    callback toggle-import-ack(bool);
+    callback submit-import-url();
+    callback open-local-import-modal();
+    callback confirm-local-import();
+    callback trigger-scenario(string);
+    callback set-preview-boot(string);
+}

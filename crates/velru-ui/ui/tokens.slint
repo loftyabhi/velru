@@ -1,0 +1,47 @@
+// WCAG AA (text >= 4.5:1) and WCAG 1.4.11 (UI border/focus >= 3.0:1) verified palettes
+// preserving the Light/Dark visual identity of design/tokens.json and design/demo/index.html.
+
+export global Theme {
+    in-out property <bool> dark: false;
+
+    out property <color> bg: dark ? #151c20 : #f4f6f7;
+    out property <color> panel: dark ? #202b30 : #ffffff;
+    out property <color> sidebar: dark ? #192226 : #e9eeef;
+    out property <color> ink: dark ? #eef4f4 : #182c30;
+    out property <color> muted: dark ? #b8c7ca : #4a5d62;
+    out property <color> line: dark ? #798e94 : #6e8085;
+    out property <color> hairline: dark ? #485a60 : #b8c5c8;
+    out property <color> accent: dark ? #81cfc0 : #12635b;
+    out property <color> on-accent: dark ? #102a27 : #ffffff;
+    out property <color> soft: dark ? #24423c : #dceee9;
+    out property <color> warn: dark ? #f0d091 : #744e11;
+    out property <color> warn-bg: dark ? #423520 : #fff0d6;
+    out property <color> bad: dark ? #ffb4ad : #962d2d;
+    out property <color> bad-bg: dark ? #452c2e : #fce8e6;
+    out property <color> focus: dark ? #80c9ff : #0e5fa0;
+    out property <color> track: dark ? #46585d : #c2cfd1;
+    out property <color> disabled-bg: dark ? #2b393f : #dde4e6;
+    out property <color> disabled-ink: dark ? #a9babd : #44575c;
+
+    // Terminal / Ventoy boot menu blocks (high contrast in both themes)
+    out property <color> console-bg: #172327;
+    out property <color> console-ink: #eef4f4;
+    out property <color> console-pick-bg: #b7e0d6;
+    out property <color> console-pick-ink: #142724;
+    out property <color> backdrop: #10181d88;
+
+    // Distro badge backgrounds (all >= 5.8:1 with #ffffff ink)
+    out property <color> mark-mint: #3d6a1c;
+    out property <color> mark-ubuntu: #b03f20;
+    out property <color> mark-fedora: #294d80;
+    out property <color> mark-debian: #9b2342;
+    out property <color> mark-custom: #4c5a64;
+
+    public pure function os-mark-color(kind: string) -> color {
+        if (kind == "mint") { return root.mark-mint; }
+        if (kind == "ubuntu") { return root.mark-ubuntu; }
+        if (kind == "fedora") { return root.mark-fedora; }
+        if (kind == "debian") { return root.mark-debian; }
+        return root.mark-custom;
+    }
+}
