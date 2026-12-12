@@ -1,7 +1,7 @@
 # Security
 
 ## Release & Scope Status
-Velru is currently at **v0.2.0** (pre-public-release core, CLI, and privileged-helper milestones **P1–P6** completed; **P7** Slint UI and **P8** signed release packaging pending). Experimental builds should only be tested on disposable media and test hardware without valuable internal data until the P8 release gate is completed.
+Velru is currently at **v0.2.0** (software, UI, privileged helper, cross-platform one-click USB creator, and live ISO packaging milestones **P1–P8** completed in CI). Initial real-hardware tests should run on disposable USB media and test hardware without irreplaceable internal data until physical hardware verification (`P8-03`) is signed off on target machines.
 
 ## Security Architecture & Boundaries
 - **Internal disk protection (`S-01`, `S-04`):** Refuses USB mutations if internal swaps, MD RAID arrays, non-Ventoy active `device-mapper` (`LVM` / `dm-crypt`) targets, or unexpected filesystem mounts are active.
