@@ -29,6 +29,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+          components: rustfmt, clippy
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy check
