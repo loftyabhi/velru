@@ -37,6 +37,16 @@ const FORBIDDEN_CHARS: &[char] = &['\\', ':', '*', '?', '"', '<', '>', '|'];
 /// - writes outside managed top-level directories
 /// - writes to the protected launcher ISO (`/bootable/velru-launcher.iso`) or `VTOYEFI`
 pub fn validate_managed_rel_path(rel: &str) -> Result<String, VelruError> {
+    validate_managed_rel_path_inner(rel, true)
+}
+
+/// Validate a relative managed path strictly for read-only inspection (`file_exists` / `stream_sha256`),
+/// allowing baseline `/bootable/velru-launcher.iso` reads while still forbidding writes outside `bootable/images/`.
+pub fn validate_readable_managed_rel_path(rel: &str) -> Result<String, VelruError> {
+    validate_managed_rel_path_inner(rel, false)
+}
+
+fn validate_managed_rel_path_inner(rel: &str, writable: bool) -> Result<String, VelruError> {
     if rel.is_empty() || rel.len() > MAX_REL_PATH_LEN {
         return Err(VelruError::new(
             ErrorCode::InvalidManagedPath,
@@ -104,13 +114,22 @@ pub fn validate_managed_rel_path(rel: &str) -> Result<String, VelruError> {
     }
 
     let lower = rel.to_ascii_lowercase();
-    if lower == "bootable/velru-launcher.iso" || lower.contains("vtoyefi") {
+    if lower.contains("vtoyefi") {
+        return Err(VelruError::new(
+            ErrorCode::InvalidManagedPath,
+            format!("Refusing access to protected path {rel:?}"),
+        ));
+    }
+    if writable && lower == "bootable/velru-launcher.iso" {
         return Err(VelruError::new(
             ErrorCode::InvalidManagedPath,
             format!("Refusing write to protected path {rel:?}"),
         ));
     }
-    if lower == "bootable" || (segments[0].eq_ignore_ascii_case("bootable") && segments.len() == 2)
+    if lower == "bootable"
+        || (segments[0].eq_ignore_ascii_case("bootable")
+            && segments.len() == 2
+            && (writable || lower != "bootable/velru-launcher.iso"))
     {
         // Only allow `/bootable/images/<file>` — never arbitrary files directly in `/bootable/`.
         return Err(VelruError::new(
@@ -146,12 +165,28 @@ pub fn resolve_under_verified_root(
     session: &VerifiedUsbSession,
     rel: &str,
 ) -> Result<PathBuf, VelruError> {
+    resolve_under_verified_root_mode(session, rel, true)
+}
+
+/// Bind a validated readable relative path strictly inside a verified USB session's mount root.
+pub fn resolve_readable_under_verified_root(
+    session: &VerifiedUsbSession,
+    rel: &str,
+) -> Result<PathBuf, VelruError> {
+    resolve_under_verified_root_mode(session, rel, false)
+}
+
+fn resolve_under_verified_root_mode(
+    session: &VerifiedUsbSession,
+    rel: &str,
+    writable: bool,
+) -> Result<PathBuf, VelruError> {
     let mountpoint = session.mountpoint().ok_or_else(|| {
         VelruError::new(
             ErrorCode::MountMismatch,
             "Verified USB session does not currently have an active safe mountpoint",
         )
     })?;
-    let clean = validate_managed_rel_path(rel)?;
+    let clean = validate_managed_rel_path_inner(rel, writable)?;
     Ok(mountpoint.join(clean))
 }

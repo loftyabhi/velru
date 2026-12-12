@@ -17,7 +17,7 @@ pub mod sysfs;
 
 pub use gpgv::LinuxGpgvVerifier;
 pub use http::LinuxHttpAdapter;
-pub use mount::{safe_open_target_path, LinuxMountAdapter};
+pub use mount::{safe_open_read_path, safe_open_target_path, LinuxMountAdapter};
 pub use reboot::LinuxRebootAdapter;
 pub use recovery::LinuxRecoveryScanner;
 pub use store::LinuxDurableStore;

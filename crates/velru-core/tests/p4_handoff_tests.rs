@@ -892,4 +892,16 @@ fake\n\
     assert_eq!(exp_plan.menu_entry_path, expected_menu);
     let cfg = String::from_utf8(store.get(VENTOY_CONFIG_REL_PATH).unwrap()).unwrap();
     assert!(cfg.contains(&expected_menu));
+
+    // Read-only launcher existence checks stay allowed while writable launcher path guards stay strictly locked.
+    assert!(
+        velru_core::policy::validate_readable_managed_rel_path("bootable/velru-launcher.iso")
+            .is_ok()
+    );
+    assert_eq!(
+        velru_core::policy::validate_managed_rel_path("bootable/velru-launcher.iso")
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidManagedPath
+    );
 }

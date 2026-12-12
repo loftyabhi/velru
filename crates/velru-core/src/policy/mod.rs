@@ -8,8 +8,8 @@ pub mod usb_identity;
 
 pub use diagnostics::{build_doctor_report, redact_cmdline, redact_serial};
 pub use path_guard::{
-    check_case_collision, resolve_under_verified_root, validate_managed_rel_path,
-    EXPECTED_DATA_MOUNTPOINT,
+    check_case_collision, resolve_readable_under_verified_root, resolve_under_verified_root,
+    validate_managed_rel_path, validate_readable_managed_rel_path, EXPECTED_DATA_MOUNTPOINT,
 };
 pub use safety::evaluate_internal_safety;
 pub use url_policy::{

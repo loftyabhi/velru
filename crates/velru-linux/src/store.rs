@@ -14,7 +14,7 @@ use velru_core::error::{ErrorCode, VelruError};
 use velru_core::model::{VerifiedMount, VerifiedUsbSession};
 use velru_core::ports::{DownloadSink, DurableUsbStore};
 
-use crate::mount::safe_open_target_path;
+use crate::mount::{safe_open_read_path, safe_open_target_path};
 
 const HASH_BUF_BYTES: usize = 64 * 1024;
 const MAX_LIST_ENTRIES: usize = 512;
@@ -216,7 +216,7 @@ impl DurableUsbStore for LinuxDurableStore {
         mount: &VerifiedMount,
         rel: &str,
     ) -> Result<bool, VelruError> {
-        let p = safe_open_target_path(session, mount, rel)?;
+        let p = safe_open_read_path(session, mount, rel)?;
         match fs::symlink_metadata(&p) {
             Ok(m) if m.file_type().is_symlink() => Err(VelruError::new(
                 ErrorCode::InvalidManagedPath,
@@ -234,7 +234,7 @@ impl DurableUsbStore for LinuxDurableStore {
         mount: &VerifiedMount,
         rel: &str,
     ) -> Result<u64, VelruError> {
-        let p = safe_open_target_path(session, mount, rel)?;
+        let p = safe_open_read_path(session, mount, rel)?;
         let m = fs::symlink_metadata(p)
             .map_err(|e| VelruError::new(ErrorCode::Io, format!("stat failed: {e}")))?;
         if m.file_type().is_symlink() || !m.is_file() {
@@ -253,7 +253,7 @@ impl DurableUsbStore for LinuxDurableStore {
         rel: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, VelruError> {
-        let p = safe_open_target_path(session, mount, rel)?;
+        let p = safe_open_read_path(session, mount, rel)?;
         let m = fs::symlink_metadata(&p)
             .map_err(|e| VelruError::new(ErrorCode::Io, format!("stat failed: {e}")))?;
         if m.file_type().is_symlink() || !m.is_file() || m.len() > max_bytes as u64 {
@@ -423,7 +423,7 @@ impl DurableUsbStore for LinuxDurableStore {
         mount: &VerifiedMount,
         rel: &str,
     ) -> Result<(u64, String), VelruError> {
-        let p = safe_open_target_path(session, mount, rel)?;
+        let p = safe_open_read_path(session, mount, rel)?;
         let meta = fs::symlink_metadata(&p)
             .map_err(|e| VelruError::new(ErrorCode::Io, format!("stat failed: {e}")))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
