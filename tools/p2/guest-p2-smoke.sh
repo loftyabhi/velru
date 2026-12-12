@@ -48,9 +48,19 @@ fi
 grep -q '"safe_to_operate": true' /tmp/status-mounted.json
 grep -q '"usb_mountpoint": "/run/velru/data"' /tmp/status-mounted.json
 
-# 4. Negative check (P2-04): competing physical partition mount must fail closed (non-zero).
+# 4. Negative check (P2-04): symlink trap inside /downloads must be ignored by recovery scan.
+ln -s /etc/passwd /run/velru/data/downloads/symlink-trap.part
+/tmp/velru recovery status --json >/tmp/recovery-symlink.json
+if grep -q 'symlink-trap.part' /tmp/recovery-symlink.json; then
+    echo "Symlink inside downloads was not ignored!" >&2
+    exit 11
+fi
+rm -f /run/velru/data/downloads/symlink-trap.part
+
+# 5. Negative check (P2-04): mounting VentoyPart at an unexpected mountpoint must fail closed.
+umount /run/velru/data
 mkdir -p /tmp/badmnt
-mount -t exfat -o ro "/dev/${EXPECT_USB_PART}" /tmp/badmnt
+mount -t exfat -o ro /dev/mapper/VentoyPart /tmp/badmnt
 set +e
 /tmp/velru status --json >/tmp/status-competing.json
 competing_rc=$?
@@ -60,11 +70,8 @@ rmdir /tmp/badmnt
 test "$competing_rc" -ne 0
 grep -q 'MountMismatch' /tmp/status-competing.json
 
-# Re-check clean recovery after competing mount removed.
+# Re-check clean status after unexpected mount removed.
 /tmp/velru status --json >/dev/null
-
-# Cleanly unmount managed data partition before shutdown/snapshot verification.
-umount /run/velru/data
 
 echo "IDENTIFIED_USB_DISK=${EXPECT_USB_DISK} USB_PART=${EXPECT_USB_PART}"
 echo "REMOUNT_DEVICE=/dev/mapper/VentoyPart BOOT_MODE=${EXPECT_BOOT_MODE}"
