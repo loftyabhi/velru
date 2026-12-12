@@ -1,0 +1,49 @@
+name: Rust CI
+
+on:
+  push:
+    branches: ['main', 'p2/**', 'p3/**', 'p4/**', 'p5/**', 'p6/**', 'p7/**', 'p8/**']
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - crates/**
+      - .github/workflows/rust-ci.yml
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - crates/**
+      - .github/workflows/rust-ci.yml
+
+permissions:
+  contents: read
+
+jobs:
+  rust-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy check
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Unit and adapter tests
+        run: cargo test --workspace --locked
+      - name: CLI smoke check (fail-closed outside live ISO)
+        run: |
+          cargo build --workspace --locked
+          ./target/debug/velru doctor --json > /dev/null
+          set +e
+          ./target/debug/velru status --json > /dev/null
+          rc=$?
+          set -e
+          test "$rc" -ne 0
