@@ -7,6 +7,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - catalogue/**
       - crates/**
       - .github/workflows/rust-ci.yml
   pull_request:
@@ -14,6 +15,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - catalogue/**
       - crates/**
       - .github/workflows/rust-ci.yml
 
@@ -42,8 +44,15 @@ jobs:
         run: |
           cargo build --workspace --locked
           ./target/debug/velru doctor --json > /dev/null
+          ./target/debug/velru catalogue list --json | grep -q 'linuxmint-22.3-cinnamon-x86_64'
           set +e
           ./target/debug/velru status --json > /dev/null
           rc=$?
+          ./target/debug/velru import-url http://127.0.0.1/bad.iso --acknowledge-unverified --json > /dev/null
+          http_rc=$?
+          ./target/debug/velru import-url https://example.org/bad.iso --json > /dev/null
+          ack_rc=$?
           set -e
           test "$rc" -ne 0
+          test "$http_rc" -ne 0
+          test "$ack_rc" -ne 0

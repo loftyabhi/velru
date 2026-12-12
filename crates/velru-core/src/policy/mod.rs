@@ -1,8 +1,9 @@
-//! Security and safety policies for Velru: internal disk guard, USB provenance, path guard, and log redaction.
+//! Security and safety policies for Velru: internal disk guard, USB provenance, path guard, URL policy, and log redaction.
 
 pub mod diagnostics;
 pub mod path_guard;
 pub mod safety;
+pub mod url_policy;
 pub mod usb_identity;
 
 pub use diagnostics::{build_doctor_report, redact_cmdline, redact_serial};
@@ -11,4 +12,8 @@ pub use path_guard::{
     EXPECTED_DATA_MOUNTPOINT,
 };
 pub use safety::evaluate_internal_safety;
+pub use url_policy::{
+    redact_url_for_log, validate_resolved_ips, validate_url, UrlPolicy, DEFAULT_USB_RESERVE_BYTES,
+    MAX_CUSTOM_IMAGE_BYTES, MAX_HTTP_REDIRECTS,
+};
 pub use usb_identity::{identify_boot_usb, revalidate_usb_session};

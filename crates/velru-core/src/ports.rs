@@ -2,8 +2,13 @@
 
 use std::path::Path;
 
+use crate::download::ResumePlan;
 use crate::error::VelruError;
-use crate::model::{Inventory, RawMountObservation, RecoveryEntry, VerifiedUsbSession};
+use crate::model::{
+    Inventory, RawMountObservation, RecoveryEntry, VerifiedMount, VerifiedUsbSession,
+};
+use crate::policy::UrlPolicy;
+use crate::verification::GpgvOutcome;
 
 /// Snapshot observed on a verified USB data partition prior to constructing [`crate::model::RecoveryReport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,4 +48,130 @@ pub trait RecoveryStore {
         &self,
         session: &VerifiedUsbSession,
     ) -> Result<RecoveryScanSnapshot, VelruError>;
+}
+
+/// Streaming download writer bounded strictly to one validated `.part` file on the verified USB.
+pub trait DownloadSink {
+    /// Truncate/create staging file for fresh offset 0 writes.
+    fn prepare_fresh(&mut self) -> Result<(), VelruError>;
+    /// Open existing staging file positioned at verified `offset` for append.
+    fn prepare_append(&mut self, offset: u64) -> Result<(), VelruError>;
+    /// Append bounded chunk bytes (never buffering full ISO in memory).
+    fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), VelruError>;
+    /// Flush staging data to storage and report durable byte count + validator.
+    fn flush_checkpoint(&mut self) -> Result<u64, VelruError>;
+    /// Cooperative cancellation flag polled every chunk.
+    fn is_cancelled(&self) -> bool;
+}
+
+/// Outcome returned when a streaming HTTP transfer finishes or interrupts cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamTransferOutcome {
+    pub total_written_bytes: u64,
+    pub strong_etag: Option<String>,
+    pub completed: bool,
+}
+
+/// Network HTTP/HTTPS adapter enforcing TLS, redirect validation, identity encoding, and RFC 9110 resume (`P3-02`, `P3-03`).
+pub trait HttpDownloadPort {
+    /// Fetch bounded metadata (e.g. `sha256sum.txt` / `.gpg`) with a hard byte limit.
+    fn fetch_bounded_bytes(
+        &self,
+        url: &str,
+        policy: &UrlPolicy,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, VelruError>;
+
+    /// Stream an image transfer directly into `sink`.
+    #[allow(clippy::too_many_arguments)]
+    fn download_stream(
+        &self,
+        url: &str,
+        policy: &UrlPolicy,
+        plan: &ResumePlan,
+        expected_size: Option<u64>,
+        max_bytes: u64,
+        on_disk_bytes: u64,
+        sink: &mut dyn DownloadSink,
+    ) -> Result<StreamTransferOutcome, VelruError>;
+}
+
+/// Detached OpenPGP verifier using an isolated pinned keyring (`P3-04`).
+pub trait SignatureVerifierPort {
+    fn verify_detached(
+        &self,
+        data: &[u8],
+        signature: &[u8],
+        keyring_bytes: &[u8],
+        pinned_fingerprints: &[&str],
+    ) -> Result<GpgvOutcome, VelruError>;
+}
+
+/// Durable storage adapter bound strictly to [`VerifiedUsbSession`] + [`VerifiedMount`] (`P3-03`, `P3-05`).
+pub trait DurableUsbStore {
+    fn file_exists(
+        &self,
+        session: &VerifiedUsbSession,
+        mount: &VerifiedMount,
+        rel: &str,
+    ) -> Result<bool, VelruError>;
+
+    fn file_len(
+        &self,
+        session: &VerifiedUsbSession,
+        mount: &VerifiedMount,
+        rel: &str,
+    ) -> Result<u64, VelruError>;
+
+    fn read_bounded_file(
+        &self,
+        session: &VerifiedUsbSession,
+        mount: &VerifiedMount,
+        rel: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, VelruError>;
+
+    fn write_atomic_fsync(
+        &self,
+        session: &VerifiedUsbSession,
+        mount: &VerifiedMount,
+        rel: &str,
+        bytes: &[u8],
+    ) -> Result<(), VelruError>;
+
+    fn rename_and_sync(
+        &self,
+        session: &VerifiedUsbSession,
+        mount: &VerifiedMount,
+        from_rel: &str,
+        to_rel: &str,
+    ) -> Result<(), VelruError>;
+
+    fn delete_managed_file(
+        &self,
+        session: &VerifiedUsbSession,
+        mount: &VerifiedMount,
+        rel: &str,
+    ) -> Result<(), VelruError>;
+
+    fn list_managed_rel_paths(
+        &self,
+        session: &VerifiedUsbSession,
+        mount: &VerifiedMount,
+        dir_rel: &str,
+    ) -> Result<Vec<String>, VelruError>;
+
+    fn stream_sha256(
+        &self,
+        session: &VerifiedUsbSession,
+        mount: &VerifiedMount,
+        rel: &str,
+    ) -> Result<(u64, String), VelruError>;
+
+    fn open_staging_sink(
+        &self,
+        session: &VerifiedUsbSession,
+        mount: &VerifiedMount,
+        staging_rel: &str,
+    ) -> Result<Box<dyn DownloadSink>, VelruError>;
 }

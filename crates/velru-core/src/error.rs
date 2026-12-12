@@ -4,7 +4,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 /// Machine-readable domain error categories for CLI, logs, and future GUI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
     UsbIdentityAmbiguous,
@@ -16,6 +16,15 @@ pub enum ErrorCode {
     StorageFull,
     InvalidManagedPath,
     RecoveryRequired,
+    NetworkOffline,
+    TlsInvalid,
+    HttpRangeInvalid,
+    ImageHashMismatch,
+    SignatureInvalid,
+    BootConfigInvalid,
+    CommitInterrupted,
+    PolicyRejected,
+    AcknowledgmentRequired,
     CommandFailed,
     Io,
 }
@@ -46,7 +55,7 @@ impl VelruError {
         self
     }
 
-    /// Exit code used by the CLI so callers can distinguish safety/identity failures cleanly.
+    /// Exit code used by the CLI so callers can distinguish safety/identity/verification failures cleanly.
     pub fn exit_code(&self) -> i32 {
         match self.code {
             ErrorCode::InternalStoragePolicyFailed => 2,
@@ -55,9 +64,15 @@ impl VelruError {
             | ErrorCode::UsbRemoved
             | ErrorCode::UsbReadOnly
             | ErrorCode::MountMismatch => 3,
-            ErrorCode::InvalidManagedPath => 4,
-            ErrorCode::StorageFull | ErrorCode::RecoveryRequired => 5,
-            ErrorCode::CommandFailed | ErrorCode::Io => 1,
+            ErrorCode::InvalidManagedPath
+            | ErrorCode::PolicyRejected
+            | ErrorCode::AcknowledgmentRequired => 4,
+            ErrorCode::StorageFull | ErrorCode::RecoveryRequired | ErrorCode::CommitInterrupted => {
+                5
+            }
+            ErrorCode::ImageHashMismatch | ErrorCode::SignatureInvalid => 6,
+            ErrorCode::NetworkOffline | ErrorCode::TlsInvalid | ErrorCode::HttpRangeInvalid => 7,
+            ErrorCode::BootConfigInvalid | ErrorCode::CommandFailed | ErrorCode::Io => 1,
         }
     }
 }

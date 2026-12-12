@@ -1,18 +1,45 @@
-//! Application-level P2 workflows shared across CLI and future Slint UI.
+//! Application-level P2 and P3 workflows shared across CLI and future Slint UI.
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use url::Url;
+
+use crate::catalogue::{
+    assess_compatibility, embedded_fixture_catalogue, CompatibilityAssessment, ReleaseEntry,
+};
+use crate::download::{plan_resume, JobRecord, JobState};
 use crate::error::{ErrorCode, VelruError};
-use crate::model::REPORT_SCHEMA_VERSION;
+use crate::library::{
+    persist_job, publish_verified_image, reconcile_transactions, verify_library_image,
+    CrashInjectionPoint, ReconcileOutcome,
+};
 use crate::model::{
     DoctorReport, RecoveryReport, RecoveryStatusKind, StatusReport, VerifiedMount,
-    VerifiedUsbSession,
+    VerifiedUsbSession, REPORT_SCHEMA_VERSION,
 };
 use crate::policy::{
-    build_doctor_report, evaluate_internal_safety, identify_boot_usb, revalidate_usb_session,
-    EXPECTED_DATA_MOUNTPOINT,
+    build_doctor_report, evaluate_internal_safety, identify_boot_usb, redact_url_for_log,
+    revalidate_usb_session, validate_managed_rel_path, validate_url, UrlPolicy,
+    DEFAULT_USB_RESERVE_BYTES, EXPECTED_DATA_MOUNTPOINT, MAX_CUSTOM_IMAGE_BYTES,
 };
-use crate::ports::{DeviceProbe, RecoveryStore, UsbMountPort};
+use crate::ports::{
+    DeviceProbe, DurableUsbStore, HttpDownloadPort, RecoveryStore, SignatureVerifierPort,
+    UsbMountPort,
+};
+use crate::verification::{
+    is_valid_sha256_hex, parse_sha256sum_txt, ImageReceipt, TrustTier, VerificationMethod,
+};
+
+const MAX_METADATA_BYTES: usize = 256 * 1024;
+const DEFAULT_MINT_KEYRING: &[u8] = include_bytes!("../../../catalogue/keys/linuxmint-signing.gpg");
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// Inspect system readiness, internal disk safety, and optional boot-USB identity (`velru status`).
 pub fn inspect_status(
@@ -76,15 +103,13 @@ pub fn inspect_doctor(probe: &dyn DeviceProbe) -> Result<DoctorReport, VelruErro
     Ok(build_doctor_report(&inventory, status, &preflight))
 }
 
-/// Verify internal safety and USB provenance, ensure a single verified mount if requested
-/// (or reuse an existing verified mount), revalidate identity, and scan recovery state (`velru recovery status`).
-pub fn inspect_recovery(
+/// Ensure internal safety and USB provenance and return an active [`VerifiedUsbSession`] + [`VerifiedMount`].
+pub fn ensure_verified_usb_mount(
     probe: &dyn DeviceProbe,
     mounter: &dyn UsbMountPort,
-    scanner: &dyn RecoveryStore,
     mount_if_unmounted: bool,
     read_write_mount: bool,
-) -> Result<(RecoveryReport, VerifiedUsbSession, VerifiedMount), VelruError> {
+) -> Result<(VerifiedUsbSession, VerifiedMount), VelruError> {
     let inventory = probe.inventory()?;
     let session = identify_boot_usb(&inventory)?;
     let preflight = evaluate_internal_safety(&inventory, Some(session.identity()));
@@ -105,7 +130,7 @@ pub fn inspect_recovery(
     }
 
     let target = Path::new(EXPECTED_DATA_MOUNTPOINT);
-    let (active_session, verified_mount) = if let Some(existing_mp) = session.mountpoint() {
+    if let Some(existing_mp) = session.mountpoint() {
         let mount_entry = inventory
             .mounts
             .iter()
@@ -123,25 +148,36 @@ pub fn inspect_recovery(
             writable: mount_entry.is_read_write(),
         };
         let vm = VerifiedMount::verify_from(&session, target, obs, read_write_mount)?;
-        (session, vm)
+        Ok((session, vm))
     } else if mount_if_unmounted {
-        // Revalidate immediately before attempting mount (TOCTOU window minimization).
         let fresh_inv = probe.inventory()?;
         let fresh_session = revalidate_usb_session(&session, &fresh_inv)?;
         let obs = mounter.mount_data_partition(&fresh_session, target, read_write_mount)?;
         let vm = VerifiedMount::verify_from(&fresh_session, target, obs, read_write_mount)?;
-        // Revalidate again against post-mount kernel state.
         let post_inv = probe.inventory()?;
         let bound_session = fresh_session.with_mountpoint(target.to_path_buf());
         let final_session = revalidate_usb_session(&bound_session, &post_inv)?;
-        (final_session, vm)
+        Ok((final_session, vm))
     } else {
-        return Err(VelruError::new(
+        Err(VelruError::new(
             ErrorCode::MountMismatch,
             format!("Boot USB data partition is not mounted at {EXPECTED_DATA_MOUNTPOINT}"),
         )
-        .with_hint("Run with `--mount` to establish a single verified mount after preflight"));
-    };
+        .with_hint("Run with `--mount` to establish a single verified mount after preflight"))
+    }
+}
+
+/// Verify internal safety and USB provenance, ensure a verified mount if requested,
+/// and scan recovery state (`velru recovery status`).
+pub fn inspect_recovery(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    scanner: &dyn RecoveryStore,
+    mount_if_unmounted: bool,
+    read_write_mount: bool,
+) -> Result<(RecoveryReport, VerifiedUsbSession, VerifiedMount), VelruError> {
+    let (active_session, verified_mount) =
+        ensure_verified_usb_mount(probe, mounter, mount_if_unmounted, read_write_mount)?;
 
     let free_bytes = mounter.free_bytes(verified_mount.mountpoint()).ok();
     let scan = scanner.scan_recovery(&active_session)?;
@@ -172,4 +208,469 @@ pub fn inspect_recovery(
     };
 
     Ok((report, active_session, verified_mount))
+}
+
+/// List embedded fixture catalogue releases with live host compatibility assessments (`velru catalogue list`).
+pub fn list_catalogue(
+    probe: &dyn DeviceProbe,
+) -> Result<Vec<(ReleaseEntry, CompatibilityAssessment)>, VelruError> {
+    let inventory = probe.inventory()?;
+    Ok(embedded_fixture_catalogue()
+        .into_iter()
+        .map(|entry| {
+            let compat = assess_compatibility(&inventory, &entry);
+            (entry, compat)
+        })
+        .collect())
+}
+
+/// Execute curated catalogue download (`P3-02`, `P3-03`, `P3-04`, `P3-05`).
+#[allow(clippy::too_many_arguments)]
+pub fn download_curated_release(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    verifier: &dyn SignatureVerifierPort,
+    store: &dyn DurableUsbStore,
+    release_id: &str,
+    url_policy_override: Option<UrlPolicy>,
+    keyring_override: Option<&[u8]>,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    let release = embedded_fixture_catalogue()
+        .into_iter()
+        .find(|r| r.release_id == release_id)
+        .ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                format!("Unknown release_id {release_id:?} in curated catalogue"),
+            )
+        })?;
+
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let url = release
+        .image
+        .mirrors
+        .first()
+        .cloned()
+        .ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "No mirrors configured"))?;
+
+    let policy = url_policy_override.unwrap_or_else(|| {
+        let hosts = release
+            .image
+            .mirrors
+            .iter()
+            .filter_map(|m| {
+                Url::parse(m)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+            })
+            .collect();
+        UrlPolicy::CuratedMirrors {
+            allowed_hosts: hosts,
+        }
+    });
+    validate_url(&url, &policy)?;
+
+    let mut expected_sha = release.image.sha256.clone();
+    let signer_fp;
+    let method = if release.publisher_verification.method == "openpgp-checksum-file" {
+        let cs_url = release
+            .publisher_verification
+            .checksum_url
+            .as_deref()
+            .ok_or_else(|| VelruError::new(ErrorCode::SignatureInvalid, "Missing checksum_url"))?;
+        let sig_url = release
+            .publisher_verification
+            .signature_url
+            .as_deref()
+            .ok_or_else(|| VelruError::new(ErrorCode::SignatureInvalid, "Missing signature_url"))?;
+        let pin = release
+            .publisher_verification
+            .key_fingerprint
+            .as_deref()
+            .ok_or_else(|| {
+                VelruError::new(ErrorCode::SignatureInvalid, "Missing pinned fingerprint")
+            })?;
+
+        let meta_policy = if matches!(policy, UrlPolicy::TestLoopbackOnly) {
+            UrlPolicy::TestLoopbackOnly
+        } else {
+            UrlPolicy::StrictPublicHttps
+        };
+        let cs_bytes = http.fetch_bounded_bytes(cs_url, &meta_policy, MAX_METADATA_BYTES)?;
+        let sig_bytes = http.fetch_bounded_bytes(sig_url, &meta_policy, MAX_METADATA_BYTES)?;
+        let keyring = keyring_override.unwrap_or(DEFAULT_MINT_KEYRING);
+        let gpg_out = verifier.verify_detached(&cs_bytes, &sig_bytes, keyring, &[pin])?;
+        let cs_text = std::str::from_utf8(&cs_bytes).map_err(|_| {
+            VelruError::new(
+                ErrorCode::SignatureInvalid,
+                "Checksum file is not valid UTF-8",
+            )
+        })?;
+        let parsed_sha = parse_sha256sum_txt(cs_text, &release.image.filename)?;
+        if let Some(cat_sha) = &expected_sha {
+            if !cat_sha.eq_ignore_ascii_case(&parsed_sha) {
+                return Err(VelruError::new(
+                    ErrorCode::SignatureInvalid,
+                    "Signed publisher checksum disagrees with catalogue metadata digest",
+                ));
+            }
+        }
+        expected_sha = Some(parsed_sha);
+        signer_fp = Some(gpg_out.signer_fingerprint);
+        VerificationMethod::OpenPgpChecksumFile
+    } else {
+        signer_fp = release.publisher_verification.key_fingerprint.clone();
+        VerificationMethod::TrustedCatalogueDigest
+    };
+
+    let expected_size = release.image.size_bytes;
+    if let Some(sz) = expected_size {
+        let free = mounter.free_bytes(mount.mountpoint())?;
+        let needed = sz.saturating_add(DEFAULT_USB_RESERVE_BYTES);
+        if free < needed {
+            return Err(VelruError::new(
+                ErrorCode::StorageFull,
+                format!("Insufficient USB free space: need {needed} bytes, have {free}"),
+            ));
+        }
+    }
+
+    let now = now_unix_secs();
+    let job_id = format!("{}-{}", release.release_id, now);
+    let staging_rel = format!("downloads/{job_id}.part");
+    validate_managed_rel_path(&staging_rel)?;
+
+    let mut job = JobRecord {
+        schema_version: 1,
+        job_id,
+        release_id: release.release_id.clone(),
+        source_url_redacted: redact_url_for_log(&url),
+        source_url_fetch: url,
+        expected_size,
+        expected_sha256: expected_sha,
+        strong_etag: None,
+        durable_offset: 0,
+        state: JobState::Preflight,
+        attempts: 0,
+        created_at_unix: now,
+        updated_at_unix: now,
+        error_code: None,
+        error_message: None,
+        staging_rel_path: staging_rel,
+        generated_image_name: None,
+        trust_tier: Some(TrustTier::PublisherVerified),
+        verification_method: method,
+        signer_fingerprint: signer_fp,
+        trusted_catalogue_version: Some(release.trusted_catalogue_version),
+        explicit_acknowledgement: false,
+        compatibility_evidence_ids: release.tested_compatibility.evidence_ids,
+    };
+    persist_job(store, &session, &mount, &job)?;
+
+    execute_job_transfer_and_publish(probe, store, http, &session, &mount, &mut job, &policy)
+}
+
+/// Advanced custom URL import (`P3-06`).
+#[allow(clippy::too_many_arguments)]
+pub fn import_custom_url(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    store: &dyn DurableUsbStore,
+    raw_url: &str,
+    expected_sha256: Option<&str>,
+    acknowledge_unverified: bool,
+    url_policy_override: Option<UrlPolicy>,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    let policy = url_policy_override.unwrap_or(UrlPolicy::StrictPublicHttps);
+    validate_url(raw_url, &policy)?;
+
+    let clean_sha = match expected_sha256 {
+        Some(s) => {
+            let lower = s.trim().to_ascii_lowercase();
+            if !is_valid_sha256_hex(&lower) {
+                return Err(VelruError::new(
+                    ErrorCode::PolicyRejected,
+                    "Supplied --sha256 must be 64 hexadecimal characters",
+                ));
+            }
+            Some(lower)
+        }
+        None => None,
+    };
+
+    if !acknowledge_unverified {
+        return Err(VelruError::new(
+            ErrorCode::AcknowledgmentRequired,
+            "Advanced custom URL import has no independent publisher signature; pass explicit trust acknowledgement",
+        )
+        .with_hint("Use --acknowledge-unverified after reviewing provenance risks"));
+    }
+
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let free = mounter.free_bytes(mount.mountpoint())?;
+    if free <= DEFAULT_USB_RESERVE_BYTES {
+        return Err(VelruError::new(
+            ErrorCode::StorageFull,
+            format!("USB free space ({free} bytes) is at or below safety reserve"),
+        ));
+    }
+
+    let (trust_tier, method) = if clean_sha.is_some() {
+        (TrustTier::IntegrityChecked, VerificationMethod::UserSha256)
+    } else {
+        (TrustTier::Unverified, VerificationMethod::None)
+    };
+
+    let now = now_unix_secs();
+    let job_id = format!("custom-{now}");
+    let staging_rel = format!("downloads/{job_id}.part");
+    validate_managed_rel_path(&staging_rel)?;
+
+    let mut job = JobRecord {
+        schema_version: 1,
+        job_id,
+        release_id: format!("custom-url-{now}"),
+        source_url_redacted: redact_url_for_log(raw_url),
+        source_url_fetch: raw_url.to_string(),
+        expected_size: None,
+        expected_sha256: clean_sha,
+        strong_etag: None,
+        durable_offset: 0,
+        state: JobState::Preflight,
+        attempts: 0,
+        created_at_unix: now,
+        updated_at_unix: now,
+        error_code: None,
+        error_message: None,
+        staging_rel_path: staging_rel,
+        generated_image_name: None,
+        trust_tier: Some(trust_tier),
+        verification_method: method,
+        signer_fingerprint: None,
+        trusted_catalogue_version: None,
+        explicit_acknowledgement: acknowledge_unverified,
+        compatibility_evidence_ids: Vec::new(),
+    };
+    persist_job(store, &session, &mount, &job)?;
+
+    execute_job_transfer_and_publish(probe, store, http, &session, &mount, &mut job, &policy)
+}
+
+/// Resume an interrupted/paused download job (`velru jobs resume <job-id>`).
+pub fn resume_job(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    store: &dyn DurableUsbStore,
+    job_id: &str,
+    url_policy_override: Option<UrlPolicy>,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let job_rel = format!("state/jobs/{job_id}.json");
+    validate_managed_rel_path(&job_rel)?;
+    let raw = store.read_bounded_file(&session, &mount, &job_rel, 64 * 1024)?;
+    let mut job: JobRecord = serde_json::from_slice(&raw).map_err(|e| {
+        VelruError::new(
+            ErrorCode::RecoveryRequired,
+            format!("Corrupt job record {job_rel}: {e}"),
+        )
+    })?;
+
+    if matches!(job.state, JobState::Rejected | JobState::Ready) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("Job {job_id} is in terminal state {:?}", job.state),
+        ));
+    }
+
+    let policy = url_policy_override.unwrap_or(UrlPolicy::StrictPublicHttps);
+    validate_url(&job.source_url_fetch, &policy)?;
+
+    execute_job_transfer_and_publish(probe, store, http, &session, &mount, &mut job, &policy)
+}
+
+fn execute_job_transfer_and_publish(
+    probe: &dyn DeviceProbe,
+    store: &dyn DurableUsbStore,
+    http: &dyn HttpDownloadPort,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+    job: &mut JobRecord,
+    policy: &UrlPolicy,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    let on_disk = if store.file_exists(session, mount, &job.staging_rel_path)? {
+        store.file_len(session, mount, &job.staging_rel_path)?
+    } else {
+        0
+    };
+    let plan = plan_resume(job, on_disk);
+    job.state = JobState::Downloading;
+    job.attempts = job.attempts.saturating_add(1);
+    job.updated_at_unix = now_unix_secs();
+    persist_job(store, session, mount, job)?;
+
+    let mut sink = store.open_staging_sink(session, mount, &job.staging_rel_path)?;
+    let transfer = http.download_stream(
+        &job.source_url_fetch,
+        policy,
+        &plan,
+        job.expected_size,
+        MAX_CUSTOM_IMAGE_BYTES,
+        on_disk,
+        sink.as_mut(),
+    );
+
+    match transfer {
+        Ok(outcome) => {
+            job.durable_offset = outcome.total_written_bytes;
+            if let Some(et) = outcome.strong_etag {
+                job.strong_etag = Some(et);
+            }
+            if !outcome.completed {
+                job.state = JobState::Paused;
+                job.updated_at_unix = now_unix_secs();
+                persist_job(store, session, mount, job)?;
+                return Err(VelruError::new(
+                    ErrorCode::CommitInterrupted,
+                    format!(
+                        "Download {} paused/interrupted cleanly at {} bytes",
+                        job.job_id, job.durable_offset
+                    ),
+                ));
+            }
+            // Revalidate USB session immediately before cryptographic verification & commit.
+            let fresh_inv = probe.inventory()?;
+            let fresh_session = revalidate_usb_session(session, &fresh_inv)?;
+            job.state = JobState::Verifying;
+            persist_job(store, &fresh_session, mount, job)?;
+
+            let receipt = publish_verified_image(
+                store,
+                &fresh_session,
+                mount,
+                job,
+                now_unix_secs(),
+                CrashInjectionPoint::None,
+            )?;
+            Ok((job.clone(), receipt))
+        }
+        Err(err) => {
+            let cur_len = store
+                .file_len(session, mount, &job.staging_rel_path)
+                .unwrap_or(0);
+            job.durable_offset = cur_len;
+            job.state = if matches!(
+                err.code,
+                ErrorCode::NetworkOffline | ErrorCode::HttpRangeInvalid
+            ) {
+                JobState::Paused
+            } else {
+                JobState::Failed
+            };
+            job.error_code = Some(err.code);
+            job.error_message = Some(err.message.clone());
+            job.updated_at_unix = now_unix_secs();
+            let _ = persist_job(store, session, mount, job);
+            Err(err)
+        }
+    }
+}
+
+/// List persisted jobs on the verified USB (`velru jobs list`).
+pub fn list_jobs(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+) -> Result<Vec<JobRecord>, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, false)?;
+    let paths = store.list_managed_rel_paths(&session, &mount, "state/jobs")?;
+    let mut jobs = Vec::new();
+    for p in paths {
+        if !p.ends_with(".json") {
+            continue;
+        }
+        let bytes = store.read_bounded_file(&session, &mount, &p, 64 * 1024)?;
+        if let Ok(job) = serde_json::from_slice::<JobRecord>(&bytes) {
+            jobs.push(job);
+        }
+    }
+    Ok(jobs)
+}
+
+/// Cancel a paused/queued job and remove its staging `.part` file (`velru jobs cancel <job-id>`).
+pub fn cancel_job(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    job_id: &str,
+) -> Result<JobRecord, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let job_rel = format!("state/jobs/{job_id}.json");
+    validate_managed_rel_path(&job_rel)?;
+    let bytes = store.read_bounded_file(&session, &mount, &job_rel, 64 * 1024)?;
+    let mut job: JobRecord = serde_json::from_slice(&bytes).map_err(|e| {
+        VelruError::new(
+            ErrorCode::RecoveryRequired,
+            format!("Corrupt job record: {e}"),
+        )
+    })?;
+    if matches!(job.state, JobState::Publishing | JobState::Ready) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("Cannot cancel job {} in state {:?}", job_id, job.state),
+        ));
+    }
+    let _ = store.delete_managed_file(&session, &mount, &job.staging_rel_path);
+    job.state = JobState::Failed;
+    job.durable_offset = 0;
+    job.error_code = Some(ErrorCode::PolicyRejected);
+    job.error_message = Some("Cancelled by user".to_string());
+    job.updated_at_unix = now_unix_secs();
+    persist_job(store, &session, &mount, &job)?;
+    Ok(job)
+}
+
+/// List published managed image receipts (`velru library list`).
+pub fn list_library(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+) -> Result<Vec<ImageReceipt>, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, false)?;
+    let paths = store.list_managed_rel_paths(&session, &mount, "state/receipts")?;
+    let mut receipts = Vec::new();
+    for p in paths {
+        if !p.ends_with(".json") {
+            continue;
+        }
+        let bytes = store.read_bounded_file(&session, &mount, &p, 64 * 1024)?;
+        if let Ok(rec) = serde_json::from_slice::<ImageReceipt>(&bytes) {
+            receipts.push(rec);
+        }
+    }
+    Ok(receipts)
+}
+
+/// Rehash and verify a published image on USB (`velru library verify <image-id>`).
+pub fn verify_published_image(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    image_id: &str,
+) -> Result<ImageReceipt, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    verify_library_image(store, &session, &mount, image_id)
+}
+
+/// Reconcile incomplete commit transactions on the verified USB (`velru recovery reconcile`).
+pub fn reconcile_usb_state(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    mount_if_unmounted: bool,
+) -> Result<ReconcileOutcome, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, mount_if_unmounted, true)?;
+    reconcile_transactions(store, &session, &mount, now_unix_secs())
 }
