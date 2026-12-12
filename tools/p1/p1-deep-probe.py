@@ -138,15 +138,41 @@ try:
     normal_selected = False
     toram_ocr = ""
     last_menu_ocr = ""
-    for index in range(16):
-        time.sleep(3)
+    ventoy_rets = 0
+    last_ret_at = -10.0
+    for index in range(45):
+        time.sleep(1.0)
         state = capture()
         last_menu_ocr = state[-220:].strip().replace("\n", " ")
-        if index in (1, 4, 5):
+        if index in (2, 6, 10):
             shutil.copyfile(screen, f"boot-{index}.ppm")
         print(f"boot menu {index}: {state[-220:].strip()}", flush=True)
-        in_ventoy = any(tok in state for tok in ("ventoy", "memdisk", "boot in normal", "grub2 mode", "return to previous", "launcher.iso"))
-        in_grub = (not in_ventoy) and any(tok in state for tok in ("toram", "ram mode", "live system", "fail-safe", "failsafe", "velru p1 launcher", "utilities"))
+        in_ventoy = any(
+            tok in state
+            for tok in (
+                "ventoy",
+                "memdisk",
+                "boot in normal",
+                "grub2 mode",
+                "return to previous",
+                "launcher.iso",
+                "f1 help",
+                "f2 browse",
+            )
+        )
+        in_grub = (not in_ventoy) and any(
+            tok in state
+            for tok in (
+                "toram",
+                "ram mode",
+                "live system",
+                "fail-safe",
+                "failsafe",
+                "velru p1 launcher",
+                "utilities",
+            )
+        )
+        now = time.monotonic()
         if args.toram:
             if not toram_selected and ("toram" in state or "ram mode" in state) and not in_ventoy:
                 shutil.copyfile(screen, "grub-toram.ppm")
@@ -155,15 +181,23 @@ try:
                 time.sleep(0.5)
                 toram_selected = True
                 break
-            if index <= 2 or in_ventoy:
+            if (in_ventoy and now - last_ret_at >= 2.0) or (
+                not in_grub and ventoy_rets < 2 and index >= 3 and now - last_ret_at >= 3.5
+            ):
                 key("ret")
+                ventoy_rets += 1
+                last_ret_at = now
         else:
             if in_grub and not normal_selected:
                 key("ret")
                 normal_selected = True
                 break
-            if index <= 2 or in_ventoy or index == 15:
+            if (in_ventoy and now - last_ret_at >= 2.0) or (
+                not in_grub and ventoy_rets < 2 and index >= 3 and now - last_ret_at >= 3.5
+            ) or index == 44:
                 key("ret")
+                ventoy_rets += 1
+                last_ret_at = now
 
     if args.toram and not toram_selected:
         raise RuntimeError(f"Did not observe GRUB toram menu entry on screen (last_ocr={last_menu_ocr})")

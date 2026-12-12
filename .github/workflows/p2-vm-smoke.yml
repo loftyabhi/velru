@@ -20,6 +20,7 @@ on:
       - catalogue/**
       - crates/**
       - live/ventoy/ventoy.json
+      - tools/p1/p1-deep-probe.py
       - tools/p2/**
       - .github/workflows/p2-vm-smoke.yml
 
