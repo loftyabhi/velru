@@ -485,7 +485,35 @@ pub fn resume_job(
         ));
     }
 
-    let policy = url_policy_override.unwrap_or(UrlPolicy::StrictPublicHttps);
+    let policy = match url_policy_override {
+        Some(p) => p,
+        None if job.trust_tier == Some(TrustTier::PublisherVerified) => {
+            let rel = embedded_fixture_catalogue()
+                .into_iter()
+                .find(|r| r.release_id == job.release_id)
+                .ok_or_else(|| {
+                    VelruError::new(
+                        ErrorCode::PolicyRejected,
+                        format!(
+                            "Cannot resume PublisherVerified job for unknown release {:?}",
+                            job.release_id
+                        ),
+                    )
+                })?;
+            let allowed_hosts = rel
+                .image
+                .mirrors
+                .iter()
+                .filter_map(|m| {
+                    Url::parse(m)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                })
+                .collect();
+            UrlPolicy::CuratedMirrors { allowed_hosts }
+        }
+        None => UrlPolicy::StrictPublicHttps,
+    };
     validate_url(&job.source_url_fetch, &policy)?;
 
     execute_job_transfer_and_publish(probe, store, http, &session, &mount, &mut job, &policy)
