@@ -144,7 +144,7 @@ def write_text(text):
     symbols = {
         " ": "spc", "/": "slash", "-": "minus", ".": "dot",
         "=": "equal", ":": "shift-semicolon", "_": "shift-minus",
-        ",": "comma", "|": "shift-backslash",
+        ",": "comma", "&": "shift-7", "|": "shift-backslash",
     }
     for char in text:
         key(symbols.get(char, "shift-" + char.lower() if char.isupper() else char))
@@ -266,9 +266,7 @@ def wait_boot_and_run_proof(username, password, expected_marker, press_boot_menu
             time.sleep(0.2)
             key("ctrl-u")
             if use_sudo_pw:
-                write_line(f"echo {password} | sudo -S mount -r -L P1PROOF /mnt")
-                time.sleep(1)
-                write_line(f"echo {password} | sudo -S sh /mnt/p11.sh")
+                write_line(f"echo {password} | sudo -S mount -r -L P1PROOF /mnt && echo {password} | sudo -S sh /mnt/p11.sh")
             else:
                 write_line("sudo -n mount -r -L P1PROOF /mnt")
                 time.sleep(1)
@@ -350,17 +348,18 @@ try:
         time.sleep(0.3)
         key("ctrl-e")
         time.sleep(0.3)
-        write_text(f" auto=true priority=critical url=http://10.0.2.2:{http_port}/preseed.cfg")
+        write_text(f" url=http://10.0.2.2:{http_port}/preseed.cfg")
         time.sleep(0.5)
         edited_state = capture_grub()
         shutil.copyfile(screen, f"d-i-cmdline-{args.source_kind}.ppm")
-        if not any(tok in edited_state for tok in ("preseed.cfg", "preseed", "10.0.2.2")):
+        compact_edit = "".join(edited_state.split())
+        if not (("http://" in compact_edit or "url" in compact_edit) and ("preseed" in compact_edit or "seed" in compact_edit)):
             raise RuntimeError(f"GRUB edit did not land on linux cmdline; screen OCR: {edited_state.strip()[:300]}")
         key("ctrl-x")
 
-        # Wait up to 300s for d-i to boot and fetch preseed.cfg, then up to 1800s total for install poweroff
+        # Wait up to 420s for d-i to boot and fetch preseed.cfg, then up to 1800s total for install poweroff
         install_deadline = time.monotonic() + 1800
-        fetch_deadline = time.monotonic() + 300
+        fetch_deadline = time.monotonic() + 420
         last_snap = 0.0
         while time.monotonic() < install_deadline:
             rc = vm.poll()
