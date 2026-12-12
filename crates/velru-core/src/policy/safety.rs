@@ -61,10 +61,16 @@ fn is_live_medium_mount(mount: &MountEntry, inventory: &Inventory) -> bool {
 }
 
 fn is_vtoyefi_block(b: &BlockDeviceSnapshot) -> bool {
-    b.label
+    let explicit_label = b
+        .label
         .as_deref()
         .map(|l| l.eq_ignore_ascii_case("VTOYEFI"))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    let ventoy_replaced_part2 = b.is_partition
+        && b.partition_number == Some(2)
+        && b.size_bytes == 33_554_432
+        && matches!(b.dev_node_rdev, Some(rdev) if rdev != b.devno);
+    explicit_label || ventoy_replaced_part2
 }
 
 /// Evaluate live OS inventory against `S-01` (no internal disk writes, swap, RAID, or unsafe mounts).

@@ -20,13 +20,26 @@ fn find_by_dm_name<'a>(
         .collect()
 }
 
-fn is_vtoyefi_partition(b: &BlockDeviceSnapshot) -> bool {
-    b.is_partition
-        && (b
-            .label
-            .as_deref()
-            .map(|l| l.eq_ignore_ascii_case("VTOYEFI"))
-            .unwrap_or(false))
+const VENTOY_EFI_PART_BYTES: u64 = 33_554_432;
+
+fn is_vtoyefi_partition(b: &BlockDeviceSnapshot, dm_ventoy_iso_devno: Option<DevNo>) -> bool {
+    if !b.is_partition {
+        return false;
+    }
+    if b.label
+        .as_deref()
+        .map(|l| l.eq_ignore_ascii_case("VTOYEFI"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    // At live boot, Ventoy's udev hook replaces `/dev/<usb>2` with a device node pointing to
+    // `/dev/mapper/ventoy` (`dm_ventoy_iso_devno`) while sysfs retains partition 2 (`32 MiB`).
+    b.partition_number == Some(2)
+        && b.size_bytes == VENTOY_EFI_PART_BYTES
+        && dm_ventoy_iso_devno.is_some()
+        && b.dev_node_rdev == dm_ventoy_iso_devno
+        && b.dev_node_rdev != Some(b.devno)
 }
 
 fn resolve_underlying_partitions<'a>(
@@ -175,13 +188,6 @@ pub fn identify_boot_usb(inventory: &Inventory) -> Result<VerifiedUsbSession, Ve
         }
     };
 
-    if is_vtoyefi_partition(data_part) {
-        return Err(VelruError::new(
-            ErrorCode::UsbIdentityAmbiguous,
-            "VentoyPart points to VTOYEFI instead of the data partition",
-        ));
-    }
-
     let parent_kname = data_part.parent_kname.as_deref().ok_or_else(|| {
         VelruError::new(
             ErrorCode::UsbIdentityAmbiguous,
@@ -195,11 +201,45 @@ pub fn identify_boot_usb(inventory: &Inventory) -> Result<VerifiedUsbSession, Ve
         )
     })?;
 
-    // 3. Parent disk must host a sibling VTOYEFI partition, and NO OTHER disk may have VTOYEFI.
+    // 3. Verify /dev/mapper/ventoy (if mapped) agrees with the exact same partition & disk.
+    let ventoy_isos = find_by_dm_name(&inventory.blocks, "ventoy");
+    let dm_ventoy_iso_devno = match ventoy_isos.as_slice() {
+        [] => None,
+        [iso_dm] => {
+            let leaves = resolve_underlying_partitions(&iso_dm.kname, &by_kname)?;
+            for leaf in &leaves {
+                if leaf.parent_kname.as_deref() != Some(parent_disk.kname.as_str()) {
+                    return Err(VelruError::new(
+                        ErrorCode::UsbIdentityAmbiguous,
+                        format!(
+                            "/dev/mapper/ventoy backing ({}) disagrees with VentoyPart disk ({})",
+                            leaf.kname, parent_disk.kname
+                        ),
+                    ));
+                }
+            }
+            Some(iso_dm.devno)
+        }
+        many => {
+            return Err(VelruError::new(
+                ErrorCode::UsbIdentityAmbiguous,
+                format!("Multiple ventoy mappers found ({})", many.len()),
+            ));
+        }
+    };
+
+    if is_vtoyefi_partition(data_part, dm_ventoy_iso_devno) {
+        return Err(VelruError::new(
+            ErrorCode::UsbIdentityAmbiguous,
+            "VentoyPart points to VTOYEFI instead of the data partition",
+        ));
+    }
+
+    // 4. Parent disk must host a sibling VTOYEFI partition, and NO OTHER disk may have VTOYEFI.
     let all_vtoyefi: Vec<&BlockDeviceSnapshot> = inventory
         .blocks
         .iter()
-        .filter(|b| is_vtoyefi_partition(b))
+        .filter(|b| is_vtoyefi_partition(b, dm_ventoy_iso_devno))
         .collect();
     let mut efi_part: Option<&BlockDeviceSnapshot> = None;
     for efi in all_vtoyefi {
@@ -236,33 +276,6 @@ pub fn identify_boot_usb(inventory: &Inventory) -> Result<VerifiedUsbSession, Ve
             ),
         )
     })?;
-
-    // 4. Verify /dev/mapper/ventoy (if mapped) agrees with the exact same partition & disk.
-    let ventoy_isos = find_by_dm_name(&inventory.blocks, "ventoy");
-    let dm_ventoy_iso_devno = match ventoy_isos.as_slice() {
-        [] => None,
-        [iso_dm] => {
-            let leaves = resolve_underlying_partitions(&iso_dm.kname, &by_kname)?;
-            for leaf in &leaves {
-                if leaf.parent_kname.as_deref() != Some(parent_disk.kname.as_str()) {
-                    return Err(VelruError::new(
-                        ErrorCode::UsbIdentityAmbiguous,
-                        format!(
-                            "/dev/mapper/ventoy backing ({}) disagrees with VentoyPart disk ({})",
-                            leaf.kname, parent_disk.kname
-                        ),
-                    ));
-                }
-            }
-            Some(iso_dm.devno)
-        }
-        many => {
-            return Err(VelruError::new(
-                ErrorCode::UsbIdentityAmbiguous,
-                format!("Multiple ventoy mappers found ({})", many.len()),
-            ));
-        }
-    };
 
     // 5. In normal (non-toram) mode, verify live_medium agrees with parent_disk.
     if inventory.boot_mode == BootMode::Normal {

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -437,13 +437,18 @@ fn scan_sysfs_blocks() -> Result<Vec<BlockDeviceSnapshot>, VelruError> {
         let mut fs_uuid = udev.get("ID_FS_UUID").cloned();
         let mut part_uuid = udev.get("ID_PART_ENTRY_UUID").cloned();
 
+        let dev_node = Path::new("/dev").join(&kname);
+        let dev_node_rdev = read_block_node_rdev(&dev_node);
+
         // In minimal environments or when Ventoy/initramfs rules omit udev DB fields on a
-        // partition/mapper, fall back safely to fixed-arg `blkid`.
+        // partition/mapper, fall back safely to fixed-arg `blkid` ONLY when `/dev/<kname>`
+        // actually points to the same kernel `devno` (`S-02`: Ventoy replaces `/dev/<usb>2`
+        // with `/dev/mapper/ventoy`).
         if (fstype.is_none() || label.is_none() || fs_uuid.is_none())
             && size_bytes > 0
             && (is_partition || dm_name.is_some())
+            && dev_node_rdev == Some(devno)
         {
-            let dev_node = Path::new("/dev").join(&kname);
             if let Some(blkid_kv) = probe_blkid_export(&dev_node) {
                 fstype = fstype.or_else(|| blkid_kv.get("TYPE").cloned());
                 label = label.or_else(|| blkid_kv.get("LABEL").cloned());
@@ -462,6 +467,7 @@ fn scan_sysfs_blocks() -> Result<Vec<BlockDeviceSnapshot>, VelruError> {
         out.push(BlockDeviceSnapshot {
             kname,
             devno,
+            dev_node_rdev,
             size_bytes,
             is_partition,
             partition_number,
@@ -484,6 +490,18 @@ fn scan_sysfs_blocks() -> Result<Vec<BlockDeviceSnapshot>, VelruError> {
 
     out.sort_by(|a, b| a.kname.cmp(&b.kname));
     Ok(out)
+}
+
+fn read_block_node_rdev(dev_node: &Path) -> Option<DevNo> {
+    let meta = fs::metadata(dev_node).ok()?;
+    if !meta.file_type().is_block_device() {
+        return None;
+    }
+    let rdev = meta.rdev();
+    Some(DevNo {
+        major: libc::major(rdev),
+        minor: libc::minor(rdev),
+    })
 }
 
 fn probe_blkid_export(dev_node: &Path) -> Option<HashMap<String, String>> {

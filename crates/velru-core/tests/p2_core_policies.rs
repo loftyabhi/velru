@@ -71,6 +71,7 @@ fn ventoy_blocks(disk_kname: &str, disk_minor: u32) -> Vec<BlockDeviceSnapshot> 
         BlockDeviceSnapshot {
             kname: disk_kname.into(),
             devno: dev(8, disk_minor),
+            dev_node_rdev: None,
             size_bytes: 32 * 1024 * 1024 * 1024,
             is_partition: false,
             partition_number: None,
@@ -92,6 +93,7 @@ fn ventoy_blocks(disk_kname: &str, disk_minor: u32) -> Vec<BlockDeviceSnapshot> 
         BlockDeviceSnapshot {
             kname: p1.clone(),
             devno: dev(8, disk_minor + 1),
+            dev_node_rdev: None,
             size_bytes: 31 * 1024 * 1024 * 1024,
             is_partition: true,
             partition_number: Some(1),
@@ -113,6 +115,7 @@ fn ventoy_blocks(disk_kname: &str, disk_minor: u32) -> Vec<BlockDeviceSnapshot> 
         BlockDeviceSnapshot {
             kname: p2,
             devno: dev(8, disk_minor + 2),
+            dev_node_rdev: None,
             size_bytes: 32 * 1024 * 1024,
             is_partition: true,
             partition_number: Some(2),
@@ -134,6 +137,7 @@ fn ventoy_blocks(disk_kname: &str, disk_minor: u32) -> Vec<BlockDeviceSnapshot> 
         BlockDeviceSnapshot {
             kname: "dm-0".into(),
             devno: dev(253, 0),
+            dev_node_rdev: None,
             size_bytes: 400 * 1024 * 1024,
             is_partition: false,
             partition_number: None,
@@ -155,6 +159,7 @@ fn ventoy_blocks(disk_kname: &str, disk_minor: u32) -> Vec<BlockDeviceSnapshot> 
         BlockDeviceSnapshot {
             kname: "dm-1".into(),
             devno: dev(253, 1),
+            dev_node_rdev: None,
             size_bytes: 31 * 1024 * 1024 * 1024,
             is_partition: false,
             partition_number: None,
@@ -182,6 +187,7 @@ fn normal_inventory() -> Inventory {
     blocks.push(BlockDeviceSnapshot {
         kname: "nvme0n1".into(),
         devno: dev(259, 0),
+        dev_node_rdev: None,
         size_bytes: 500 * 1024 * 1024 * 1024,
         is_partition: false,
         partition_number: None,
@@ -203,6 +209,7 @@ fn normal_inventory() -> Inventory {
     blocks.push(BlockDeviceSnapshot {
         kname: "nvme0n1p1".into(),
         devno: dev(259, 1),
+        dev_node_rdev: None,
         size_bytes: 100 * 1024 * 1024 * 1024,
         is_partition: true,
         partition_number: Some(1),
@@ -269,6 +276,7 @@ fn normal_and_toram_usb_shift_identify_cleanly() {
     toram.blocks.push(BlockDeviceSnapshot {
         kname: "sda".into(),
         devno: dev(8, 0),
+        dev_node_rdev: None,
         size_bytes: 200 * 1024 * 1024 * 1024,
         is_partition: false,
         partition_number: None,
@@ -298,6 +306,7 @@ fn rejects_cloned_uuids_and_second_ventoy_usb() {
     cloned.blocks.push(BlockDeviceSnapshot {
         kname: "sdb1".into(),
         devno: dev(8, 17),
+        dev_node_rdev: None,
         size_bytes: 31 * 1024 * 1024 * 1024,
         is_partition: true,
         partition_number: Some(1),
@@ -325,6 +334,7 @@ fn rejects_cloned_uuids_and_second_ventoy_usb() {
     second_ventoy.blocks.push(BlockDeviceSnapshot {
         kname: "sdb2".into(),
         devno: dev(8, 18),
+        dev_node_rdev: None,
         size_bytes: 32 * 1024 * 1024,
         is_partition: true,
         partition_number: Some(2),
@@ -586,5 +596,27 @@ fn inspect_recovery_mounts_after_safety_check_and_detects_part_files() {
     assert_eq!(
         session.mountpoint(),
         Some(Path::new(EXPECTED_DATA_MOUNTPOINT))
+    );
+}
+
+#[test]
+fn verifies_ventoy_runtime_dev_node_replaced_vtoyefi_partition() {
+    let mut inv = normal_inventory();
+    // Simulate real Ventoy udev_disk_hook behavior observed in P2 CI:
+    // partition 2 loses its VTOYEFI label because `/dev/sda2` node is replaced with `dm-0` (253:0).
+    let sda2 = inv.blocks.iter_mut().find(|b| b.kname == "sda2").unwrap();
+    sda2.fstype = None;
+    sda2.label = None;
+    sda2.dev_node_rdev = Some(dev(253, 0));
+
+    let session = identify_boot_usb(&inv).expect("Ventoy runtime-replaced sda2 should verify");
+    assert_eq!(session.identity().efi_part_kname, "sda2");
+
+    // Without either VTOYEFI label or dm-0 dev_node_rdev match, an unverified 32 MiB part2 must fail closed.
+    let sda2_bad = inv.blocks.iter_mut().find(|b| b.kname == "sda2").unwrap();
+    sda2_bad.dev_node_rdev = Some(dev(8, 2));
+    assert_eq!(
+        identify_boot_usb(&inv).unwrap_err().code,
+        ErrorCode::UsbIdentityMissing
     );
 }

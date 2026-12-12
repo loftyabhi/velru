@@ -106,6 +106,8 @@ pub enum TransportKind {
 pub struct BlockDeviceSnapshot {
     pub kname: String,
     pub devno: DevNo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_node_rdev: Option<DevNo>,
     pub size_bytes: u64,
     pub is_partition: bool,
     pub partition_number: Option<u32>,
