@@ -11,6 +11,7 @@ pub mod app;
 pub mod catalogue;
 pub mod download;
 pub mod error;
+pub mod handoff;
 pub mod library;
 pub mod model;
 pub mod policy;

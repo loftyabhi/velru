@@ -94,6 +94,36 @@ pub fn parse_sha256sum_txt(content: &str, target_filename: &str) -> Result<Strin
     })
 }
 
+/// Parse Fedora-style BSD SHA256 checksum line (`SHA256 (<filename>) = <64-hex>`) (`P4-04`, §7.4).
+pub fn parse_fedora_checksum_txt(
+    content: &str,
+    target_filename: &str,
+) -> Result<String, VelruError> {
+    let prefix = format!("SHA256 ({target_filename}) = ");
+    let mut matched: Option<String> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(hex) = trimmed.strip_prefix(&prefix) {
+            let lower = hex.trim().to_ascii_lowercase();
+            if is_valid_sha256_hex(&lower) {
+                if matched.is_some() {
+                    return Err(VelruError::new(
+                        ErrorCode::SignatureInvalid,
+                        format!("Duplicate Fedora checksum entry for {target_filename:?}"),
+                    ));
+                }
+                matched = Some(lower);
+            }
+        }
+    }
+    matched.ok_or_else(|| {
+        VelruError::new(
+            ErrorCode::SignatureInvalid,
+            format!("Fedora CHECKSUM file does not list target artifact {target_filename:?}"),
+        )
+    })
+}
+
 /// Parsed outcome of `gpgv --status-fd 1` verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpgvOutcome {

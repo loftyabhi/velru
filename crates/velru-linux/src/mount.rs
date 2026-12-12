@@ -7,7 +7,7 @@ use std::process::Command;
 
 use velru_core::error::{ErrorCode, VelruError};
 use velru_core::model::{DevNo, RawMountObservation, VerifiedMount, VerifiedUsbSession};
-use velru_core::policy::resolve_under_verified_root;
+use velru_core::policy::{resolve_readable_under_verified_root, resolve_under_verified_root};
 use velru_core::ports::UsbMountPort;
 
 use crate::fs_stat::statvfs_available_bytes;
@@ -45,14 +45,35 @@ fn verify_no_symlink_components(path: &Path) -> Result<(), VelruError> {
     Ok(())
 }
 
-/// Resolve `rel` safely inside a mounted [`VerifiedUsbSession`], verifying that no existing
-/// path component is a symlink and all existing ancestors reside on `verified_mount.devno()`.
+/// Resolve `rel` safely inside a mounted [`VerifiedUsbSession`] for writable targets (`bootable/images/...`, `state/...`, `ventoy/...`).
 pub fn safe_open_target_path(
     session: &VerifiedUsbSession,
     verified_mount: &VerifiedMount,
     rel: &str,
 ) -> Result<PathBuf, VelruError> {
-    let full = resolve_under_verified_root(session, rel)?;
+    safe_resolve_managed_path(session, verified_mount, rel, true)
+}
+
+/// Resolve `rel` safely inside a mounted [`VerifiedUsbSession`] for read-only inspection (including `bootable/velru-launcher.iso`).
+pub fn safe_open_read_path(
+    session: &VerifiedUsbSession,
+    verified_mount: &VerifiedMount,
+    rel: &str,
+) -> Result<PathBuf, VelruError> {
+    safe_resolve_managed_path(session, verified_mount, rel, false)
+}
+
+fn safe_resolve_managed_path(
+    session: &VerifiedUsbSession,
+    verified_mount: &VerifiedMount,
+    rel: &str,
+    writable: bool,
+) -> Result<PathBuf, VelruError> {
+    let full = if writable {
+        resolve_under_verified_root(session, rel)?
+    } else {
+        resolve_readable_under_verified_root(session, rel)?
+    };
     let root = verified_mount.mountpoint();
     let root_meta = fs::symlink_metadata(root).map_err(|e| {
         VelruError::new(

@@ -442,5 +442,43 @@ fn real_gpgv_verifier_accepts_pinned_mint_fixture_and_rejects_tamper_or_wrong_ke
         ErrorCode::SignatureInvalid
     );
 
+    // P4-04: Clearsigned payload (Fedora *-CHECKSUM format) verification via real gpgv.
+    let clearsigned_file = dir.join("FEDORA-CHECKSUM");
+    let clearsigned_input = dir.join("fedora_checksum_plain.txt");
+    fs::write(
+        &clearsigned_input,
+        b"SHA256 (Fedora-Workstation-Live-44-1.7.x86_64.iso) = 1620295f6a00c27c3208f0c00b8ece4eab1ec69b9002152d97488bf26a426ddf\n",
+    )
+    .unwrap();
+    assert!(Command::new("gpg")
+        .args([
+            "--homedir",
+            home1.to_str().unwrap(),
+            "--batch",
+            "--yes",
+            "--clearsign",
+            "--output",
+            clearsigned_file.to_str().unwrap(),
+            clearsigned_input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let cs_bytes = fs::read(&clearsigned_file).unwrap();
+    let cs_res = verifier
+        .verify_clearsigned(&cs_bytes, &kb1, &[fpr1.as_str()])
+        .unwrap();
+    assert_eq!(cs_res.signer_fingerprint, fpr1);
+
+    let mut cs_tampered = String::from_utf8(cs_bytes).unwrap();
+    cs_tampered = cs_tampered.replace("1620295f6a", "0000000000");
+    assert_eq!(
+        verifier
+            .verify_clearsigned(cs_tampered.as_bytes(), &kb1, &[fpr1.as_str()])
+            .unwrap_err()
+            .code,
+        ErrorCode::SignatureInvalid
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

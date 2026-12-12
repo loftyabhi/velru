@@ -6,11 +6,11 @@ Velru is an open-source universal OS installer built on upstream Ventoy, a minim
 
 ## Architecture & workspace
 
-- [`crates/velru-core`](crates/velru-core): `#![forbid(unsafe_code)]`; domain models, internal disk safety preflight (`S-01`), sealed USB boot-source provenance (`S-02`), ASCII managed path guard, URL/SSRF policy, catalogue schema/compatibility checks, RFC 9110 range/resume state machine, `sha256sum.txt` + `gpgv` verification parsers, and crash-recoverable publish transactions.
-- [`crates/velru-linux`](crates/velru-linux): `/proc` + sysfs + udev block/mount probes, single-mount `/dev/mapper/VentoyPart` controller, streaming HTTPS/TLS adapter (`ureq` + `rustls`), isolated `gpgv` verification adapter, `fsync`-backed durable USB store, and read-only recovery scanner.
-- [`crates/velru-cli`](crates/velru-cli): `#![forbid(unsafe_code)]`; `velru` binary (`status`, `doctor`, `recovery status|reconcile`, `catalogue list`, `download`, `jobs list|resume|cancel`, `library list|verify`, `import-url`).
+- [`crates/velru-core`](crates/velru-core): `#![forbid(unsafe_code)]`; domain models, internal disk safety preflight (`S-01`), sealed USB boot-source provenance (`S-02`), ASCII managed path guard, URL/SSRF policy, catalogue schema/compatibility checks, RFC 9110 range/resume state machine, `sha256sum.txt` / Fedora `CHECKSUM` + `gpgv` verification parsers, crash-recoverable publish transactions, and Ventoy config / guided boot plan hand-off (`handoff`).
+- [`crates/velru-linux`](crates/velru-linux): `/proc` + sysfs + udev block/mount probes, single-mount `/dev/mapper/VentoyPart` controller, streaming HTTPS/TLS adapter (`ureq` + `rustls`), isolated `gpgv` verification adapter (detached & clearsigned), `fsync`-backed durable USB store, OS reboot adapter, and read-only recovery scanner.
+- [`crates/velru-cli`](crates/velru-cli): `#![forbid(unsafe_code)]`; `velru` binary (`status`, `doctor`, `recovery status|reconcile`, `catalogue list`, `download`, `jobs list|resume|cancel`, `library list|verify`, `import-url`, `ventoy status|sync`, `prepare`, `reboot`).
 - [`live/`](live/README.md): Debian 13 (`trixie`) `live-build` launcher ISO recipe (`velru-launcher.iso`) with normal and `toram` boot support.
-- [`catalogue/`](catalogue/keys/): Pinned public verification keys (e.g. Linux Mint signing keyring).
+- [`catalogue/`](catalogue/keys/): Pinned public verification keys (Linux Mint, Ubuntu CD Image, and Fedora 44 signing keyrings).
 
 ## Documentation
 
@@ -27,7 +27,8 @@ Velru is an open-source universal OS installer built on upstream Ventoy, a minim
 - **P1 (`P1-01`–`P1-11`):** **Passed** in disposable QEMU/OVMF/SeaBIOS VMs (strict Secure Boot positive/negative, legacy BIOS, normal/`toram` at 2–8 GiB RAM, internal SATA/NVMe zero-write safety, `/dev/mapper/VentoyPart` remount, NetworkManager HTTPS, fault recovery, Debian 13 installed-OS non-leakage). See [P1 tracker](docs/testing/P1.md) and [P1 runbook](docs/testing/P1_BOOT_RUNBOOK.md).
 - **P2 (`P2-01`–`P2-05`):** **Passed** and merged — Rust workspace locked (`1.85.0` / MSRV `1.75`), live `velru` CLI verified inside `velru-launcher.iso` Ventoy normal + `toram` QEMU VMs with byte-identical internal trap disks. See [P2 tracker](docs/testing/P2.md) and [`EXP-20261212-12`](docs/experiments/2026-12-12-p2-rust-usb-identity-safety.md).
 - **P3 (`P3-01`–`P3-06`):** **Passed** and merged — validated catalogue fixtures (Debian 13.6 + Mint 22.3 GPG-verified metadata), bounded streaming HTTPS/Range resume (`ureq` + `rustls`), pinned `gpgv` verification, crash-injected durable commit/reconciliation, and custom HTTPS import tests. See [P3 tracker](docs/testing/P3.md) and [`EXP-20261212-13`](docs/experiments/2026-12-12-p3-download-verify-commit.md).
-- **Next:** P4 installer hand-off & distro install matrix (`linuxmint`, `ubuntu`, `fedora`), P5 fault injection & physical hardware smoke, P6 privileged helper hardening, P7 Rust + Slint UI.
+- **P4 (`P4-01`–`P4-05`):** **Passed** and merged — Ventoy config adapter (`/state/recovery/ventoy.last-good.json` backup, pinned `VTOY_DEFAULT_IMAGE`, strict security policy enforcement), guided boot plans & fail-closed reboot hand-off (`prepare` / `reboot --confirm`), verified Ubuntu 24.04.4 & Fedora 44 clearsigned metadata/keyrings (`Untested` runtime install verdicts preserved per `S-12`), and live QEMU VM checks. See [P4 tracker](docs/testing/P4.md) and [`EXP-20261212-14`](docs/experiments/2026-12-12-p4-boot-handoff.md).
+- **Next:** P5 fault injection & physical hardware smoke, P6 privileged helper hardening, P7 Rust + Slint UI.
 
 To run Rust workspace checks locally:
 

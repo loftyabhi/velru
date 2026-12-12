@@ -1,4 +1,4 @@
-name: P2 live VM smoke (P2-02 to P2-05)
+name: P2/P3/P4 live VM smoke
 
 on:
   workflow_dispatch:
@@ -12,13 +12,14 @@ on:
         required: true
         default: '1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec'
   push:
-    branches: ['p2/**', 'p3/**']
+    branches: ['p2/**', 'p3/**', 'p4/**', 'main']
     paths:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
       - catalogue/**
       - crates/**
+      - live/ventoy/ventoy.json
       - tools/p2/**
       - .github/workflows/p2-vm-smoke.yml
 
@@ -84,14 +85,34 @@ jobs:
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
           sudo chown "$(id -u):$(id -g)" stick.raw
 
-          # Seed an orphaned .part artifact on the Ventoy data partition for P2-05 recovery check.
+          # Seed orphaned .part (P2-05) + verified P4 smoke image & receipt on Ventoy data partition.
           loop=$(sudo losetup --find --show --partscan "$PWD/stick.raw")
           mnt="$RUNNER_TEMP/p2/seed-mnt"
           mkdir -p "$mnt"
           sudo udevadm settle
           sudo mount -t exfat "${loop}p1" "$mnt"
-          sudo mkdir -p "$mnt/downloads"
+          sudo mkdir -p "$mnt/downloads" "$mnt/bootable/images" "$mnt/state/receipts"
           sudo truncate -s 4096 "$mnt/downloads/p2-partial.part"
+          dd if=/dev/zero bs=4096 count=16 2>/dev/null | sudo tee "$mnt/bootable/images/p4-smoke-debian.iso" >/dev/null
+          p4_sha=$(sha256sum "$mnt/bootable/images/p4-smoke-debian.iso" | awk '{print $1}')
+          p4_sz=$(stat -c '%s' "$mnt/bootable/images/p4-smoke-debian.iso")
+          cat <<EOF | sudo tee "$mnt/state/receipts/p4-smoke-debian.json" >/dev/null
+          {
+            "schema_version": 1,
+            "image_id": "p4-smoke-debian",
+            "release_id": "debian-live-13.6.0-amd64-standard",
+            "generated_name": "p4-smoke-debian.iso",
+            "size_bytes": ${p4_sz},
+            "actual_sha256": "${p4_sha}",
+            "trust_tier": "publisher_verified",
+            "verification_method": "trusted_catalogue_digest",
+            "signer_fingerprint": "DF9B9C49EAA9298432589D76DA87E80D6294BE9B",
+            "trusted_catalogue_version": 1,
+            "verified_at_unix": 1700000000,
+            "explicit_acknowledgement": false,
+            "compatibility_evidence_ids": ["EXP-20261211-02"]
+          }
+          EOF
           sudo umount "$mnt"
           sudo losetup -d "$loop"
 
@@ -129,9 +150,10 @@ jobs:
           EXPECT_USB_DISK=sdb
           EXPECT_USB_PART=sdb1
           EXPECT_ORPHAN_PART=1
+          EXPECT_P4_HANDOFF=1
           POWEROFF=1
           EOF
-            extra_flags=(--disk "sata:$PWD/sata.raw" --disk "nvme:$PWD/nvme.raw" --wait-poweroff)
+            extra_flags=(--writable-usb --disk "sata:$PWD/sata.raw" --disk "nvme:$PWD/nvme.raw" --wait-poweroff)
           else
             cat > mode.env <<EOF
           P2_CASE=toram
@@ -139,6 +161,7 @@ jobs:
           EXPECT_USB_DISK=sda
           EXPECT_USB_PART=sda1
           EXPECT_ORPHAN_PART=1
+          EXPECT_P4_HANDOFF=1
           POWEROFF=0
           EOF
             extra_flags=(--toram)
@@ -156,6 +179,18 @@ jobs:
           if [[ $CASE == normal-internal ]]; then
             sha256sum -c internal-before.sha256
             echo "::notice::P2 internal fixture disks verified byte-identical after live velru CLI run"
+            loop=$(sudo losetup --find --show --partscan "$PWD/stick.raw")
+            mnt="$RUNNER_TEMP/p2/post-mnt"
+            mkdir -p "$mnt"
+            sudo udevadm settle
+            sudo mount -t exfat -o ro "${loop}p1" "$mnt"
+            ls -la "$mnt/ventoy" "$mnt/state/recovery" "$mnt/state/boot-plans" || true
+            test -f "$mnt/state/recovery/ventoy.last-good.json"
+            test -f "$mnt/ventoy/ventoy.json"
+            grep -q '"VTOY_SECURE_BOOT_POLICY": "1"' "$mnt/ventoy/ventoy.json"
+            compgen -G "$mnt/state/boot-plans/plan-p4-smoke-debian-*.json" >/dev/null
+            sudo umount "$mnt"
+            sudo losetup -d "$loop"
           fi
       - uses: actions/upload-artifact@v4
         if: always()

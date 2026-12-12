@@ -10,6 +10,10 @@ use crate::catalogue::{
 };
 use crate::download::{plan_resume, JobRecord, JobState};
 use crate::error::{ErrorCode, VelruError};
+use crate::handoff::{
+    create_boot_plan, parse_and_validate_ventoy_json, prepare_for_reboot, sync_ventoy_config,
+    BootPlan, BootPlanMode, VentoySyncReport, VENTOY_CONFIG_REL_PATH,
+};
 use crate::library::{
     persist_job, publish_verified_image, reconcile_transactions, verify_library_image,
     CrashInjectionPoint, ReconcileOutcome,
@@ -24,15 +28,28 @@ use crate::policy::{
     DEFAULT_USB_RESERVE_BYTES, EXPECTED_DATA_MOUNTPOINT, MAX_CUSTOM_IMAGE_BYTES,
 };
 use crate::ports::{
-    DeviceProbe, DurableUsbStore, HttpDownloadPort, RecoveryStore, SignatureVerifierPort,
-    UsbMountPort,
+    DeviceProbe, DurableUsbStore, HttpDownloadPort, RebootPort, RecoveryStore,
+    SignatureVerifierPort, UsbMountPort,
 };
 use crate::verification::{
-    is_valid_sha256_hex, parse_sha256sum_txt, ImageReceipt, TrustTier, VerificationMethod,
+    is_valid_sha256_hex, parse_fedora_checksum_txt, parse_sha256sum_txt, ImageReceipt, TrustTier,
+    VerificationMethod,
 };
 
 const MAX_METADATA_BYTES: usize = 256 * 1024;
 const DEFAULT_MINT_KEYRING: &[u8] = include_bytes!("../../../catalogue/keys/linuxmint-signing.gpg");
+const DEFAULT_UBUNTU_KEYRING: &[u8] =
+    include_bytes!("../../../catalogue/keys/ubuntu-cdimage-signing.gpg");
+const DEFAULT_FEDORA_44_KEYRING: &[u8] =
+    include_bytes!("../../../catalogue/keys/fedora-44-signing.gpg");
+
+fn default_keyring_for_release(release: &ReleaseEntry) -> &'static [u8] {
+    match release.distribution.as_str() {
+        "ubuntu" => DEFAULT_UBUNTU_KEYRING,
+        "fedora" => DEFAULT_FEDORA_44_KEYRING,
+        _ => DEFAULT_MINT_KEYRING,
+    }
+}
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -273,17 +290,14 @@ pub fn download_curated_release(
 
     let mut expected_sha = release.image.sha256.clone();
     let signer_fp;
-    let method = if release.publisher_verification.method == "openpgp-checksum-file" {
+    let method = if release.publisher_verification.method == "openpgp-checksum-file"
+        || release.publisher_verification.method == "openpgp-clearsigned-checksum"
+    {
         let cs_url = release
             .publisher_verification
             .checksum_url
             .as_deref()
             .ok_or_else(|| VelruError::new(ErrorCode::SignatureInvalid, "Missing checksum_url"))?;
-        let sig_url = release
-            .publisher_verification
-            .signature_url
-            .as_deref()
-            .ok_or_else(|| VelruError::new(ErrorCode::SignatureInvalid, "Missing signature_url"))?;
         let pin = release
             .publisher_verification
             .key_fingerprint
@@ -298,16 +312,38 @@ pub fn download_curated_release(
             UrlPolicy::StrictPublicHttps
         };
         let cs_bytes = http.fetch_bounded_bytes(cs_url, &meta_policy, MAX_METADATA_BYTES)?;
-        let sig_bytes = http.fetch_bounded_bytes(sig_url, &meta_policy, MAX_METADATA_BYTES)?;
-        let keyring = keyring_override.unwrap_or(DEFAULT_MINT_KEYRING);
-        let gpg_out = verifier.verify_detached(&cs_bytes, &sig_bytes, keyring, &[pin])?;
-        let cs_text = std::str::from_utf8(&cs_bytes).map_err(|_| {
-            VelruError::new(
-                ErrorCode::SignatureInvalid,
-                "Checksum file is not valid UTF-8",
-            )
-        })?;
-        let parsed_sha = parse_sha256sum_txt(cs_text, &release.image.filename)?;
+        let keyring = keyring_override.unwrap_or_else(|| default_keyring_for_release(&release));
+        let (gpg_out, parsed_sha) = if release.publisher_verification.method
+            == "openpgp-checksum-file"
+        {
+            let sig_url = release
+                .publisher_verification
+                .signature_url
+                .as_deref()
+                .ok_or_else(|| {
+                    VelruError::new(ErrorCode::SignatureInvalid, "Missing signature_url")
+                })?;
+            let sig_bytes = http.fetch_bounded_bytes(sig_url, &meta_policy, MAX_METADATA_BYTES)?;
+            let gpg_out = verifier.verify_detached(&cs_bytes, &sig_bytes, keyring, &[pin])?;
+            let cs_text = std::str::from_utf8(&cs_bytes).map_err(|_| {
+                VelruError::new(
+                    ErrorCode::SignatureInvalid,
+                    "Checksum file is not valid UTF-8",
+                )
+            })?;
+            let sha = parse_sha256sum_txt(cs_text, &release.image.filename)?;
+            (gpg_out, sha)
+        } else {
+            let gpg_out = verifier.verify_clearsigned(&cs_bytes, keyring, &[pin])?;
+            let cs_text = std::str::from_utf8(&cs_bytes).map_err(|_| {
+                VelruError::new(
+                    ErrorCode::SignatureInvalid,
+                    "Clearsigned checksum file is not valid UTF-8",
+                )
+            })?;
+            let sha = parse_fedora_checksum_txt(cs_text, &release.image.filename)?;
+            (gpg_out, sha)
+        };
         if let Some(cat_sha) = &expected_sha {
             if !cat_sha.eq_ignore_ascii_case(&parsed_sha) {
                 return Err(VelruError::new(
@@ -701,4 +737,68 @@ pub fn reconcile_usb_state(
 ) -> Result<ReconcileOutcome, VelruError> {
     let (session, mount) = ensure_verified_usb_mount(probe, mounter, mount_if_unmounted, true)?;
     reconcile_transactions(store, &session, &mount, now_unix_secs())
+}
+
+/// Read and strictly validate `/ventoy/ventoy.json` on the verified USB (`velru ventoy status`).
+pub fn inspect_ventoy_status(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+) -> Result<serde_json::Map<String, serde_json::Value>, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, false)?;
+    let raw = store.read_bounded_file(&session, &mount, VENTOY_CONFIG_REL_PATH, 64 * 1024)?;
+    parse_and_validate_ventoy_json(&raw)
+}
+
+/// Synchronize `/ventoy/ventoy.json` with backup and security invariants (`velru ventoy sync`).
+pub fn sync_ventoy_config_cmd(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    mode: BootPlanMode,
+    default_iso_menu_path: Option<&str>,
+) -> Result<VentoySyncReport, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    sync_ventoy_config(store, &session, &mount, mode, default_iso_menu_path)
+}
+
+/// Re-verify image + USB + firmware rules and persist a guided [`BootPlan`] (`velru prepare <image-id>`).
+pub fn prepare_boot_plan(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    image_id: &str,
+    mode: BootPlanMode,
+) -> Result<BootPlan, VelruError> {
+    let inv = probe.inventory()?;
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    create_boot_plan(
+        store,
+        &session,
+        &mount,
+        image_id,
+        inv.firmware,
+        inv.secure_boot,
+        mode,
+        now_unix_secs(),
+    )
+}
+
+/// Re-validate USB identity, transactions, SHA-256, and Ventoy config, then unmount USB and trigger reboot (`velru reboot <plan-id> --confirm`).
+pub fn execute_reboot_plan(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    rebooter: &dyn RebootPort,
+    plan_id: &str,
+    confirm: bool,
+    dry_run: bool,
+) -> Result<BootPlan, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, !dry_run)?;
+    let plan = prepare_for_reboot(store, &session, &mount, plan_id, confirm, dry_run)?;
+    if !dry_run {
+        mounter.unmount_data_partition(mount.mountpoint())?;
+        rebooter.trigger_reboot()?;
+    }
+    Ok(plan)
 }
