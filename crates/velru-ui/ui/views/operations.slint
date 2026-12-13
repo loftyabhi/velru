@@ -499,4 +499,31 @@ export component SettingsView inherits VerticalLayout {
             }
         }
     }
+    PanelCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 9px;
+            Text { text: "Anonymous reporting · Off by default"; color: Theme.ink; font-size: 17px; font-weight: 700; }
+            Text {
+                text: AppData.reporting-available ? "Preview a single report. Only Send once contacts velru-telemetry.pdfworker.workers.dev. Cloudflare processes your IP. Velru stores a hash of the random ID for up to 30 days and publishes monthly counts of 20 or more. Sending cannot be undone." : "Reporting requires a verified live USB. No report will be sent.";
+                wrap: word-wrap; color: Theme.muted; font-size: 13px;
+            }
+            if AppData.reporting-available && AppData.report-preview == "": HorizontalLayout {
+                alignment: start;
+                spacing: 10px;
+                VelruButton { label: "Preview session"; clicked => { AppLogic.preview-report(false); } }
+                VelruButton { label: "Preview new verified download"; clicked => { AppLogic.preview-report(true); } }
+            }
+            if AppData.report-preview != "": VerticalLayout {
+                spacing: 8px;
+                Text { text: AppData.report-preview; color: Theme.ink; wrap: word-wrap; font-size: 13px; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    VelruButton { label: "Discard"; clicked => { AppLogic.withdraw-report(); } }
+                    VelruButton { label: "Send once"; clicked => { AppLogic.send-report(); } }
+                }
+            }
+        }
+    }
 }

@@ -33,6 +33,8 @@ export struct LibraryItem {
 }
 
 export global AppData {
+    in-out property <string> report-preview: "";
+    in-out property <bool> reporting-available: false;
     // Active route: setup | catalogue | library | verification | handoff | diagnostics | network | terminal | settings | import | recovery
     in-out property <string> page: "setup";
     in-out property <int> setup-step: 0;
@@ -143,6 +145,9 @@ export global AppData {
 }
 
 export global AppLogic {
+    callback preview-report(bool);
+    callback withdraw-report();
+    callback send-report();
     callback toggle-theme();
     callback navigate(string);
     callback setup-next();

@@ -13,6 +13,7 @@ use velru_core::policy::{validate_url, UrlPolicy};
 use velru_core::verification::{is_valid_sha256_hex, ImageReceipt, TrustTier};
 
 use crate::backend::{SystemSnapshot, VelruBackend};
+use crate::reports::Reports;
 use crate::{AppData, AppLogic, AppWindow, LibraryItem, OsCardItem};
 
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +63,7 @@ struct SavedLibraryEntry {
 }
 
 struct ControllerState {
+    reports: Reports,
     backend: Rc<dyn VelruBackend>,
     snapshot: SystemSnapshot,
     page: String,
@@ -97,6 +99,7 @@ impl AppController {
         let default_selected = pick_default_selected(&snapshot.catalogue, "Smart");
 
         let state = Rc::new(RefCell::new(ControllerState {
+            reports: Reports::new(),
             backend,
             snapshot,
             page: "setup".to_string(),
@@ -138,6 +141,55 @@ impl AppController {
 
     fn bind_callbacks(&self, window: &AppWindow) {
         let logic = window.global::<AppLogic>();
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_preview_report(move |download| {
+                let mut s = st.borrow_mut();
+                if s.page == "settings" && Reports::live(&s.snapshot) {
+                    s.reports.preview(download);
+                    s.toast = if s.reports.body().is_empty() {
+                        "No new report is available. Nothing sent.".into()
+                    } else {
+                        String::new()
+                    };
+                }
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_withdraw_report(move || {
+                let mut s = st.borrow_mut();
+                s.reports.withdraw();
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_send_report(move || {
+                let mut s = st.borrow_mut();
+                let sent = s.page == "settings"
+                    && s.network != "Offline"
+                    && Reports::live(&s.snapshot)
+                    && s.reports.send_once();
+                s.reports.withdraw();
+                s.toast = if sent {
+                    "One report requested. Delivery is best effort. Sharing is off.".into()
+                } else {
+                    "Report skipped. Sharing is off.".into()
+                };
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
 
         {
             let st = Rc::clone(&self.state);
@@ -156,6 +208,7 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_navigate(move |target| {
                 let mut s = st.borrow_mut();
+                s.reports.withdraw();
                 s.page = target.to_string();
                 s.toast.clear();
                 if let Some(ui) = weak.upgrade() {
@@ -413,6 +466,7 @@ impl AppController {
                 match s.backend.reconcile_usb() {
                     Ok(outcome) => {
                         if let Ok(snap) = s.backend.snapshot() {
+                            s.reports.refresh(&snap);
                             s.snapshot = snap;
                         }
                         s.toast = format!(
@@ -597,6 +651,7 @@ impl AppController {
                 let mut s = st.borrow_mut();
                 match s.backend.snapshot() {
                     Ok(snap) => {
+                        s.reports.refresh(&snap);
                         s.snapshot = snap;
                         s.toast = "Diagnostics refreshed from live host probes.".to_string();
                     }
@@ -1270,6 +1325,8 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
     ui.set_dark_mode(s.dark_mode);
     let data = ui.global::<AppData>();
 
+    data.set_report_preview(s.reports.body().into());
+    data.set_reporting_available(Reports::live(&s.snapshot));
     data.set_page(s.page.clone().into());
     data.set_setup_step(s.setup_step);
     data.set_mode(s.mode.clone().into());

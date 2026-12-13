@@ -358,3 +358,45 @@ fn handoff_blocks_untrusted_image_under_secure_boot_and_scenario_flows_work() {
     logic.invoke_trigger_scenario("return".into());
     assert_eq!(data.get_fault_kind().as_str(), "return");
 }
+
+#[test]
+fn sharing_is_explicit_live_only_and_never_counts_preview_downloads() {
+    init_testing();
+    let window = AppWindow::new().unwrap();
+    let _controller = AppController::attach(&window, Rc::new(StubBackend::host_preview())).unwrap();
+    let data = window.global::<AppData>();
+    let logic = window.global::<AppLogic>();
+    logic.invoke_navigate("settings".into());
+    assert!(!data.get_reporting_available());
+    logic.invoke_preview_report(false);
+    assert!(data.get_report_preview().is_empty());
+
+    let live = AppWindow::new().unwrap();
+    let _live_controller = AppController::attach(
+        &live,
+        Rc::new(StubBackend::live_usb(
+            CatalogueFreshness::EmbeddedBaseline,
+            20_000_000_000,
+        )),
+    )
+    .unwrap();
+    let data = live.global::<AppData>();
+    let logic = live.global::<AppLogic>();
+    logic.invoke_navigate("settings".into());
+    assert!(data.get_reporting_available());
+    assert!(data.get_report_preview().is_empty());
+    logic.invoke_preview_report(true);
+    assert!(data.get_report_preview().is_empty());
+    if !std::path::Path::new("/tmp/velru-session-reported").exists() {
+        logic.invoke_preview_report(false);
+        let body: serde_json::Value =
+            serde_json::from_str(data.get_report_preview().as_str()).unwrap();
+        assert_eq!(body["kind"], "session");
+        assert_eq!(body.as_object().unwrap().len(), 3);
+        logic.invoke_withdraw_report();
+        assert!(data.get_report_preview().is_empty());
+        logic.invoke_preview_report(false);
+        logic.invoke_navigate("catalogue".into());
+        assert!(data.get_report_preview().is_empty());
+    }
+}
