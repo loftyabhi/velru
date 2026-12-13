@@ -37,10 +37,42 @@ class Snapshot(unittest.TestCase):
             self.assertIn("Unavailable", html)
             self.assertIn("48 hours", html)
             self.assertIn("Debian Live", html)
+            self.assertIn("No public GitHub Release tagged yet", html)
+            self.assertIn('data-key="windows"', html)
             self.assertNotIn("<!--", html)
             with self.assertRaises(TimeoutError):
                 build(out, fail, "test")
             self.assertEqual((out / "stats.json").read_bytes(), previous)
+
+    def test_published_release_assets_render_direct_downloads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            release = dict(
+                tag_name="v0.2.0",
+                html_url="https://github.com/loftyabhi/velru/releases/tag/v0.2.0",
+                draft=False,
+                prerelease=False,
+                assets=[
+                    dict(id=1, state="uploaded", name="velru-flasher_0.2.0_amd64.deb",
+                         download_count=10, size=5_242_880,
+                         browser_download_url="https://example.invalid/velru.deb"),
+                    dict(id=2, state="uploaded", name="velru-flasher-0.2.0-x86_64-AppDir.tar.gz",
+                         download_count=5, size=6_291_456,
+                         browser_download_url="https://example.invalid/velru-appdir.tar.gz"),
+                    dict(id=3, state="uploaded", name="velru-flasher-0.2.0-windows-x86_64.zip",
+                         download_count=8, size=7_340_032,
+                         browser_download_url="https://example.invalid/velru-win.zip"),
+                    dict(id=4, state="uploaded", name="velru-launcher-0.2.0-amd64.iso",
+                         download_count=4, size=500_000_000,
+                         browser_download_url="https://example.invalid/velru.iso"),
+                ],
+            )
+            build(out, lambda *_: [release], None)
+            html = (out / "index.html").read_text()
+            self.assertIn("https://example.invalid/velru.deb", html)
+            self.assertIn("https://example.invalid/velru-win.zip", html)
+            self.assertIn("https://example.invalid/velru.iso", html)
+            self.assertIn("Published release v0.2.0", html)
 
 
 def fail(*_):

@@ -13,7 +13,7 @@
 <body>
 <header>
   <a class="brand" href="./" aria-label="Velru home"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5h5l4 9 4-9h5l-9 15z"/></svg>velru</a>
-  <nav aria-label="Main"><a href="#support">Compatibility</a><a href="#stats">Stats</a><a href="#privacy">Privacy</a><a class="repo" href="https://github.com/loftyabhi/velru">GitHub ↗</a></nav>
+  <nav aria-label="Main"><a href="#download">Download</a><a href="#support">Compatibility</a><a href="#stats">Stats</a><a href="#privacy">Privacy</a><a class="repo" href="https://github.com/loftyabhi/velru">GitHub ↗</a></nav>
 </header>
 <main>
   <section class="hero">
@@ -21,28 +21,35 @@
       <div class="label"><i></i> Developer preview</div>
       <h1>One USB.<br>Every <em>supported</em> OS.</h1>
       <p>Boot Velru, choose an operating system and save its verified image to the same drive. Keep it for the next PC or switch to another installer.</p>
-      <div class="links"><a class="cta" href="https://github.com/loftyabhi/velru/blob/main/docs/USER_GUIDE.md">Read the guide <span>→</span></a><a href="#support">See compatibility ↓</a></div>
-      <small>Experimental software. <a href="https://github.com/loftyabhi/velru/releases">Check release availability ↗</a></small>
+      <div class="links"><a class="cta" href="#download">Download flasher <span>→</span></a><a href="https://github.com/loftyabhi/velru/blob/main/docs/USER_GUIDE.md">Read the guide ↗</a><a href="#support">See compatibility ↓</a></div>
+      <small>Experimental preview. Binaries are built in CI; no public release is tagged yet.</small>
     </div>
     <img src="drive.svg" width="580" height="500" alt="Illustration of a teal Velru USB drive">
   </section>
   <ol>
-    <li><b>01</b><h2>Prepare once</h2>Use a spare USB drive. Back it up first. Preparing it erases its contents.</li>
-    <li><b>02</b><h2>Download &amp; verify</h2>Boot the Debian Live launcher and fetch the selected image over HTTPS. Velru checks its digest.</li>
+    <li><b>01</b><h2>Prepare once</h2>Needs one working Linux or Windows PC and a spare 4 GB+ USB drive. Preparing erases the drive cleanly.</li>
+    <li><b>02</b><h2>Download &amp; verify</h2>Boot the Debian Live launcher and fetch the selected image over HTTPS. Velru checks its digest and signature.</li>
     <li><b>03</b><h2>Boot the installer</h2>Restart through Ventoy. The OS installer handles disk selection and installation.</li>
   </ol>
+  <section id="download">
+    <div class="label">01 / One-click USB creator</div>
+    <h2>Choose your installer</h2>
+    <p>Requirements: a working <code>x86_64</code> Linux or Windows PC to create the USB once, one spare <code>&gt;= 4 GB</code> drive (plus space for your ISOs), and an <code>x86_64</code> target PC. Velru pre-selects a match for this browser when possible, and lets you switch format anytime.</p>
+    <!-- download -->
+  </section>
   <section id="support">
-    <div class="label">01 / Test matrix</div>
+    <div class="label">02 / Test matrix &amp; limits</div>
     <h2>What can I boot?</h2>
-    <p>Results cover specific x86-64 images in virtual machines. Physical hardware testing is still pending. A catalogue listing alone doesn’t establish support.</p>
+    <p>Results cover specific x86-64 images in virtual machines. QEMU/OVMF Secure Boot tests used pre-enrolled/Ventoy keys; real PCs may need first-time <code>MokManager</code> enrollment. Physical hardware testing is still pending, so Mint, Ubuntu and Fedora remain marked unvalidated.</p>
     <div class="scroll" tabindex="0" role="region" aria-label="Boot test results"><table>
       <thead><tr><th scope="col">OS image</th><th scope="col">UEFI</th><th scope="col">Legacy BIOS</th><th scope="col">Strict Secure Boot</th></tr></thead>
       <tbody><!-- matrix --></tbody>
     </table></div>
+    <p class="limits"><strong>Known limitations:</strong> Physical motherboard matrix still pending; Windows flasher binary compiles in CI but awaits Windows VM runtime testing; Wi-Fi hardware support depends on the Debian 13 live kernel; installing Windows as a target OS is not supported yet.</p>
     <a href="https://github.com/loftyabhi/velru/tree/main/docs/experiments">Review the test evidence ↗</a>
   </section>
   <section id="stats">
-    <div class="label">02 / Project data</div>
+    <div class="label">03 / Project data</div>
     <h2>Velru in numbers</h2>
     <div id="metrics"><!-- metrics --></div>
     <p>Release downloads count listed Velru installer assets on GitHub. Sessions and image downloads are approximate opt-in reports for the previous UTC calendar month. They don’t measure unique people or successful installations.</p>
@@ -50,14 +57,14 @@
     <noscript>Check the snapshot date. Data older than 48 hours is stale.</noscript>
   </section>
   <section id="privacy">
-    <div class="label">03 / Privacy</div>
+    <div class="label">04 / Privacy</div>
     <h2>You choose what to share.</h2>
-    <p>Telemetry is off by default. This website loads static files from GitHub Pages without visitor analytics, external fonts or tracking cookies. No browser requests go to the collector.</p>
+    <p>Telemetry is off by default. This website loads static files from GitHub Pages without visitor analytics, external fonts or tracking cookies. Platform detection for the download button stays purely local in your browser. No browser requests go to the collector.</p>
     <details><summary>What can the launcher send?</summary>
-      <p>In launcher Settings, preview one report, then choose Discard or Send once. A report contains a schema version, an event type (session or verified image download) and a fresh random event ID. No persistent identifiers, hardware details, OS choices, file paths, credentials, terminal text or logs are included. You can decline without losing functionality.</p>
+      <p>In launcher Settings, preview one report, then choose Discard or Send once. Automated Rust UI tests verify no event leaves the launcher implicitly or counts simulated previews. A report contains a schema version, an event type (session or verified image download) and a fresh random event ID. No persistent identifiers, hardware details, OS choices, file paths, credentials, terminal text or logs are included. You can decline without losing functionality.</p>
       <p>Cloudflare handles connection details including IP addresses. Velru keeps a hash of each event ID and the UTC day in private D1 storage for deduplication, with cleanup scheduled within 30 days. Counts are stored separately for up to four months. Cloudflare D1 recovery copies can remain available for up to seven additional days. Published monthly totals may remain public indefinitely. Counts below 20 are withheld.</p>
       <p>Leaving Settings discards any unsent preview. An in-flight request may finish. There is no account or device ID to identify previous reports for removal. GitHub and Cloudflare process requests under their own policies.</p>
-      <a href="https://github.com/loftyabhi/velru/tree/main/telemetry">Inspect the collector ↗</a>
+      <div class="links"><a href="https://github.com/loftyabhi/velru/tree/main/telemetry">Inspect the collector ↗</a><a href="https://github.com/loftyabhi/velru/blob/main/crates/velru-ui/tests/ui_flows.rs">Inspect telemetry-off tests ↗</a></div>
     </details>
   </section>
 </main>

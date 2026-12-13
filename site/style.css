@@ -44,11 +44,27 @@ dt{font-size:14px;color:var(--muted)}
 dd{margin:0;font-weight:650;font-size:clamp(22px,2.4vw,34px);letter-spacing:-.04em}
 summary{cursor:pointer;color:var(--green);font-weight:650}
 footer strong{font-size:21px;margin-right:auto}
+code{font:500 13px/1.4 ui-monospace,monospace;background:#e4f1eb;color:var(--ink);padding:2px 6px;border-radius:5px}
+.dl-box{margin-top:24px;border:1px solid var(--line);border-radius:14px;padding:24px;background:white}
+.dl-head{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;flex-wrap:wrap;padding-bottom:20px;border-bottom:1px solid var(--line)}
+.dl-detect{display:inline-flex;align-items:center;gap:8px;font:600 12px/1.4 ui-monospace,monospace;text-transform:uppercase;letter-spacing:.08em;color:var(--green);background:#e4f1eb;padding:5px 10px;border-radius:6px}
+.dl-head h3{margin:10px 0 6px;font-size:24px;letter-spacing:-.03em}
+.dl-meta{font-size:14px;color:var(--muted);margin:0}
+.dl-verify{margin-top:10px;font-size:13px;color:var(--muted)}
+.dl-tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:20px}
+.dl-opt{display:flex;flex-direction:column;align-items:flex-start;gap:4px;text-align:left;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--paper);color:var(--ink);cursor:pointer;font:inherit;text-decoration:none}
+.dl-opt:hover{border-color:var(--green)}
+.dl-opt[aria-pressed="true"]{border:2px solid var(--green);background:#e4f1eb}
+.dl-opt strong{font-size:15px}
+.dl-opt span{font-size:13px;color:var(--muted);font-weight:500}
+.dl-foot{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-top:16px;font-size:13px;color:var(--muted)}
+.limits{font-size:14px;margin:0 0 14px}
 @media(max-width:850px){
 .hero{grid-template-columns:1fr;padding:42px 0 24px}
 img{width:100%;max-width:430px;margin:auto}
 ol{grid-template-columns:1fr;gap:24px}
 dl{grid-template-columns:1fr 1fr}
+.dl-tabs{grid-template-columns:1fr 1fr}
 nav,footer{gap:14px}
 }
 @media(max-width:575px){
@@ -61,5 +77,6 @@ h1{font-size:clamp(41px,11vw,58px)}
 section{padding:38px 0}
 dl{gap:18px 8px}
 dt{font-size:12px}
+.dl-tabs{grid-template-columns:1fr}
 footer{flex-wrap:wrap}
 }
