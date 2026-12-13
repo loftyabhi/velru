@@ -9,7 +9,7 @@
 
 ## Option A — One-Click USB Setup (`velru-flasher`)
 
-Choose the x86_64 Linux package or Windows ZIP on the project download page. A **CI preview** button opens build artifacts until a public release exists. Verify the downloaded package against the signed `SHA256SUMS` before running it. Use a trusted public keyring and verify the signing fingerprint independently. The examples use version 0.2.0.
+Choose the x86_64 Linux package or Windows ZIP on the project download page. The download button saves the selected package directly. Unsigned previews include SHA-256 checksums for checking file integrity and require a local Velru launcher ISO. For a signed release, verify the downloaded package against the signed `SHA256SUMS` before running it. Use a trusted public keyring and verify the signing fingerprint independently. The examples use version 0.2.0.
 
 ### Linux (`.deb` on Ubuntu / Debian / Mint, or portable AppDir)
 ```bash

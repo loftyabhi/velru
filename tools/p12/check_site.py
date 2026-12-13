@@ -1,13 +1,35 @@
 """Confirm deployed Pages assets and the public aggregate without submitting any events."""
 import datetime as dt
 import time
+import os
+import hashlib
 from urllib.request import Request, urlopen
-from build import AGENT, aggregate, fetch
+from build import ASSET, AGENT, aggregate, fetch
 
 site = "https://loftyabhi.github.io/velru/"
 
 
+def check_downloads(sha):
+    prefix = f"downloads/{sha}/"
+    with urlopen(site, timeout=15) as response:
+        html = response.read().decode()
+    with urlopen(site + prefix + "SHA256SUMS", timeout=15) as response:
+        rows = response.read(4096).decode().splitlines()
+    if len(rows) != 3 or f'href="{prefix}SHA256SUMS"' not in html:
+        raise ValueError("missing package checksums")
+    for row in rows:
+        digest, name = row.split("  ", 1)
+        if not ASSET.fullmatch(name) or f'data-url="{prefix}{name}"' not in html:
+            raise ValueError("invalid download link")
+        with urlopen(site + prefix + name, timeout=40) as response:
+            if response.status != 200 or hashlib.file_digest(response, "sha256").hexdigest() != digest:
+                raise ValueError(f"invalid public download {name}")
+        print(f"Verified anonymous download {name} {digest}")
+
+
 def check():
+    if os.getenv("PREVIEW_SHA"):
+        check_downloads(os.environ["PREVIEW_SHA"])
     now = dt.datetime.now(dt.timezone.utc)
     data = fetch(site + "stats.json", 2048)
     if data["schema_version"] != 1:

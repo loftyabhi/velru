@@ -1,6 +1,8 @@
 """Generate the entire public snapshot before replacing any published files."""
 import datetime as dt
 import json
+import hashlib
+import os
 import re
 import shutil
 import urllib.request
@@ -84,27 +86,42 @@ def downloads(read):
     return count_downloads(published_releases(read))
 
 
-def preview_links(read):
-    """Link to successful main builds only. Never offer pull request artifacts."""
-    api = "https://api.github.com/repos/loftyabhi/velru/actions"
-    query = f"{api}/workflows/p8-release.yml/runs?branch=main&status=success&per_page=10"
-    links = {}
-    runs = read(query, 2_000_000)["workflow_runs"]
-    for run in runs:
-        if run["event"] not in ("push", "workflow_dispatch"):
-            continue
-        run_id = count(run["id"], 1)
-        artifacts = read(f"{api}/runs/{run_id}/artifacts", 500_000)["artifacts"]
-        for item in artifacts:
-            if not item["expired"]:
-                links.setdefault(item["name"], f"https://github.com/loftyabhi/velru/actions/runs/{run_id}#artifacts")
-        if len(links) >= 3:
-            break
-    return links
+def stage_preview(source, out, sha):
+    """Expose only the three USB creator packages from one trusted build."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("invalid preview commit")
+    packages = []
+    for folder, platform in [("linux", "linux"), ("windows", "windows")]:
+        root = source / folder
+        if (root / f"velru-{platform}.commit").read_text().strip() != sha:
+            raise ValueError("preview commit mismatch")
+        for package in root.iterdir():
+            if ASSET.fullmatch(package.name):
+                if package.is_symlink() or not package.is_file() or not package.stat().st_size:
+                    raise ValueError("invalid package")
+                packages.append(package)
+    for *_, pattern in INSTALLER_SPECS[:3]:
+        if sum(bool(pattern.fullmatch(p.name)) for p in packages) != 1:
+            raise ValueError("missing or duplicate preview package")
+    directory = Path("downloads") / sha
+    dest = out / directory
+    dest.mkdir(parents=True, exist_ok=True)
+    checks = []
+    assets = []
+    for package in sorted(packages):
+        target = dest / package.name
+        shutil.copyfile(package, target)
+        checks.append(f"{hashlib.sha256(target.read_bytes()).hexdigest()}  {target.name}\n")
+        assets.append(dict(name=target.name, state="uploaded", size=target.stat().st_size,
+                           browser_download_url=str(directory / target.name)))
+    (dest / "SHA256SUMS").write_text("".join(checks))
+    assets.append(dict(name="SHA256SUMS", state="uploaded",
+                       browser_download_url=str(directory / "SHA256SUMS")))
+    return dict(tag_name=f"Unsigned preview · {sha[:7]}", assets=assets)
 
 
-def render_download(releases, previews=None):
-    latest = releases[0] if releases else {}
+def render_download(releases, preview=None):
+    latest = releases[0] if releases else preview or {}
     assets = [a for a in latest.get("assets", []) if a.get("state") == "uploaded"]
     tag = latest.get("tag_name", "")
     checks = "".join(
@@ -122,20 +139,6 @@ def render_download(releases, previews=None):
             url = match["browser_download_url"]
             meta = f"{tag} · {size:.1f} MiB"
             cta = f"Download {subtitle} ↓"
-        elif not latest:
-            artifact = {"windows": "velru-windows-provisioner", "iso": "velru-p8-launcher"}.get(
-                key, "velru-linux-packages")
-            url = (previews or {}).get(artifact)
-            if not url:
-                continue
-            meta = "Developer preview"
-            cta = "View build on GitHub ↗"
-            note = f"Sign in to GitHub and download {artifact} under Artifacts."
-            if key == "linux-deb":
-                note += " Extract the ZIP and install the .deb package."
-            elif key == "linux-portable":
-                note += " Extract the ZIP and unpack the portable archive."
-            verify = ""
         else:
             continue
         options.append(dict(key=key, title=title, subtitle=subtitle, note=note, verify=verify,
@@ -156,11 +159,14 @@ def render_download(releases, previews=None):
             f'<button type="button" class="dl-opt" data-dl-opt aria-pressed="{str(opt is first).lower()}" {attrs}>'
             f'<strong>{escape(opt["title"])}</strong><span>{escape(opt["subtitle"])}</span></button>'
         )
+    links = (f'<a href="{RELEASES_URL}">Release notes ↗</a>' if releases else "")
+    warning = ("" if releases else
+               '<p>Creating a USB with this preview requires a local Velru launcher ISO and its SHA-256 checksum.</p>')
     verification = (
         f'<details><summary>Verify your download</summary><code data-dl-verify>{escape(first["verify"])}</code>'
-        f'<div class="links">{checks}<a href="{RELEASES_URL}">Release notes ↗</a></div></details>'
-        if latest else '<p>Preview builds require a local launcher ISO and its SHA-256 checksum.</p>'
+        f'<div class="links">{checks}{links}</div></details>{warning}'
     )
+    fallback = "".join(f'<a href="{escape(o["url"])}">{escape(o["title"])}</a> ' for o in options)
     return (
         '<div class="dl-box" data-dl-box>'
         f'<div class="dl-tabs" role="group" aria-label="Package format">{"".join(cards)}</div>'
@@ -168,9 +174,9 @@ def render_download(releases, previews=None):
         f'<span class="dl-detect" data-dl-meta>{escape(first["meta"])}</span>'
         f'<h3 data-dl-title>{escape(first["title"])}</h3>'
         f'<p class="dl-meta" data-dl-note>{escape(first["note"])}</p></div>'
-        f'<a class="cta" data-dl-cta href="{escape(first["url"])}">{escape(first["cta"])}</a></div>'
+        f'<a class="cta" data-dl-cta download href="{escape(first["url"])}">{escape(first["cta"])}</a></div>'
         f'<div class="dl-foot">{verification}</div>'
-        f'<noscript><a href="{RELEASES_URL if latest else CI_BUILDS_URL}">All packages on GitHub</a></noscript></div>'
+        f'<noscript>{fallback}</noscript></div>'
     )
 
 
@@ -187,7 +193,7 @@ def aggregate(data, today):
     return data
 
 
-def build(out, read=fetch, endpoint=STATS):
+def build(out, read=fetch, endpoint=STATS, preview_sha=None, source=Path("build/preview")):
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     stamp = now.isoformat()
     try:
@@ -220,13 +226,8 @@ def build(out, read=fetch, endpoint=STATS):
         if value is not None:
             metrics.append((label, value))
     html = Path("site/index.html").read_text().replace("<!-- matrix -->", "".join(rows))
-    previews = {}
-    if not release_items:
-        try:
-            previews = preview_links(read)
-        except (OSError, ValueError, TypeError, KeyError):
-            pass  # Source downloads remain available during an Actions API outage.
-    html = html.replace("<!-- download -->", render_download(release_items, previews))
+    preview = stage_preview(source, out, preview_sha) if preview_sha and not release_items else None
+    html = html.replace("<!-- download -->", render_download(release_items, preview))
     cards = "".join(f"<div><dt>{label}</dt><dd>{value}</dd></div>" for label, value in metrics)
     html = html.replace("<!-- metrics -->", f"<dl>{cards}</dl>")
     window = f' · Reporting month {monthly["start"][:7]} UTC' if monthly else ""
@@ -240,4 +241,4 @@ def build(out, read=fetch, endpoint=STATS):
 
 
 if __name__ == "__main__":
-    build(Path("build/pages"))
+    build(Path("build/pages"), preview_sha=os.getenv("PREVIEW_SHA"))

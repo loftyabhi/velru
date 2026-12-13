@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from build import aggregate, build, downloads, preview_links, render_download
+from build import aggregate, build, downloads
 
 
 class Snapshot(unittest.TestCase):
@@ -90,20 +90,34 @@ class Snapshot(unittest.TestCase):
             self.assertIn("Download source ZIP", (out / "index.html").read_text())
             self.assertIsNone(json.loads((out / "stats.json").read_text())["previous_month"])
 
-    def test_only_current_main_previews(self):
-        def read(url, _):
-            if "workflow_runs" in url or "workflows/" in url:
-                self.assertIn("branch=main&status=success", url)
-                return {"workflow_runs": [dict(event="pull_request", id=9), dict(event="push", id=10)]}
-            self.assertIn("/runs/10/", url)
-            return {"artifacts": [dict(name="velru-windows-provisioner", expired=False),
-                                  dict(name="velru-linux-packages", expired=True)]}
-
-        html = render_download([], preview_links(read))
-        self.assertIn('data-key="windows"', html)
-        self.assertNotIn('data-key="linux-deb"', html)
-        self.assertIn("runs/10#artifacts", html)
-        self.assertNotIn("SHA256SUMS", html)
+    def test_public_preview(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            out = source / "site"
+            sha = "a" * 40
+            for platform in ("linux", "windows"):
+                root = source / platform
+                root.mkdir()
+                (root / f"velru-{platform}.commit").write_text(sha + "\n")
+            files = ["linux/velru-flasher_0.2.0_amd64.deb",
+                     "linux/velru-flasher-0.2.0-x86_64-AppDir.tar.gz",
+                     "windows/velru-flasher-0.2.0-windows-x86_64.zip"]
+            for path in files + ["windows/velru-flasher.exe"]:
+                (source / path).write_bytes(b"test")
+            build(out, lambda *_: [], None, sha, source)
+            html = (out / "index.html").read_text()
+            self.assertNotIn("actions/runs", html)
+            self.assertIn("Unsigned preview", html)
+            for path in files:
+                url = f"downloads/{sha}/{Path(path).name}"
+                self.assertIn(f'data-url="{url}"', html)
+                self.assertEqual((out / url).read_bytes(), b"test")
+            self.assertEqual(len(list((out / "downloads" / sha).iterdir())), 4)
+            (source / files[0]).unlink()
+            with self.assertRaises(ValueError):
+                build(out, lambda *_: [], None, sha, source)
+            with self.assertRaises(ValueError):
+                build(out, lambda *_: [], None, "b" * 40, source)
 
 
 def fail(*_):

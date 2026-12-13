@@ -20,11 +20,14 @@ concurrency:
 
 jobs:
   build:
+    outputs:
+      preview: ${{ steps.preview.outputs.sha }}
     if: github.ref == 'refs/heads/main' || github.event_name == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,7 +40,36 @@ jobs:
       - run: python3 -m unittest discover -s tools/p12
       - run: python3 tools/p12/smoke.py
         continue-on-error: true
+      - name: Select a successful USB creator build from main
+        id: preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases=$(python3 -c 'from tools.p12.build import published_releases, fetch; print(len(published_releases(fetch)))')
+          if [ "$releases" = 0 ]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/p8-release.yml/runs?branch=main&status=success&per_page=30" > "$RUNNER_TEMP/runs.json"
+            jq -er --arg repo "$GITHUB_REPOSITORY" '
+              first(.workflow_runs[] | select(.head_repository.full_name == $repo and .head_branch == "main"
+                and (.event == "push" or .event == "workflow_dispatch") and .conclusion == "success"))
+              | "run=\(.id)\nsha=\(.head_sha)"' "$RUNNER_TEMP/runs.json" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/cache@v4
+        if: steps.preview.outputs.run
+        id: packages
+        with:
+          path: build/preview
+          key: velru-preview-${{ steps.preview.outputs.run }}-${{ steps.preview.outputs.sha }}
+      - name: Fetch Linux and Windows packages
+        if: steps.preview.outputs.run && steps.packages.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.preview.outputs.run }}
+        run: |
+          gh run download "$RUN_ID" --name velru-linux-packages --dir build/preview
+          gh run download "$RUN_ID" --name velru-windows-provisioner --dir build/preview/windows
       - run: python3 tools/p12/build.py
+        env:
+          PREVIEW_SHA: ${{ steps.preview.outputs.sha }}
       - uses: actions/upload-pages-artifact@v4
         with:
           path: build/pages
@@ -56,7 +88,7 @@ jobs:
         uses: actions/deploy-pages@v4
 
   verify:
-    needs: deploy
+    needs: [build, deploy]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -67,3 +99,5 @@ jobs:
           persist-credentials: false
           ref: main
       - run: python3 tools/p12/check_site.py
+        env:
+          PREVIEW_SHA: ${{ needs.build.outputs.preview }}
