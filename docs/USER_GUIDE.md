@@ -9,7 +9,7 @@
 
 ## Option A — One-Click USB Setup (`velru-flasher`)
 
-Choose the x86_64 Linux package or Windows ZIP on the project download page. The download button saves the selected package directly. Unsigned previews include SHA-256 checksums for checking file integrity and require a local Velru launcher ISO. For a signed release, verify the downloaded package against the signed `SHA256SUMS` before running it. Use a trusted public keyring and verify the signing fingerprint independently. The examples use version 0.2.0.
+Choose the x86_64 Linux package or Windows ZIP on the project download page. The download button saves the selected package directly. Preview packages are unsigned. Each preview creator includes the expected SHA-256 of its matching launcher. For a signed release, verify the downloaded package against the signed `SHA256SUMS` before running it. Use a trusted public keyring and verify the signing fingerprint independently. The examples use version 0.2.0.
 
 ### Linux (`.deb` on Ubuntu / Debian / Mint, or portable AppDir)
 ```bash
@@ -18,11 +18,11 @@ velru-flasher
 ```
 1. Plug in your empty/disposable USB flash drive (`>= 4 GiB`).
 2. Click **Refresh drives** — internal SATA/NVMe system disks are automatically hidden, and hardware identity + Ventoy SHA-256 are re-verified right before any privileged format.
-3. Choose **Official pinned release (HTTPS)** to fetch and verify a signed manifest and launcher, or **Local verified ISO** to supply the image path and independently verified SHA-256. Preview builds without signing keys require the local option. Both modes can need internet access for the pinned Ventoy archive.
+3. Click **Download Velru ISO**. The creator verifies the launcher and fills both fields. It rechecks cached copies before use. If you already have the launcher, click **Browse** or paste its path and enter the expected hash from the matching SHA256SUMS. Use the Velru launcher here, not the target distribution. Both modes may need internet access for Ventoy.
 4. Check the erase confirmation box (**only your selected USB drive will be formatted**) and click **Create Velru USB**.
 5. Wait for **Ventoy + SHA-256 readback verification + clean unmount** before unplugging.
 
-For portable Linux packages, extract the AppDir archive and run `VelruUSBCreator.AppDir/AppRun`, or run the executable AppImage. Install `gpgv`, `pkexec`, `udisksctl` and util-linux first.
+For portable Linux packages, extract the AppDir archive and run `VelruUSBCreator.AppDir/AppRun`, or run the executable AppImage. For the file picker, install Zenity or KDialog. Install `gpgv`, `pkexec`, `udisksctl` and util-linux first.
 
 ### Windows (`velru-flasher.exe`)
 

@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -102,6 +103,15 @@ class Snapshot(unittest.TestCase):
             files = ["linux/velru-flasher_0.2.0_amd64.deb",
                      "linux/velru-flasher-0.2.0-x86_64-AppDir.tar.gz",
                      "windows/velru-flasher-0.2.0-windows-x86_64.zip"]
+            launcher = source / "launcher" / "velru-p8-build.xyz"
+            launcher.mkdir(parents=True)
+            (launcher / "velru-launcher.commit").write_text(sha)
+            name = "velru-launcher-0.2.0-amd64.iso"
+            (launcher / "velru-release-manifest.json").write_text(json.dumps({
+                "artifact_name": name, "version": "0.2.0",
+                "iso_sha256": hashlib.sha256(b"test").hexdigest()
+            }))
+            files.append(f"launcher/velru-p8-build.xyz/{name}")
             for path in files + ["windows/velru-flasher.exe"]:
                 (source / path).write_bytes(b"test")
             build(out, lambda *_: [], None, sha, source)
@@ -112,7 +122,16 @@ class Snapshot(unittest.TestCase):
                 url = f"downloads/{sha}/{Path(path).name}"
                 self.assertIn(f'data-url="{url}"', html)
                 self.assertEqual((out / url).read_bytes(), b"test")
-            self.assertEqual(len(list((out / "downloads" / sha).iterdir())), 4)
+            self.assertEqual(len(list((out / "downloads" / sha).iterdir())), 5)
+            self.assertIn("Download Velru ISO", html)
+            (launcher / name).write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                build(out, lambda *_: [], None, sha, source)
+            (launcher / name).write_bytes(b"test")
+            (launcher / "velru-launcher.commit").write_text("f" * 40)
+            with self.assertRaisesRegex(ValueError, "launcher commit"):
+                build(out, lambda *_: [], None, sha, source)
+            (launcher / "velru-launcher.commit").write_text(sha)
             (source / files[0]).unlink()
             with self.assertRaises(ValueError):
                 build(out, lambda *_: [], None, sha, source)

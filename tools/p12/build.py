@@ -14,21 +14,22 @@ STATS = "https://velru-telemetry.pdfworker.workers.dev/v1/stats"
 RELEASES_URL = "https://github.com/loftyabhi/velru/releases"
 CI_BUILDS_URL = "https://github.com/loftyabhi/velru/actions/workflows/p8-release.yml"
 ASSET = re.compile(r"velru-flasher(?:_\d+\.\d+\.\d+_amd64\.deb|-\d+\.\d+\.\d+-(?:x86_64(?:\.AppImage|-AppDir\.tar\.gz)|windows-x86_64\.zip))")
+LAUNCHER = re.compile(r"velru-launcher-\d+\.\d+\.\d+-amd64\.iso")
 INSTALLER_SPECS = [
     ("linux-deb", "Debian, Ubuntu & Mint", "DEB package",
-     "sudo apt install ./velru-flasher_*.deb",
+     "Install the DEB package and open Velru USB Creator.",
      "sha256sum --ignore-missing -c SHA256SUMS",
      re.compile(r"^velru-flasher_.*_amd64\.deb$")),
     ("linux-portable", "Other Linux", "Portable archive",
-     "Extract the archive and launch ./AppRun. Requires gpgv, pkexec and udisksctl.",
+     "Extract the archive and run AppRun from the extracted folder.",
      "sha256sum --ignore-missing -c SHA256SUMS",
      re.compile(r"^velru-flasher-.*-x86_64(?:\.AppImage|-AppDir\.tar\.gz)$")),
     ("windows", "Windows 10 & 11", "ZIP archive",
-     "Unzip and run velru-flasher.exe. Signed downloads require gpgv on PATH.",
+     "Extract the ZIP and run velru-flasher.exe.",
      "Get-FileHash velru-flasher-*.zip -Algorithm SHA256",
      re.compile(r"^velru-flasher-.*-windows-x86_64\.zip$")),
-    ("iso", "Ventoy", "Launcher ISO",
-     "Copy the launcher ISO to an existing Ventoy drive.",
+    ("iso", "Velru launcher", "Launcher ISO",
+     "For manual setup, select this file with Browse in Velru USB Creator.",
      "sha256sum --ignore-missing -c SHA256SUMS",
      re.compile(r"^velru-launcher-.*-amd64\.iso$")),
 ]
@@ -87,7 +88,7 @@ def downloads(read):
 
 
 def stage_preview(source, out, sha):
-    """Expose only the three USB creator packages from one trusted build."""
+    """Expose three USB creator packages and their matching launcher from one build."""
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("invalid preview commit")
     packages = []
@@ -100,7 +101,21 @@ def stage_preview(source, out, sha):
                 if package.is_symlink() or not package.is_file() or not package.stat().st_size:
                     raise ValueError("invalid package")
                 packages.append(package)
-    for *_, pattern in INSTALLER_SPECS[:3]:
+    markers = list((source / "launcher").rglob("velru-launcher.commit"))
+    if len(markers) != 1 or markers[0].read_text().strip() != sha:
+        raise ValueError("missing or mismatched launcher commit")
+    root = markers[0].parent
+    manifest = json.loads((root / "velru-release-manifest.json").read_bytes())
+    name = manifest["artifact_name"]
+    if not LAUNCHER.fullmatch(name) or name != f'velru-launcher-{manifest["version"]}-amd64.iso':
+        raise ValueError("invalid launcher filename")
+    iso = root / name
+    if iso.is_symlink() or not iso.is_file() or not iso.stat().st_size:
+        raise ValueError("missing launcher")
+    packages.append(iso)
+    if sum(p.stat().st_size for p in packages) > 990_000_000:
+        raise ValueError("preview exceeds Pages size budget")
+    for *_, pattern in INSTALLER_SPECS:
         if sum(bool(pattern.fullmatch(p.name)) for p in packages) != 1:
             raise ValueError("missing or duplicate preview package")
     directory = Path("downloads") / sha
@@ -111,7 +126,11 @@ def stage_preview(source, out, sha):
     for package in sorted(packages):
         target = dest / package.name
         shutil.copyfile(package, target)
-        checks.append(f"{hashlib.sha256(target.read_bytes()).hexdigest()}  {target.name}\n")
+        with target.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if package == iso and digest != manifest["iso_sha256"]:
+            raise ValueError("launcher checksum mismatch")
+        checks.append(f"{digest}  {target.name}\n")
         assets.append(dict(name=target.name, state="uploaded", size=target.stat().st_size,
                            browser_download_url=str(directory / target.name)))
     (dest / "SHA256SUMS").write_text("".join(checks))
@@ -161,7 +180,7 @@ def render_download(releases, preview=None):
         )
     links = (f'<a href="{RELEASES_URL}">Release notes ↗</a>' if releases else "")
     warning = ("" if releases else
-               '<p>Creating a USB with this preview requires a local Velru launcher ISO and its SHA-256 checksum.</p>')
+               '<p>In USB Creator, choose <strong>Download Velru ISO</strong> to download, verify and select the launcher automatically.</p>')
     verification = (
         f'<details><summary>Verify your download</summary><code data-dl-verify>{escape(first["verify"])}</code>'
         f'<div class="links">{checks}{links}</div></details>{warning}'
