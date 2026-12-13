@@ -4,7 +4,7 @@
 //! socket I/O timeouts, single-flight request serialization, and redacted stderr logs.
 
 use std::fs;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{chown, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,6 +31,7 @@ pub const DEFAULT_HELPER_SOCKET: &str = "/run/velru/helper.sock";
 pub struct HelperServerConfig {
     pub socket_path: PathBuf,
     pub allowed_uids: Vec<u32>,
+    pub socket_gid: Option<u32>,
     pub socket_mode: u32,
     pub io_timeout: Duration,
     pub max_requests: Option<u64>,
@@ -48,6 +49,7 @@ impl Default for HelperServerConfig {
         Self {
             socket_path: PathBuf::from(DEFAULT_HELPER_SOCKET),
             allowed_uids: vec![0],
+            socket_gid: None,
             socket_mode: 0o600,
             io_timeout: Duration::from_secs(30),
             max_requests: None,
@@ -119,6 +121,14 @@ impl LinuxHelperServer {
                 ),
             )
         })?;
+        if let Some(gid) = config.socket_gid {
+            chown(&config.socket_path, None, Some(gid)).map_err(|e| {
+                VelruError::new(
+                    ErrorCode::Io,
+                    format!("Failed setting helper socket group {gid}: {e}"),
+                )
+            })?;
+        }
         fs::set_permissions(
             &config.socket_path,
             fs::Permissions::from_mode(config.socket_mode),

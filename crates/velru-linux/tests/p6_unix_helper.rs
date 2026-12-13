@@ -212,6 +212,7 @@ fn p6_01_unix_socket_helper_serves_doctor_rejects_oversize_and_blocks_symlinks()
     let cfg = HelperServerConfig {
         socket_path: sock.clone(),
         allowed_uids: vec![current_effective_uid()],
+        socket_gid: None,
         socket_mode: 0o600,
         io_timeout: Duration::from_secs(5),
         max_requests: Some(3),
@@ -270,6 +271,7 @@ fn p6_01_unix_socket_helper_serves_doctor_rejects_oversize_and_blocks_symlinks()
         let cfg2 = HelperServerConfig {
             socket_path: sock2.clone(),
             allowed_uids: vec![u32::MAX - 2],
+            socket_gid: None,
             socket_mode: 0o600,
             io_timeout: Duration::from_secs(5),
             max_requests: Some(1),

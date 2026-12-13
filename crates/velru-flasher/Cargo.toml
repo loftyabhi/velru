@@ -19,7 +19,7 @@ serde_json.workspace = true
 sha2.workspace = true
 url.workspace = true
 ureq.workspace = true
-slint = { version = "=1.8.0", default-features = false, features = ["compat-1-2", "std", "renderer-winit-software", "software-renderer-systemfonts"] }
+slint = { version = "=1.8.0", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-winit-software", "software-renderer-systemfonts"] }
 
 [build-dependencies]
 slint-build = "=1.8.0"

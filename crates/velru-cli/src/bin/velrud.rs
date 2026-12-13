@@ -33,6 +33,9 @@ struct HelperArgs {
     /// Socket permissions mode in octal (e.g. 600 or 660)
     #[arg(long, default_value = "600")]
     mode: String,
+    /// Optional group ID applied to the bound socket (e.g. 1000 for live user access with mode 660)
+    #[arg(long)]
+    socket_gid: Option<u32>,
     /// Optional bounded request count before clean exit (useful for deterministic tests)
     #[arg(long)]
     max_requests: Option<u64>,
@@ -61,6 +64,7 @@ fn main() -> ExitCode {
     let cfg = HelperServerConfig {
         socket_path: args.socket,
         allowed_uids,
+        socket_gid: args.socket_gid,
         socket_mode: mode,
         io_timeout: Duration::from_secs(30),
         max_requests: args.max_requests,

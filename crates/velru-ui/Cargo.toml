@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [features]
 default = ["desktop"]
-desktop = ["slint/renderer-winit-software", "slint/software-renderer-systemfonts"]
+desktop = ["slint/backend-winit", "slint/renderer-winit-software", "slint/software-renderer-systemfonts"]
 linuxkms = ["slint/backend-linuxkms-noseat", "slint/renderer-software", "slint/software-renderer-systemfonts"]
 
 [dependencies]

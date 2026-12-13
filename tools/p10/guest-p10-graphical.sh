@@ -11,6 +11,7 @@ trap 'rc=$?; if [ "$rc" -ne 0 ]; then
     systemctl status velrud.service --no-pager || true
     ps -ef || true
     ls -la /run/velru || true
+    if [ -f /tmp/velru-ui.log ]; then echo "=== /tmp/velru-ui.log ==="; cat /tmp/velru-ui.log; fi
     echo "VELRU_P10_FAIL rc=$rc"
 fi' EXIT
 

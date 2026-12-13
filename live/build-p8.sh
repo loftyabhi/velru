@@ -76,7 +76,7 @@ Before=display-manager.service getty@tty1.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/velrud --socket /run/velru/helper.sock --allow-uid 1000 --mode 660
+ExecStart=/usr/local/bin/velrud --socket /run/velru/helper.sock --allow-uid 1000 --socket-gid 1000 --mode 660
 Restart=on-failure
 RestartSec=2
 
@@ -89,7 +89,7 @@ cat > config/includes.chroot/etc/skel/.xinitrc << 'EOF'
 #!/bin/sh
 openbox --sm-disable &
 while true; do
-    /usr/local/bin/velru-ui --helper-socket /run/velru/helper.sock
+    /usr/local/bin/velru-ui --helper-socket /run/velru/helper.sock >>/tmp/velru-ui.log 2>&1
     sleep 1
 done
 EOF

@@ -7,6 +7,7 @@ openbox
 fonts-dejavu-core
 libfontconfig1
 libx11-6
+libx11-xcb1
 libxcursor1
 libxi6
 libxrandr2
