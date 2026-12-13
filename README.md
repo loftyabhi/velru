@@ -2,7 +2,7 @@
 
 **One USB. Every supported OS.**
 
-Velru is an open-source universal OS installer built on upstream Ventoy, a minimal Debian Live runtime, and a Rust core/CLI (with a native Rust + Slint GUI planned for P7). Prepare one reusable USB, boot its live environment, connect to the internet, choose a verified OS, download and verify its image on the USB data partition, then hand off cleanly to the official installer without touching internal disks.
+Velru is an open-source universal OS installer built on upstream Ventoy, a minimal Debian Live runtime, and a Rust core/CLI (with a native Rust + Slint GUI implemented in P7; production workflow integration pending P9). Prepare one reusable USB, boot its live environment, connect to the internet, choose a verified OS, download and verify its image on the USB data partition, then hand off cleanly to the official installer without touching internal disks.
 
 ## Architecture & workspace
 
@@ -22,6 +22,7 @@ Velru is an open-source universal OS installer built on upstream Ventoy, a minim
 - [ADR-015: Brand identity](docs/adr/ADR-015-brand-identity.md)
 - [ADR-016: Native GUI technology](docs/adr/ADR-016-gui-stack.md)
 - [ADR-017: Optional telemetry and public statistics](docs/adr/ADR-017-telemetry-and-public-statistics.md) — free-tier Cloudflare, static GitHub Pages, privacy-first; deployment pending.
+- [Remaining work and roadmap P9–P13](docs/REMAINING_WORK_ROADMAP.md) — production GUI integration, flasher hardening, trust/release infrastructure, optional telemetry and final regression.
 - [UI design system and interactive demo](design/README.md) — clone and open `design/demo/index.html` locally.
 
 ## Development status
@@ -34,6 +35,10 @@ Velru is an open-source universal OS installer built on upstream Ventoy, a minim
 - **P6 (`P6-01`–`P6-02`):** **Passed** and merged — `velrud` Unix-socket helper with kernel `SO_PEERCRED` verification, strict JSON key allowlisting (`reject_unknown_ipc_keys`), live unprivileged `nobody` VM smoke checks, `68`-package licence/lockfile audit, `unsafe` boundary audit, and updated [SECURITY.md](SECURITY.md) & [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). See [P6 tracker](docs/testing/P6.md) and [`EXP-20261212-16`](docs/experiments/2026-12-12-p6-privilege-separation-audit.md).
 - **P7 (`P7-01`–`P7-02`):** **Passed** and merged — signed static catalogue client (`velru catalogue refresh|status|validate`), static manifest [`catalogue/catalogue.json`](catalogue/catalogue.json), native Rust + Slint GUI ([`crates/velru-ui`](crates/velru-ui)) with contrast-remediated Light/Dark themes and software-renderer checks, and `37/37` workspace tests. See [P7 tracker](docs/testing/P7.md), [`EXP-20261212-17`](docs/experiments/2026-12-12-p7-01-signed-catalogue.md), and [`EXP-20261212-18`](docs/experiments/2026-12-12-p7-02-slint-ui.md).
 - **P8 (`P8-01`–`P8-03`):** **Passed (software, packaging, SBOM & CI)** — cross-platform one-click USB creator ([`crates/velru-flasher`](crates/velru-flasher)), Debian `.deb` / AppDir / Windows `.exe` / graphical P8 ISO (`live/build-p8.sh`) workflows ([`p8-release.yml`](.github/workflows/p8-release.yml)), CycloneDX 1.5 SBOM + `243`-package licence audit (`THIRD_PARTY_NOTICES.md`), user provisioning guide ([`USER_GUIDE.md`](docs/USER_GUIDE.md)), and `40/40` workspace tests. Physical hardware tests remain operator-verified on disposable PCs before `v1.0` tagging; see [P8 tracker](docs/testing/P8.md) and [`EXP-20261212-19`](docs/experiments/2026-12-12-p8-release-packaging.md).
+
+### Remaining software work
+
+P1–P8 passes cover the recorded software/VM/build scope, not complete production readiness. The [P9–P13 roadmap](docs/REMAINING_WORK_ROADMAP.md) tracks remaining real GUI operations, full graphical VM and distro-install tests, flasher hardening, production signing and release preparation. P12 (optional telemetry/site) is independent and non-blocking. Physical hardware validation remains a separate required public v1.0 gate.
 
 To run Rust workspace checks locally:
 
