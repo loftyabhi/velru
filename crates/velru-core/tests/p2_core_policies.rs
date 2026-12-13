@@ -620,3 +620,203 @@ fn verifies_ventoy_runtime_dev_node_replaced_vtoyefi_partition() {
         ErrorCode::UsbIdentityMissing
     );
 }
+
+#[test]
+fn read_only_listing_unmounts_temporary_mount_and_still_rejects_external_ro_remount() {
+    use velru_core::app::list_jobs;
+    use velru_core::model::VerifiedMount;
+    use velru_core::ports::{DownloadSink, DurableUsbStore};
+
+    struct StateProbe {
+        mounted_mode: RefCell<Option<bool>>,
+    }
+    impl DeviceProbe for StateProbe {
+        fn inventory(&self) -> Result<Inventory, VelruError> {
+            let mut inv = normal_inventory();
+            if let Some(rw) = *self.mounted_mode.borrow() {
+                inv.mounts.push(MountEntry {
+                    mount_id: 50,
+                    parent_id: 1,
+                    devno: dev(253, 1),
+                    root: "/".into(),
+                    mountpoint: PathBuf::from(EXPECTED_DATA_MOUNTPOINT),
+                    mount_options: vec![if rw { "rw" } else { "ro" }.into()],
+                    fstype: "exfat".into(),
+                    source: "/dev/mapper/VentoyPart".into(),
+                    super_options: vec![],
+                });
+            }
+            Ok(inv)
+        }
+    }
+    struct StateMount<'a> {
+        probe: &'a StateProbe,
+        unmounts: RefCell<usize>,
+        mounts_rw: RefCell<usize>,
+    }
+    impl<'a> UsbMountPort for StateMount<'a> {
+        fn mount_data_partition(
+            &self,
+            _session: &VerifiedUsbSession,
+            target_dir: &Path,
+            read_write: bool,
+        ) -> Result<RawMountObservation, VelruError> {
+            *self.probe.mounted_mode.borrow_mut() = Some(read_write);
+            if read_write {
+                *self.mounts_rw.borrow_mut() += 1;
+            }
+            Ok(RawMountObservation {
+                mountpoint: target_dir.to_path_buf(),
+                devno: dev(253, 1),
+                fstype: "exfat".into(),
+                writable: read_write,
+            })
+        }
+
+        fn unmount_data_partition(&self, _target_dir: &Path) -> Result<(), VelruError> {
+            *self.probe.mounted_mode.borrow_mut() = None;
+            *self.unmounts.borrow_mut() += 1;
+            Ok(())
+        }
+
+        fn free_bytes(&self, _mountpoint: &Path) -> Result<u64, VelruError> {
+            Ok(20 * 1024 * 1024 * 1024)
+        }
+    }
+    struct NullStore;
+    struct NullSink;
+    impl DownloadSink for NullSink {
+        fn prepare_fresh(&mut self) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn prepare_append(&mut self, _offset: u64) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn write_chunk(&mut self, _bytes: &[u8]) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn flush_checkpoint(&mut self) -> Result<u64, VelruError> {
+            Ok(0)
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+    impl DurableUsbStore for NullStore {
+        fn file_exists(
+            &self,
+            _: &VerifiedUsbSession,
+            _: &VerifiedMount,
+            _: &str,
+        ) -> Result<bool, VelruError> {
+            Ok(false)
+        }
+        fn file_len(
+            &self,
+            _: &VerifiedUsbSession,
+            _: &VerifiedMount,
+            _: &str,
+        ) -> Result<u64, VelruError> {
+            Ok(0)
+        }
+        fn read_bounded_file(
+            &self,
+            _: &VerifiedUsbSession,
+            _: &VerifiedMount,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<u8>, VelruError> {
+            Ok(Vec::new())
+        }
+        fn write_atomic_fsync(
+            &self,
+            _: &VerifiedUsbSession,
+            _: &VerifiedMount,
+            _: &str,
+            _: &[u8],
+        ) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn rename_and_sync(
+            &self,
+            _: &VerifiedUsbSession,
+            _: &VerifiedMount,
+            _: &str,
+            _: &str,
+        ) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn delete_managed_file(
+            &self,
+            _: &VerifiedUsbSession,
+            _: &VerifiedMount,
+            _: &str,
+        ) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn list_managed_rel_paths(
+            &self,
+            _: &VerifiedUsbSession,
+            _: &VerifiedMount,
+            _: &str,
+        ) -> Result<Vec<String>, VelruError> {
+            Ok(Vec::new())
+        }
+        fn stream_sha256(
+            &self,
+            _: &VerifiedUsbSession,
+            _: &VerifiedMount,
+            _: &str,
+        ) -> Result<(u64, String), VelruError> {
+            unreachable!()
+        }
+        fn open_staging_sink(
+            &self,
+            _: &VerifiedUsbSession,
+            _: &VerifiedMount,
+            _: &str,
+        ) -> Result<Box<dyn DownloadSink>, VelruError> {
+            Ok(Box::new(NullSink))
+        }
+    }
+    struct EmptyRecovery;
+    impl RecoveryStore for EmptyRecovery {
+        fn scan_recovery(
+            &self,
+            _session: &VerifiedUsbSession,
+        ) -> Result<RecoveryScanSnapshot, VelruError> {
+            Ok(RecoveryScanSnapshot {
+                launcher_iso_present: true,
+                launcher_iso_bytes: Some(393_216_000),
+                baseline_backup_present: true,
+                entries: vec![],
+            })
+        }
+    }
+
+    let probe = StateProbe {
+        mounted_mode: RefCell::new(None),
+    };
+    let mounter = StateMount {
+        probe: &probe,
+        unmounts: RefCell::new(0),
+        mounts_rw: RefCell::new(0),
+    };
+
+    // Read-only listing mounts `ro` temporarily and unmounts cleanly afterward.
+    let jobs = list_jobs(&probe, &mounter, &NullStore).unwrap();
+    assert!(jobs.is_empty());
+    assert_eq!(*probe.mounted_mode.borrow(), None);
+    assert_eq!(*mounter.unmounts.borrow(), 1);
+
+    // Subsequent read-write recovery mount succeeds without hitting UsbReadOnly.
+    let (_rec, _session, vm) =
+        inspect_recovery(&probe, &mounter, &EmptyRecovery, true, true).unwrap();
+    assert!(vm.is_writable());
+    assert_eq!(*mounter.mounts_rw.borrow(), 1);
+
+    // Externally forced/kernel ro mount still fails closed with UsbReadOnly (`P5` invariant).
+    *probe.mounted_mode.borrow_mut() = Some(false);
+    let err = inspect_recovery(&probe, &mounter, &EmptyRecovery, true, true).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UsbReadOnly);
+}

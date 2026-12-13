@@ -11,11 +11,14 @@ trap 'rc=$?; if [ "$rc" -ne 0 ]; then
     systemctl status velrud.service --no-pager || true
     ps -ef || true
     ls -la /run/velru || true
-    if [ -f /tmp/velru-ui.log ]; then echo "=== /tmp/velru-ui.log ==="; cat /tmp/velru-ui.log; fi
+    for f in /tmp/p10-*.json /tmp/velru-ui.log; do
+        if [ -f "$f" ]; then echo "=== $f ==="; cat "$f"; fi
+    done
     echo "VELRU_P10_FAIL rc=$rc"
 fi' EXIT
 
 echo "VELRU_P10_BEGIN"
+set -x
 
 # 1. Verify velrud systemd service & helper socket permissions (mode 660, UID 0)
 i=0

@@ -146,7 +146,7 @@ try:
             print(text[text.index("VELRU_P10_BEGIN"):], flush=True)
             break
         if "VELRU_P10_FAIL" in text:
-            raise RuntimeError(f"Guest P10 check failed:\n{text[-2000:]}")
+            raise RuntimeError(f"Guest P10 check failed:\n{text[-4000:]}")
         if "VELRU_P10_BEGIN" in text:
             time.sleep(2)
             continue

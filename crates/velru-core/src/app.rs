@@ -132,6 +132,17 @@ pub fn ensure_verified_usb_mount(
     mount_if_unmounted: bool,
     read_write_mount: bool,
 ) -> Result<(VerifiedUsbSession, VerifiedMount), VelruError> {
+    let (session, mount, _) =
+        ensure_verified_usb_mount_inner(probe, mounter, mount_if_unmounted, read_write_mount)?;
+    Ok((session, mount))
+}
+
+fn ensure_verified_usb_mount_inner(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    mount_if_unmounted: bool,
+    read_write_mount: bool,
+) -> Result<(VerifiedUsbSession, VerifiedMount, bool), VelruError> {
     let inventory = probe.inventory()?;
     let session = identify_boot_usb(&inventory)?;
     let preflight = evaluate_internal_safety(&inventory, Some(session.identity()));
@@ -170,7 +181,7 @@ pub fn ensure_verified_usb_mount(
             writable: mount_entry.is_read_write(),
         };
         let vm = VerifiedMount::verify_from(&session, target, obs, read_write_mount)?;
-        Ok((session, vm))
+        Ok((session, vm, false))
     } else if mount_if_unmounted {
         let fresh_inv = probe.inventory()?;
         let fresh_session = revalidate_usb_session(&session, &fresh_inv)?;
@@ -179,7 +190,7 @@ pub fn ensure_verified_usb_mount(
         let post_inv = probe.inventory()?;
         let bound_session = fresh_session.with_mountpoint(target.to_path_buf());
         let final_session = revalidate_usb_session(&bound_session, &post_inv)?;
-        Ok((final_session, vm))
+        Ok((final_session, vm, true))
     } else {
         Err(VelruError::new(
             ErrorCode::MountMismatch,
@@ -187,6 +198,22 @@ pub fn ensure_verified_usb_mount(
         )
         .with_hint("Run with `--mount` to establish a single verified mount after preflight"))
     }
+}
+
+/// Temporarily mount verified USB read-only for read inspection only if unmounted beforehand,
+/// unmounting again on exit so subsequent writable operations never see a stale `ro` mount.
+fn with_ephemeral_ro_mount<T>(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    f: impl FnOnce(&VerifiedUsbSession, &VerifiedMount) -> Result<T, VelruError>,
+) -> Result<T, VelruError> {
+    let (session, mount, newly_mounted) =
+        ensure_verified_usb_mount_inner(probe, mounter, true, false)?;
+    let res = f(&session, &mount);
+    if newly_mounted {
+        let _ = mounter.unmount_data_partition(mount.mountpoint());
+    }
+    res
 }
 
 /// Verify internal safety and USB provenance, ensure a verified mount if requested,
@@ -1019,19 +1046,20 @@ pub fn list_jobs(
     mounter: &dyn UsbMountPort,
     store: &dyn DurableUsbStore,
 ) -> Result<Vec<JobRecord>, VelruError> {
-    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, false)?;
-    let paths = store.list_managed_rel_paths(&session, &mount, "state/jobs")?;
-    let mut jobs = Vec::new();
-    for p in paths {
-        if !p.ends_with(".json") {
-            continue;
+    with_ephemeral_ro_mount(probe, mounter, |session, mount| {
+        let paths = store.list_managed_rel_paths(session, mount, "state/jobs")?;
+        let mut jobs = Vec::new();
+        for p in paths {
+            if !p.ends_with(".json") {
+                continue;
+            }
+            let bytes = store.read_bounded_file(session, mount, &p, 64 * 1024)?;
+            if let Ok(job) = serde_json::from_slice::<JobRecord>(&bytes) {
+                jobs.push(job);
+            }
         }
-        let bytes = store.read_bounded_file(&session, &mount, &p, 64 * 1024)?;
-        if let Ok(job) = serde_json::from_slice::<JobRecord>(&bytes) {
-            jobs.push(job);
-        }
-    }
-    Ok(jobs)
+        Ok(jobs)
+    })
 }
 
 /// Cancel a paused/queued job and remove its staging `.part` file (`velru jobs cancel <job-id>`).
@@ -1066,19 +1094,20 @@ pub fn list_library(
     mounter: &dyn UsbMountPort,
     store: &dyn DurableUsbStore,
 ) -> Result<Vec<ImageReceipt>, VelruError> {
-    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, false)?;
-    let paths = store.list_managed_rel_paths(&session, &mount, "state/receipts")?;
-    let mut receipts = Vec::new();
-    for p in paths {
-        if !p.ends_with(".json") {
-            continue;
+    with_ephemeral_ro_mount(probe, mounter, |session, mount| {
+        let paths = store.list_managed_rel_paths(session, mount, "state/receipts")?;
+        let mut receipts = Vec::new();
+        for p in paths {
+            if !p.ends_with(".json") {
+                continue;
+            }
+            let bytes = store.read_bounded_file(session, mount, &p, 64 * 1024)?;
+            if let Ok(rec) = serde_json::from_slice::<ImageReceipt>(&bytes) {
+                receipts.push(rec);
+            }
         }
-        let bytes = store.read_bounded_file(&session, &mount, &p, 64 * 1024)?;
-        if let Ok(rec) = serde_json::from_slice::<ImageReceipt>(&bytes) {
-            receipts.push(rec);
-        }
-    }
-    Ok(receipts)
+        Ok(receipts)
+    })
 }
 
 /// List candidate user-staged `.iso` files under `/imports/` and `/downloads/` on verified USB (`P9-02`).
@@ -1087,17 +1116,18 @@ pub fn list_local_import_isos(
     mounter: &dyn UsbMountPort,
     store: &dyn DurableUsbStore,
 ) -> Result<Vec<String>, VelruError> {
-    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, false)?;
-    let mut out = Vec::new();
-    for dir in ["imports", "downloads"] {
-        for p in store.list_managed_rel_paths(&session, &mount, dir)? {
-            if validate_local_import_rel_path(&p).is_ok() {
-                out.push(p);
+    with_ephemeral_ro_mount(probe, mounter, |session, mount| {
+        let mut out = Vec::new();
+        for dir in ["imports", "downloads"] {
+            for p in store.list_managed_rel_paths(session, mount, dir)? {
+                if validate_local_import_rel_path(&p).is_ok() {
+                    out.push(p);
+                }
             }
         }
-    }
-    out.sort();
-    Ok(out)
+        out.sort();
+        Ok(out)
+    })
 }
 
 /// Verify and publish an already-staged local ISO on the verified USB (`P9-02`).
@@ -1217,9 +1247,10 @@ pub fn inspect_ventoy_status(
     mounter: &dyn UsbMountPort,
     store: &dyn DurableUsbStore,
 ) -> Result<serde_json::Map<String, serde_json::Value>, VelruError> {
-    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, false)?;
-    let raw = store.read_bounded_file(&session, &mount, VENTOY_CONFIG_REL_PATH, 64 * 1024)?;
-    parse_and_validate_ventoy_json(&raw)
+    with_ephemeral_ro_mount(probe, mounter, |session, mount| {
+        let raw = store.read_bounded_file(session, mount, VENTOY_CONFIG_REL_PATH, 64 * 1024)?;
+        parse_and_validate_ventoy_json(&raw)
+    })
 }
 
 /// Synchronize `/ventoy/ventoy.json` with backup and security invariants (`velru ventoy sync`).
@@ -1282,11 +1313,15 @@ pub fn execute_reboot_plan(
             "Reboot hand-off requires explicit --confirm",
         ));
     }
-    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, !dry_run)?;
-    let plan = prepare_for_reboot(store, &session, &mount, plan_id, confirm, dry_run)?;
-    if !dry_run {
+    if dry_run {
+        with_ephemeral_ro_mount(probe, mounter, |session, mount| {
+            prepare_for_reboot(store, session, mount, plan_id, confirm, true)
+        })
+    } else {
+        let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+        let plan = prepare_for_reboot(store, &session, &mount, plan_id, confirm, false)?;
         mounter.unmount_data_partition(mount.mountpoint())?;
         rebooter.trigger_reboot()?;
+        Ok(plan)
     }
-    Ok(plan)
 }
