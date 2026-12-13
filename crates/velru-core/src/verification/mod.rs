@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::catalogue::{CompatibilitySupport, ReleaseEntry};
 use crate::error::{ErrorCode, VelruError};
 
 /// Security/authenticity decision for a staged or published image (`S-05`, §7.4).
@@ -44,6 +45,33 @@ pub struct ImageReceipt {
     pub verified_at_unix: u64,
     pub explicit_acknowledgement: bool,
     pub compatibility_evidence_ids: Vec<String>,
+    #[serde(default)]
+    pub secure_boot_support: Option<CompatibilitySupport>,
+}
+
+/// Resolve strict Secure Boot compatibility independently of publisher verification (`S-06`, §9.4).
+pub fn receipt_secure_boot_support(
+    receipt: &ImageReceipt,
+    catalogue: &[ReleaseEntry],
+) -> CompatibilitySupport {
+    if receipt.trust_tier != TrustTier::PublisherVerified {
+        return CompatibilitySupport::Untested;
+    }
+    // Removable media receipts are mutable. Never let a saved verdict upgrade an unknown digest.
+    let Some(entry) = catalogue.iter().find(|r| {
+        r.release_id == receipt.release_id
+            && r.image.sha256.as_deref() == Some(&receipt.actual_sha256)
+            && r.image.size_bytes == Some(receipt.size_bytes)
+    }) else {
+        return CompatibilitySupport::Untested;
+    };
+    if entry.tested_compatibility.evidence_ids.is_empty() {
+        return CompatibilitySupport::Untested;
+    }
+    match receipt.secure_boot_support {
+        Some(v) if v != CompatibilitySupport::Supported => v,
+        _ => entry.tested_compatibility.secure_boot_strict,
+    }
 }
 
 /// Return true iff `digest` is exactly 64 lowercase hexadecimal characters.

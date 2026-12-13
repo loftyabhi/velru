@@ -11,9 +11,9 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use velru_core::app::{
     cancel_job, download_curated_release, execute_reboot_plan, import_custom_url, inspect_doctor,
-    inspect_recovery, inspect_status, inspect_ventoy_status, list_active_catalogue, list_jobs,
-    list_library, prepare_boot_plan, reconcile_usb_state, refresh_signed_catalogue,
-    restore_ventoy_backup_cmd, resume_job, sync_ventoy_config_cmd, verify_published_image,
+    inspect_recovery, inspect_status, inspect_ventoy_status, list_jobs, list_library,
+    prepare_boot_plan, reconcile_usb_state, refresh_signed_catalogue, restore_ventoy_backup_cmd,
+    resume_job, runtime_catalogue, sync_ventoy_config_cmd, verify_published_image,
 };
 use velru_core::catalogue::{
     validate_catalogue_manifest_schema, CatalogueTrustRoot, DEFAULT_CATALOGUE_SIG_URL,
@@ -42,6 +42,8 @@ struct Cli {
 enum TopCommand {
     /// Inspect firmware, safety preflight, and verified boot USB identity
     Status(OutputFlags),
+    /// Stage a newer signed launcher alongside the existing rollback ISO
+    StageLauncher { version: String },
     /// Print read-only redacted hardware/mount diagnostics (exits 0 when readable)
     Doctor(OutputFlags),
     /// Inspect or reconcile USB recovery state without running automatic filesystem repair
@@ -164,6 +166,8 @@ enum CatalogueSubcommand {
     List(OutputFlags),
     /// Show freshness/expiry status of the USB catalogue cache
     Status(OutputFlags),
+    /// Refresh the signed USB catalogue using the built-in trust root and official endpoints
+    Sync(OutputFlags),
     /// Validate a static signed catalogue JSON manifest offline (PR CI schema check)
     Validate {
         path: PathBuf,
@@ -325,7 +329,42 @@ fn main() -> ExitCode {
     let store = LinuxDurableStore::default();
     let rebooter = LinuxRebootAdapter;
 
+    let catalogue = || {
+        dispatch_helper(
+            &helper,
+            HelperRequest::CatalogueList,
+            |p| match p {
+                HelperPayload::CatalogueList(f, items) => Some((f, items)),
+                _ => None,
+            },
+            || runtime_catalogue(&probe, &mounter, &store, &verifier),
+        )
+    };
     match cli.command {
+        TopCommand::StageLauncher { version } => {
+            let result = if let Some(client) = helper {
+                client
+                    .call_with_timeout(
+                        HelperRequest::StageLauncher { version },
+                        std::time::Duration::from_secs(3600),
+                    )
+                    .and_then(|p| match p {
+                        HelperPayload::StagedLauncher(path) => Ok(path),
+                        _ => Err(unexpected_ipc_payload()),
+                    })
+            } else {
+                velru_core::release::stage_launcher(
+                    &probe, &mounter, &store, &http, &verifier, &version,
+                )
+            };
+            match result {
+                Ok(path) => {
+                    println!("Select /{path} in Ventoy on the next boot. Select /bootable/velru-launcher.iso to roll back.");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => print_error(&err, false),
+            }
+        }
         TopCommand::Status(flags) => {
             let res = dispatch_helper(
                 &helper,
@@ -514,56 +553,77 @@ fn main() -> ExitCode {
             }
         },
         TopCommand::Catalogue(c) => match c.action {
-            CatalogueSubcommand::List(flags) => {
-                match list_active_catalogue(&probe, &mounter, &store) {
-                    Ok((freshness, items)) => {
-                        if flags.json {
-                            let view: Vec<_> = items
-                                .iter()
-                                .map(|(r, a)| serde_json::json!({"release": r, "compatibility": a}))
-                                .collect();
+            CatalogueSubcommand::List(flags) => match catalogue() {
+                Ok((freshness, items)) => {
+                    if flags.json {
+                        let view: Vec<_> = items
+                            .iter()
+                            .map(|(r, a)| serde_json::json!({"release": r, "compatibility": a}))
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&view).expect("serialize catalogue")
+                        );
+                    } else {
+                        println!("catalogue freshness: {freshness:?}");
+                        for (r, a) in &items {
                             println!(
-                                "{}",
-                                serde_json::to_string_pretty(&view).expect("serialize catalogue")
+                                "{} | {} | {} | {:?} | sha256={}",
+                                r.release_id,
+                                r.display_name,
+                                r.image.size_bytes.unwrap_or(0),
+                                a.verdict,
+                                r.image.sha256.as_deref().unwrap_or("-")
                             );
-                        } else {
-                            println!("catalogue freshness: {freshness:?}");
-                            for (r, a) in &items {
-                                println!(
-                                    "{} | {} | {} | {:?} | sha256={}",
-                                    r.release_id,
-                                    r.display_name,
-                                    r.image.size_bytes.unwrap_or(0),
-                                    a.verdict,
-                                    r.image.sha256.as_deref().unwrap_or("-")
-                                );
-                            }
                         }
-                        ExitCode::SUCCESS
                     }
-                    Err(err) => print_error(&err, flags.json),
+                    ExitCode::SUCCESS
                 }
-            }
-            CatalogueSubcommand::Status(flags) => {
-                match list_active_catalogue(&probe, &mounter, &store) {
-                    Ok((freshness, items)) => {
-                        if flags.json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&serde_json::json!({
-                                    "freshness": freshness,
-                                    "release_count": items.len(),
-                                }))
-                                .expect("serialize catalogue status")
-                            );
-                        } else {
-                            println!("catalogue status: {freshness:?} (releases={})", items.len());
-                        }
-                        ExitCode::SUCCESS
+                Err(err) => print_error(&err, flags.json),
+            },
+            CatalogueSubcommand::Sync(flags) => match dispatch_helper(
+                &helper,
+                HelperRequest::CatalogueSync,
+                |p| match p {
+                    HelperPayload::CatalogueSynced(report) => Some(report),
+                    _ => None,
+                },
+                || velru_core::app::sync_catalogue(&probe, &mounter, &http, &verifier, &store),
+            ) {
+                Ok(report) => {
+                    if flags.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).expect("serialize refresh")
+                        );
+                    } else {
+                        println!(
+                            "Catalogue v{} verified, {} releases",
+                            report.catalogue_version, report.release_count
+                        );
                     }
-                    Err(err) => print_error(&err, flags.json),
+                    ExitCode::SUCCESS
                 }
-            }
+                Err(err) => print_error(&err, flags.json),
+            },
+            CatalogueSubcommand::Status(flags) => match catalogue() {
+                Ok((freshness, items)) => {
+                    if flags.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "freshness": freshness,
+                                "release_count": items.len(),
+                            }))
+                            .expect("serialize catalogue status")
+                        );
+                    } else {
+                        println!("catalogue status: {freshness:?} (releases={})", items.len());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => print_error(&err, flags.json),
+            },
             CatalogueSubcommand::Validate {
                 path,
                 min_version,
@@ -725,6 +785,7 @@ fn main() -> ExitCode {
                 &verifier,
                 &store,
                 &release_id,
+                None,
                 None,
                 None,
             ) {

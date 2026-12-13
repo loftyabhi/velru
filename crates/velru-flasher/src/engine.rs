@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,21 +12,11 @@ use velru_core::handoff::parse_and_validate_ventoy_json;
 use velru_core::model::UsbIdentityMarker;
 use velru_core::policy::{validate_url, UrlPolicy};
 use velru_core::ports::SignatureVerifierPort;
-use velru_core::verification::is_valid_sha256_hex;
+pub use velru_core::release::*;
+use velru_core::verification::{is_valid_sha256_hex, parse_gpgv_status, GpgvOutcome};
 
-pub const VELRU_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const VENTOY_VERSION: &str = "1.1.19";
-pub const VENTOY_LINUX_URL: &str =
-    "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz";
-pub const VENTOY_LINUX_SHA256: &str =
-    "7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9";
-pub const VENTOY_WINDOWS_URL: &str =
-    "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-windows.zip";
-pub const VENTOY_WINDOWS_SHA256: &str =
-    "08c5b2ffabcb81da89eb24fc3607842cb58ada3ee67579f16682208aef685b00";
 pub const MIN_USB_TARGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 pub const EMBEDDED_VENTOY_JSON: &[u8] = include_bytes!("../../../live/ventoy/ventoy.json");
 
 #[cfg(target_os = "windows")]
@@ -35,6 +28,9 @@ pub const EXPECTED_VENTOY_ARCHIVE_SHA256: &str = VENTOY_LINUX_SHA256;
 pub struct UsbDrive {
     pub device_path: String,
     pub kname: String,
+    /// Local-only kernel media sequence or Windows disk identity. Never serialize it.
+    #[serde(skip)]
+    pub media_id: String,
     pub vendor: String,
     pub model: String,
     pub size_bytes: u64,
@@ -44,177 +40,339 @@ pub struct UsbDrive {
     pub mountpoints: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseArtifactSpec {
-    pub version: String,
-    pub artifact_name: String,
-    pub ventoy_url: String,
-    pub ventoy_sha256: String,
-    pub iso_url: String,
-    pub iso_sha256: String,
+/// Detached OpenPGP signature verifier backed by `gpgv --status-fd 1` with an isolated keyring.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GpgvVerifier;
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
-/// Versioned, strictly validated release manifest metadata bound to an exact graphical ISO (`P10-02`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReleaseManifest {
-    pub schema_version: u32,
-    pub version: String,
-    pub artifact_name: String,
-    pub iso_url: String,
-    pub iso_sha256: String,
-    pub ventoy_version: String,
-    pub ventoy_linux_url: String,
-    pub ventoy_linux_sha256: String,
-    pub ventoy_windows_url: String,
-    pub ventoy_windows_sha256: String,
+impl SignatureVerifierPort for GpgvVerifier {
+    fn verify_detached(
+        &self,
+        data: &[u8],
+        signature: &[u8],
+        keyring_bytes: &[u8],
+        pinned_fingerprints: &[&str],
+    ) -> Result<GpgvOutcome, VelruError> {
+        if keyring_bytes.is_empty() || pinned_fingerprints.is_empty() {
+            return Err(VelruError::new(
+                ErrorCode::SignatureInvalid,
+                "OpenPGP keyring and pinned fingerprints must be non-empty",
+            ));
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("velru-flasher-gpgv-{}-{nanos}", std::process::id()));
+        fs::create_dir(&dir).map_err(|e| {
+            VelruError::new(
+                ErrorCode::Io,
+                format!("Failed creating gpgv sandbox dir: {e}"),
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                VelruError::new(
+                    ErrorCode::Io,
+                    format!("Failed hardening gpgv sandbox dir permissions: {e}"),
+                )
+            })?;
+        }
+        let _guard = TempDirGuard(dir.clone());
+
+        let keyring_path = dir.join("trusted.gpg");
+        let data_path = dir.join("payload");
+        let sig_path = dir.join("payload.sig");
+        fs::write(&keyring_path, keyring_bytes)
+            .and_then(|_| fs::write(&data_path, data))
+            .and_then(|_| fs::write(&sig_path, signature))
+            .map_err(|e| {
+                VelruError::new(
+                    ErrorCode::Io,
+                    format!("Failed staging gpgv verification files: {e}"),
+                )
+            })?;
+
+        let out = Command::new("gpgv")
+            .args(["--status-fd", "1", "--keyring"])
+            .arg(&keyring_path)
+            .arg("--")
+            .arg(&sig_path)
+            .arg(&data_path)
+            .output()
+            .map_err(|e| {
+                VelruError::new(
+                    ErrorCode::CommandFailed,
+                    format!("Failed executing gpgv (OpenPGP verifier required): {e}"),
+                )
+            })?;
+
+        let status_stdout = String::from_utf8_lossy(&out.stdout);
+        parse_gpgv_status(out.status.code(), &status_stdout, pinned_fingerprints)
+    }
 }
 
-/// Returns the immutable version-pinned manifest URL for a release version (never `/releases/latest/`).
-pub fn versioned_manifest_url(version: &str) -> String {
-    format!(
-        "https://github.com/loftyabhi/velru/releases/download/v{version}/velru-release-manifest.json"
+/// Optional embedded production release trust bundle provisioned by P11-01 key ceremony.
+#[derive(Debug, Clone)]
+pub struct ReleaseTrustBundle {
+    pub keyring_bytes: &'static [u8],
+    pub pinned_fingerprints: Vec<String>,
+}
+
+/// Returns the embedded production release trust bundle if provisioned at build time (`P11-01`).
+pub fn embedded_release_trust_bundle() -> Option<ReleaseTrustBundle> {
+    let (root, keyring_bytes) =
+        velru_core::catalogue::signed::embedded_trust(&GpgvVerifier).ok()??;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    velru_core::catalogue::check_metadata_window(
+        root.published_at_unix,
+        root.expires_at_unix,
+        now,
+        "release signing root",
     )
-}
-
-/// Validate a [`ReleaseManifest`] bound strictly to `expected_version` (`P10-02`).
-pub fn validate_release_manifest(
-    manifest: &ReleaseManifest,
-    expected_version: &str,
-) -> Result<ReleaseArtifactSpec, VelruError> {
-    if manifest.schema_version != 1 {
-        return Err(VelruError::new(
-            ErrorCode::PolicyRejected,
-            format!(
-                "Unsupported release manifest schema_version {}",
-                manifest.schema_version
-            ),
-        ));
-    }
-    if manifest.version != expected_version {
-        return Err(VelruError::new(
-            ErrorCode::PolicyRejected,
-            format!(
-                "Release manifest version {:?} does not match expected {:?}",
-                manifest.version, expected_version
-            ),
-        ));
-    }
-    let expected_name = format!("velru-launcher-{expected_version}-amd64.iso");
-    if manifest.artifact_name != expected_name {
-        return Err(VelruError::new(
-            ErrorCode::PolicyRejected,
-            format!(
-                "Release manifest artifact {:?} must equal {:?}",
-                manifest.artifact_name, expected_name
-            ),
-        ));
-    }
-    if manifest.iso_url.contains("/releases/latest/")
-        || !manifest.iso_url.contains(expected_version)
-    {
-        return Err(VelruError::new(
-            ErrorCode::PolicyRejected,
-            "Release ISO URL must be pinned to the exact release version (mutable `/releases/latest/` forbidden)",
-        ));
-    }
-    let iso_sha = validate_artifact_url_and_sha(&manifest.iso_url, &manifest.iso_sha256)?;
-    if manifest.ventoy_version != VENTOY_VERSION {
-        return Err(VelruError::new(
-            ErrorCode::PolicyRejected,
-            format!(
-                "Manifest Ventoy version {:?} does not match pinned {:?}",
-                manifest.ventoy_version, VENTOY_VERSION
-            ),
-        ));
-    }
-    let v_linux_sha =
-        validate_artifact_url_and_sha(&manifest.ventoy_linux_url, &manifest.ventoy_linux_sha256)?;
-    let v_win_sha = validate_artifact_url_and_sha(
-        &manifest.ventoy_windows_url,
-        &manifest.ventoy_windows_sha256,
-    )?;
-    if v_linux_sha != VENTOY_LINUX_SHA256 || v_win_sha != VENTOY_WINDOWS_SHA256 {
-        return Err(VelruError::new(
-            ErrorCode::SignatureInvalid,
-            "Manifest Ventoy archive digest does not match pinned trusted digest",
-        ));
-    }
-
-    #[cfg(target_os = "windows")]
-    let (ventoy_url, ventoy_sha256) = (manifest.ventoy_windows_url.clone(), v_win_sha);
-    #[cfg(not(target_os = "windows"))]
-    let (ventoy_url, ventoy_sha256) = (manifest.ventoy_linux_url.clone(), v_linux_sha);
-
-    Ok(ReleaseArtifactSpec {
-        version: manifest.version.clone(),
-        artifact_name: manifest.artifact_name.clone(),
-        ventoy_url,
-        ventoy_sha256,
-        iso_url: manifest.iso_url.clone(),
-        iso_sha256: iso_sha,
+    .ok()?;
+    Some(ReleaseTrustBundle {
+        keyring_bytes,
+        pinned_fingerprints: root.catalogue_key_fingerprints,
     })
 }
 
-/// Parse and cryptographically verify a detached OpenPGP-signed release manifest (`P10-02`).
-pub fn parse_and_verify_signed_release_manifest(
-    manifest_bytes: &[u8],
-    sig_bytes: &[u8],
+/// Fetch and cryptographically verify a versioned HTTPS release manifest and detached `.sig` (`P10-02`).
+pub fn fetch_and_verify_signed_release_manifest(
+    manifest_url: &str,
+    sig_url: &str,
     keyring_bytes: &[u8],
     pinned_fingerprints: &[&str],
     expected_version: &str,
     verifier: &dyn SignatureVerifierPort,
 ) -> Result<ReleaseArtifactSpec, VelruError> {
-    if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+    validate_url(manifest_url.trim(), &UrlPolicy::StrictPublicHttps)?;
+    validate_url(sig_url.trim(), &UrlPolicy::StrictPublicHttps)?;
+    if manifest_url.contains("/releases/latest/") || sig_url.contains("/releases/latest/") {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
-            "Release manifest exceeds maximum permitted byte bound",
+            "Refusing mutable `/releases/latest/` manifest or signature URL",
         ));
     }
-    verifier.verify_detached(
-        manifest_bytes,
-        sig_bytes,
+    if keyring_bytes.is_empty() || pinned_fingerprints.is_empty() {
+        return Err(VelruError::new(
+            ErrorCode::SignatureInvalid,
+            "Release manifest verification requires a non-empty keyring and pinned fingerprint",
+        ));
+    }
+    let fetch_bounded = |url: &str, label: &str| -> Result<Vec<u8>, VelruError> {
+        let resp = ureq::get(url.trim()).call().map_err(|e| {
+            VelruError::new(
+                ErrorCode::NetworkOffline,
+                format!("Failed fetching {label}: {e}"),
+            )
+        })?;
+        let mut raw = Vec::new();
+        resp.into_reader()
+            .take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| VelruError::new(ErrorCode::Io, format!("{label} read failed: {e}")))?;
+        if raw.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                format!("Fetched {label} exceeds size limit"),
+            ));
+        }
+        Ok(raw)
+    };
+    let manifest_bytes = fetch_bounded(manifest_url, "versioned release manifest")?;
+    let sig_bytes = fetch_bounded(sig_url, "release manifest signature")?;
+    parse_and_verify_signed_release_manifest(
+        &manifest_bytes,
+        &sig_bytes,
         keyring_bytes,
         pinned_fingerprints,
-    )?;
-    let manifest: ReleaseManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
-        VelruError::new(ErrorCode::Io, format!("Invalid release manifest JSON: {e}"))
-    })?;
-    validate_release_manifest(&manifest, expected_version)
+        expected_version,
+        verifier,
+    )
 }
 
-/// Fetch and validate an HTTPS JSON release manifest (pinned to `expected_version`).
-pub fn fetch_versioned_release_manifest(
-    manifest_url: &str,
-    expected_version: &str,
-) -> Result<ReleaseArtifactSpec, VelruError> {
-    validate_url(manifest_url.trim(), &UrlPolicy::StrictPublicHttps)?;
-    if manifest_url.contains("/releases/latest/") {
-        return Err(VelruError::new(
-            ErrorCode::PolicyRejected,
-            "Refusing mutable `/releases/latest/` manifest URL",
-        ));
+/// Return true if a mountpoint represents an OS, boot, live-medium, or swap mount that must never be formatted.
+pub fn is_system_mountpoint(mp: &str) -> bool {
+    let t = mp.trim();
+    if t.is_empty() {
+        return false;
     }
-    let resp = ureq::get(manifest_url.trim()).call().map_err(|e| {
-        VelruError::new(
-            ErrorCode::NetworkOffline,
-            format!("Failed fetching versioned release manifest: {e}"),
-        )
-    })?;
-    let mut raw = Vec::new();
-    resp.into_reader()
-        .take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| VelruError::new(ErrorCode::Io, format!("Manifest read failed: {e}")))?;
-    if raw.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(VelruError::new(
-            ErrorCode::PolicyRejected,
-            "Fetched manifest exceeds size limit",
-        ));
+    if t.eq_ignore_ascii_case("[SWAP]")
+        || t.eq_ignore_ascii_case("C:")
+        || t.eq_ignore_ascii_case("C:\\")
+        || t.eq_ignore_ascii_case("C:/")
+    {
+        return true;
     }
-    let manifest: ReleaseManifest = serde_json::from_slice(&raw)
-        .map_err(|e| VelruError::new(ErrorCode::Io, format!("Invalid manifest JSON: {e}")))?;
-    validate_release_manifest(&manifest, expected_version)
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "/boot",
+        "/efi",
+        "/home",
+        "/usr",
+        "/var",
+        "/etc",
+        "/opt",
+        "/srv",
+        "/root",
+        "/tmp",
+        "/cdrom",
+        "/run/live",
+        "/usr/lib/live",
+        "/lib/live",
+    ];
+    t == "/"
+        || SYSTEM_PREFIXES
+            .iter()
+            .any(|p| t == *p || t.starts_with(&format!("{p}/")))
+}
+
+fn collect_node_mounts(node: &serde_json::Value, out: &mut Vec<String>) {
+    let mut push_unique = |s: &str| {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+    if let Some(mps) = node.get("mountpoints").and_then(|v| v.as_array()) {
+        for mp in mps {
+            if let Some(s) = mp.as_str() {
+                push_unique(s);
+            }
+        }
+    }
+    if let Some(mp) = node.get("mountpoint").and_then(|v| v.as_str()) {
+        push_unique(mp);
+    }
+    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        for child in children {
+            collect_node_mounts(child, out);
+        }
+    }
+}
+
+/// Parse `lsblk -J` JSON output (tree with `children` and/or flat entries with `pkname`) into [`UsbDrive`] records.
+pub fn parse_lsblk_drives(raw: &[u8]) -> Result<Vec<UsbDrive>, VelruError> {
+    let val: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("Invalid lsblk JSON output: {e}")))?;
+    let Some(arr) = val.get("blockdevices").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+
+    // Collect flat fallback mounts keyed by `pkname` in case `lsblk` omitted tree nesting.
+    let mut flat_child_mounts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for dev in arr {
+        let dtype = dev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if dtype == "disk" {
+            continue;
+        }
+        if let Some(pk) = dev
+            .get("pkname")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let entry = flat_child_mounts.entry(pk.to_string()).or_default();
+            collect_node_mounts(dev, entry);
+        }
+    }
+
+    let mut out = Vec::new();
+    for dev in arr {
+        let dtype = dev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if dtype != "disk" {
+            continue;
+        }
+        let path = dev
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let kname = dev
+            .get("kname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let name = dev
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let removable = dev
+            .get("rm")
+            .and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n != 0)))
+            .unwrap_or(false);
+        let transport = dev
+            .get("tran")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let size_bytes = dev
+            .get("size")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or(0);
+        let vendor = dev
+            .get("vendor")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let model = dev
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("USB Drive")
+            .trim()
+            .to_string();
+
+        let mut mountpoints = Vec::new();
+        collect_node_mounts(dev, &mut mountpoints);
+
+        let short_kname = kname.rsplit('/').next().unwrap_or(kname.as_str());
+        let short_name = name.rsplit('/').next().unwrap_or(name.as_str());
+        for key in [
+            kname.as_str(),
+            short_kname,
+            name.as_str(),
+            short_name,
+            path.as_str(),
+        ] {
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(extra) = flat_child_mounts.get(key) {
+                for mp in extra {
+                    if !mountpoints.iter().any(|m| m == mp) {
+                        mountpoints.push(mp.clone());
+                    }
+                }
+            }
+        }
+
+        let has_system_mount = mountpoints.iter().any(|m| is_system_mountpoint(m));
+        out.push(UsbDrive {
+            device_path: path,
+            media_id: String::new(),
+            kname,
+            vendor,
+            model,
+            size_bytes,
+            transport,
+            removable,
+            has_system_mount,
+            mountpoints,
+        });
+    }
+    Ok(out)
 }
 
 /// Strictly validates that a candidate drive is an external removable USB >= 4 GiB with no system mounts.
@@ -234,16 +392,7 @@ pub fn is_safe_usb_target(drive: &UsbDrive) -> Result<(), VelruError> {
             ),
         ));
     }
-    if drive.has_system_mount
-        || drive.mountpoints.iter().any(|m| {
-            let t = m.trim();
-            t == "/"
-                || t == "/boot"
-                || t == "/boot/efi"
-                || t == "/home"
-                || t.eq_ignore_ascii_case("C:\\")
-        })
-    {
+    if drive.has_system_mount || drive.mountpoints.iter().any(|m| is_system_mountpoint(m)) {
         return Err(VelruError::new(
             ErrorCode::InternalStoragePolicyFailed,
             format!("Refusing system-mounted drive {}", drive.device_path),
@@ -291,7 +440,14 @@ pub fn verify_stable_target(
             ),
         ));
     }
-    if matches.len() > 1 {
+    if matches.len() > 1
+        || (!expected.media_id.is_empty()
+            && live_scan
+                .iter()
+                .filter(|d| d.media_id == expected.media_id)
+                .count()
+                > 1)
+    {
         return Err(VelruError::new(
             ErrorCode::UsbIdentityAmbiguous,
             format!(
@@ -302,7 +458,8 @@ pub fn verify_stable_target(
     }
     let current = matches[0];
     is_safe_usb_target(current)?;
-    if current.size_bytes != expected.size_bytes
+    if current.media_id != expected.media_id
+        || current.size_bytes != expected.size_bytes
         || current.vendor != expected.vendor
         || current.model != expected.model
     {
@@ -363,21 +520,6 @@ pub fn user_private_cache_dir() -> Result<std::path::PathBuf, VelruError> {
     Ok(dir)
 }
 
-pub fn validate_artifact_url_and_sha(
-    url_str: &str,
-    sha256_hex: &str,
-) -> Result<String, VelruError> {
-    validate_url(url_str.trim(), &UrlPolicy::StrictPublicHttps)?;
-    let lower = sha256_hex.trim().to_ascii_lowercase();
-    if !is_valid_sha256_hex(&lower) {
-        return Err(VelruError::new(
-            ErrorCode::SignatureInvalid,
-            "Expected SHA-256 must be 64 hexadecimal characters",
-        ));
-    }
-    Ok(lower)
-}
-
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, VelruError> {
     let expected = expected_hex.trim().to_ascii_lowercase();
     if !is_valid_sha256_hex(&expected) {
@@ -424,6 +566,7 @@ pub fn download_and_verify_https(
     expected_sha256: &str,
     dest_path: &Path,
     max_bytes: u64,
+    progress: impl Fn(u64, u64),
 ) -> Result<u64, VelruError> {
     let expected = validate_artifact_url_and_sha(url_str, expected_sha256)?;
     let parent = dest_path.parent().ok_or_else(|| {
@@ -445,10 +588,13 @@ pub fn download_and_verify_https(
         VelruError::new(ErrorCode::NetworkOffline, format!("HTTPS GET failed: {e}"))
     })?;
 
+    let length = resp
+        .header("Content-Length")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(max_bytes);
     let mut reader = resp.into_reader().take(max_bytes.saturating_add(1));
     let mut out = OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .open(&part_path)
         .map_err(|e| VelruError::new(ErrorCode::Io, format!("Failed creating temp file: {e}")))?;
@@ -462,6 +608,9 @@ pub fn download_and_verify_https(
             .map_err(|e| VelruError::new(ErrorCode::Io, format!("Stream read failed: {e}")))?;
         if n == 0 {
             break;
+        }
+        if total == 0 || total / 1048576 != (total + n as u64) / 1048576 {
+            progress(total + n as u64, length);
         }
         total = total.saturating_add(n as u64);
         if total > max_bytes {
@@ -521,12 +670,14 @@ pub fn write_managed_usb_payload(
     let target_iso = bootable_dir.join("velru-launcher.iso");
     fs::copy(iso_source, &target_iso)
         .map_err(|e| VelruError::new(ErrorCode::Io, format!("Failed copying launcher ISO: {e}")))?;
-    if let Ok(f) = File::open(&target_iso) {
-        let _ = f.sync_all();
-    }
+    OpenOptions::new()
+        .write(true)
+        .open(&target_iso)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("Launcher flush failed: {e}")))?;
 
     let target_vjson = ventoy_dir.join("ventoy.json");
-    fs::write(target_vjson, ventoy_json)
+    fs::write(&target_vjson, ventoy_json)
         .map_err(|e| VelruError::new(ErrorCode::Io, format!("Failed writing ventoy.json: {e}")))?;
 
     let marker = UsbIdentityMarker {
@@ -539,7 +690,177 @@ pub fn write_managed_usb_payload(
     fs::write(state_dir.join("usb-identity.json"), marker_bytes)
         .map_err(|e| VelruError::new(ErrorCode::Io, format!("Failed writing USB marker: {e}")))?;
 
+    for path in [target_vjson, state_dir.join("usb-identity.json")] {
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| VelruError::new(ErrorCode::Io, format!("Metadata flush failed: {e}")))?;
+    }
     // Mandatory post-write readback verification
     verify_file_sha256(&target_iso, &normalized_sha)?;
     Ok(())
+}
+
+/// Returns the documented Windows `Ventoy2Disk.exe` CLI arguments (`VTOYCLI /I /PhyDrive:<N> /GPT`).
+///
+/// Secure Boot support is enabled by default in Ventoy CLI (`/NOSB` disables it; `/SECB` is invalid).
+pub fn windows_ventoy_cli_args(disk_num: u64) -> Vec<String> {
+    vec![
+        "VTOYCLI".to_string(),
+        "/I".to_string(),
+        format!("/PhyDrive:{disk_num}"),
+        "/GPT".to_string(),
+    ]
+}
+
+/// Validate `Ventoy2Disk.exe VTOYCLI` completion marker (`cli_done.txt` must contain `"0"`).
+pub fn validate_ventoy_cli_done(done_contents: &str) -> Result<(), VelruError> {
+    match done_contents.trim() {
+        "0" => Ok(()),
+        other => Err(VelruError::new(
+            ErrorCode::CommandFailed,
+            format!("Ventoy2Disk.exe did not report completion success (cli_done.txt={other:?})"),
+        )),
+    }
+}
+
+/// Build an elevated PowerShell script that revalidates USB hardware identity inside UAC before running `Ventoy2Disk.exe`.
+pub fn build_windows_elevated_ps_script(
+    archive: &Path,
+    expected_drive: &UsbDrive,
+    disk_num: u64,
+) -> String {
+    let archive_esc = archive.to_string_lossy().replace('\'', "''");
+    let media_esc = expected_drive.media_id.replace('\'', "''");
+    let model_esc = expected_drive.model.trim().replace('\'', "''");
+    let args_ps = windows_ventoy_cli_args(disk_num)
+        .into_iter()
+        .map(|a| format!("'{a}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$work = Join-Path $env:ProgramFiles ('Velru-' + [Guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
+try {{
+$zip = Join-Path $work 'ventoy.zip'
+Copy-Item -LiteralPath '{archive_esc}' -Destination $zip
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '{VENTOY_WINDOWS_SHA256}') {{exit 41}}
+Expand-Archive -LiteralPath $zip -DestinationPath $work
+$dir = Join-Path $work 'ventoy-{VENTOY_VERSION}'
+$exe = Join-Path $dir 'Ventoy2Disk.exe'
+$physical = Get-CimInstance Win32_DiskDrive -Filter 'Index = {disk_num}'
+if ($null -eq $physical -or $physical.Capabilities -notcontains 7) {{exit 42}}
+$d = Get-Disk -Number {disk_num}
+if (!$d.UniqueId -or $d.UniqueId.Trim() -ne '{media_esc}') {{exit 42}}
+if ($null -eq $d -or $d.BusType -ne 'USB' -or $d.IsSystem -or $d.IsBoot -or $d.Size -ne {size}) {{ exit 42 }}
+$model = if ($null -eq $d.FriendlyName) {{ '' }} else {{ $d.FriendlyName.Trim() }}
+if ($model -ne '{model_esc}') {{ exit 42 }}
+$parts = @(Get-Partition -DiskNumber {disk_num} -ErrorAction Stop)
+foreach ($pt in $parts) {{
+    if ($pt.IsSystem -or $pt.IsBoot -or $pt.DriveLetter -eq 'C') {{ exit 43 }}
+}}
+Set-Location -LiteralPath $dir
+Remove-Item -LiteralPath 'cli_done.txt','cli_log.txt' -Force -ErrorAction SilentlyContinue
+$p = Start-Process -FilePath $exe -ArgumentList @({args_ps}) -WorkingDirectory $dir -PassThru -Wait
+$rc = $p.ExitCode
+if ($rc -ne 0) {{ exit $rc }}
+if (-not (Test-Path -LiteralPath 'cli_done.txt')) {{ exit 44 }}
+$done = (Get-Content -LiteralPath 'cli_done.txt' -Raw).Trim()
+if ($done -ne '0') {{ exit 45 }}
+}} finally {{
+    Set-Location -LiteralPath $env:ProgramFiles
+    Remove-Item -LiteralPath $work -Recurse -Force
+}}
+exit 0
+"#,
+        size = expected_drive.size_bytes
+    )
+}
+
+/// Flasher GUI state separated for deterministic unit testing of safety resets.
+#[derive(Debug, Clone)]
+pub struct FlashUiState {
+    pub drives: Vec<UsbDrive>,
+    pub selected_device: String,
+    pub use_local_iso: bool,
+    pub iso_path: String,
+    pub iso_sha256: String,
+    pub confirm_erase: bool,
+    pub busy: bool,
+    pub dark_mode: bool,
+    pub status_title: String,
+    pub status_detail: String,
+    pub status_tone: String,
+    pub progress: i32,
+}
+
+impl FlashUiState {
+    pub fn new(drives: Vec<UsbDrive>) -> Self {
+        let selected_device = drives
+            .first()
+            .map(|d| d.device_path.clone())
+            .unwrap_or_default();
+        Self {
+            drives,
+            selected_device,
+            use_local_iso: true,
+            iso_path: String::new(),
+            iso_sha256: String::new(),
+            confirm_erase: false,
+            busy: false,
+            dark_mode: false,
+            status_title: "Ready to provision".to_string(),
+            status_detail: "Select a removable USB drive and verify launcher ISO checksum."
+                .to_string(),
+            status_tone: "info".to_string(),
+            progress: 0,
+        }
+    }
+
+    /// Select a drive and always clear erase confirmation whenever the selected device changes.
+    pub fn select_drive(&mut self, device_path: &str) {
+        if self.selected_device != device_path {
+            self.selected_device = device_path.to_string();
+            self.confirm_erase = false;
+        }
+    }
+
+    /// Update discovered drives and clear erase confirmation if the selected drive disappeared or changed identity.
+    pub fn apply_refreshed_drives(&mut self, new_drives: Vec<UsbDrive>) {
+        let prev_selected = self
+            .drives
+            .iter()
+            .find(|d| d.device_path == self.selected_device)
+            .cloned();
+        self.drives = new_drives;
+
+        let matching_current = self
+            .drives
+            .iter()
+            .find(|d| d.device_path == self.selected_device);
+
+        let identity_unchanged = match (prev_selected, matching_current) {
+            (Some(prev), Some(curr)) => {
+                prev.kname == curr.kname
+                    && prev.media_id == curr.media_id
+                    && prev.vendor == curr.vendor
+                    && prev.model == curr.model
+                    && prev.size_bytes == curr.size_bytes
+            }
+            _ => false,
+        };
+
+        if matching_current.is_none() {
+            self.selected_device = self
+                .drives
+                .first()
+                .map(|x| x.device_path.clone())
+                .unwrap_or_default();
+        }
+        if !identity_unchanged {
+            self.confirm_erase = false;
+        }
+    }
 }

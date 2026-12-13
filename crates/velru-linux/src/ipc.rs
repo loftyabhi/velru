@@ -258,7 +258,8 @@ impl LinuxHelperServer {
                                 };
                                 if matches!(
                                     env.request,
-                                    HelperRequest::TransferEmbeddedRelease { .. }
+                                    HelperRequest::StageLauncher { .. }
+                                        | HelperRequest::TransferEmbeddedRelease { .. }
                                         | HelperRequest::ImportCustomUrl { .. }
                                 ) {
                                     controls.cancel_flag.store(false, Ordering::SeqCst);

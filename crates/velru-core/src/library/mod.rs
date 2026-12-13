@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::catalogue::CompatibilitySupport;
 use crate::download::{JobRecord, JobState};
 use crate::error::{ErrorCode, VelruError};
 use crate::model::{VerifiedMount, VerifiedUsbSession};
@@ -37,6 +38,8 @@ pub struct PublishIntent {
     pub trusted_catalogue_version: Option<u64>,
     pub explicit_acknowledgement: bool,
     pub compatibility_evidence_ids: Vec<String>,
+    #[serde(default)]
+    pub secure_boot_support: Option<CompatibilitySupport>,
     pub phase: PublishPhase,
     pub created_at_unix: u64,
 }
@@ -175,6 +178,7 @@ pub fn publish_verified_image(
         trusted_catalogue_version: job.trusted_catalogue_version,
         explicit_acknowledgement: job.explicit_acknowledgement,
         compatibility_evidence_ids: job.compatibility_evidence_ids.clone(),
+        secure_boot_support: job.secure_boot_support,
         phase: PublishPhase::Prepared,
         created_at_unix: now_unix,
     };
@@ -259,6 +263,7 @@ fn build_receipt_from_intent(intent: &PublishIntent, verified_at_unix: u64) -> I
         verified_at_unix,
         explicit_acknowledgement: intent.explicit_acknowledgement,
         compatibility_evidence_ids: intent.compatibility_evidence_ids.clone(),
+        secure_boot_support: intent.secure_boot_support,
     }
 }
 
@@ -482,6 +487,15 @@ pub fn verify_library_image(
             format!("Corrupt receipt {receipt_rel}: {e}"),
         )
     })?;
+    if receipt.schema_version != 1
+        || receipt.image_id != clean_id
+        || receipt.generated_name != format!("{clean_id}.iso")
+    {
+        return Err(VelruError::new(
+            ErrorCode::InvalidManagedPath,
+            "Receipt does not match requested image",
+        ));
+    }
     let image_rel = format!("bootable/images/{}", receipt.generated_name);
     validate_managed_rel_path(&image_rel)?;
     let (sz, sha) = store.stream_sha256(session, mount, &image_rel)?;

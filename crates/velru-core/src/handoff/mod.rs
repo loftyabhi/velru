@@ -3,12 +3,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::catalogue::{embedded_fixture_catalogue, CompatibilitySupport};
 use crate::error::{ErrorCode, VelruError};
 use crate::library::verify_library_image;
 use crate::model::{FirmwareMode, SecureBootState, VerifiedMount, VerifiedUsbSession};
 use crate::policy::path_guard::validate_managed_rel_path;
 use crate::ports::DurableUsbStore;
-use crate::verification::TrustTier;
+use crate::verification::{receipt_secure_boot_support, TrustTier};
 
 /// Baseline search root for Ventoy ISO discovery (§4.1 / §9.1).
 pub const VELRU_SEARCH_ROOT: &str = "/bootable";
@@ -305,11 +306,23 @@ pub fn create_boot_plan(
             "UEFI Secure Boot state is Unknown; refusing managed hand-off (§9.4)",
         ));
     }
-    if secure_boot == SecureBootState::Enabled && receipt.trust_tier == TrustTier::Unverified {
-        return Err(VelruError::new(
-            ErrorCode::PolicyRejected,
-            "Refusing managed hand-off for unverified custom image while Secure Boot is enabled (§9.4 / S-06)",
-        ));
+    if secure_boot == SecureBootState::Enabled {
+        if receipt.trust_tier != TrustTier::PublisherVerified {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Refusing managed hand-off for image without publisher signature verification while Secure Boot is enabled (§9.4 / S-06)",
+            ));
+        }
+        let sb_support = receipt_secure_boot_support(&receipt, &embedded_fixture_catalogue());
+        if sb_support != CompatibilitySupport::Supported {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                format!(
+                    "Refusing managed hand-off while Secure Boot is enabled: Secure Boot compatibility is {:?} (publisher verification is separate from Secure Boot compatibility)",
+                    sb_support
+                ),
+            ));
+        }
     }
 
     let menu_entry_path = format!("/bootable/images/{}", receipt.generated_name);
@@ -379,6 +392,7 @@ pub fn prepare_for_reboot(
     plan_id: &str,
     confirm: bool,
     dry_run: bool,
+    current: (FirmwareMode, SecureBootState),
 ) -> Result<BootPlan, VelruError> {
     if !confirm {
         return Err(VelruError::new(
@@ -397,6 +411,15 @@ pub fn prepare_for_reboot(
         )
     })?;
 
+    if plan.plan_id != plan_id
+        || (plan.firmware, plan.secure_boot) != current
+        || (plan.firmware == FirmwareMode::Uefi && plan.secure_boot == SecureBootState::Unknown)
+    {
+        return Err(VelruError::new(
+            ErrorCode::BootConfigInvalid,
+            "Boot environment changed. Prepare a new plan.",
+        ));
+    }
     if plan.state != BootPlanState::Ready {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
@@ -432,7 +455,20 @@ pub fn prepare_for_reboot(
 
     // Re-read & rehash the target ISO immediately before reboot (§9.2).
     let receipt = verify_library_image(store, session, mount, &plan.image_id)?;
-    if receipt.actual_sha256 != plan.actual_sha256 {
+    if plan.secure_boot == SecureBootState::Enabled
+        && receipt_secure_boot_support(&receipt, &embedded_fixture_catalogue())
+            != CompatibilitySupport::Supported
+    {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "No strict Secure Boot evidence for this image",
+        ));
+    }
+    if receipt.image_id != plan.image_id
+        || receipt.generated_name != plan.generated_name
+        || receipt.trust_tier != plan.trust_tier
+        || receipt.actual_sha256 != plan.actual_sha256
+    {
         return Err(VelruError::new(
             ErrorCode::ImageHashMismatch,
             "BootPlan SHA-256 differs from current library receipt",

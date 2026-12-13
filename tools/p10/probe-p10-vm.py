@@ -9,7 +9,6 @@ import time
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("image", type=Path)
-parser.add_argument("proof_cd", type=Path)
 parser.add_argument("--firmware", choices=["uefi", "bios"], default="uefi")
 parser.add_argument("--ram-mib", type=int, default=4096)
 parser.add_argument("--writable-usb", action="store_true")
@@ -28,6 +27,7 @@ print(f"Booting P10 graphical check (firmware={args.firmware}, accel={accel}, ra
 
 qemu_cmd = [
     "qemu-system-x86_64",
+    "-smbios", "type=1,product=VelruP10Test",
     "-accel", accel,
     "-m", str(args.ram_mib),
     "-smp", "2",
@@ -38,7 +38,6 @@ qemu_cmd = [
     "-device", "qemu-xhci,id=xhci",
     "-drive", f"if=none,id=stick,format=raw,snapshot={snap_flag},file={args.image}",
     "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=1",
-    "-drive", f"media=cdrom,format=raw,readonly=on,file={args.proof_cd}",
     "-nic", "none",
 ]
 
@@ -68,11 +67,6 @@ vm = subprocess.Popen(qemu_cmd)
 sock = socket.socket(socket.AF_UNIX)
 sock.settimeout(10)
 
-KEYMAP = {
-    " ": "spc", "-": "minus", "=": "equal", "/": "slash", ".": "dot",
-    "_": "shift-minus", "\n": "ret", "&": "shift-7", "|": "shift-backslash",
-}
-
 def read_prompt():
     buf = b""
     while not buf.endswith(b"(qemu) "):
@@ -88,18 +82,6 @@ def hmp(cmd):
 
 def key(k):
     hmp(f"sendkey {k}")
-
-def write_line(text):
-    for ch in text:
-        if ch in KEYMAP:
-            k = KEYMAP[ch]
-        elif ch.isupper():
-            k = f"shift-{ch.lower()}"
-        else:
-            k = ch
-        key(k)
-        time.sleep(0.02)
-    key("ret")
 
 def capture():
     if screen.exists():
@@ -135,39 +117,16 @@ try:
             key("ret")
             ventoy_rets += 1
 
-    # Switch cleanly to VT2 so VT1 stays free for X11 + velru-ui autostart
+    # Only the disposable CI build carries the serial guest check.
     deadline = time.monotonic() + (300 if accel == "kvm" else 720)
-    attempts = 0
-    time.sleep(18 if accel == "kvm" else 40)
-    key("ctrl-alt-f2")
     while time.monotonic() < deadline:
         text = serial_text()
+        if "VELRU_P10_FAIL" in text:
+            raise RuntimeError(f"Guest P10 check failed:\n{text[-4000:]}")
         if "VELRU_P10_OK" in text:
             print(text[text.index("VELRU_P10_BEGIN"):], flush=True)
             break
-        if "VELRU_P10_FAIL" in text:
-            raise RuntimeError(f"Guest P10 check failed:\n{text[-4000:]}")
-        if "VELRU_P10_BEGIN" in text:
-            time.sleep(2)
-            continue
-        state = capture()
-        tail = state.rstrip()[-180:]
-        last_line = next((l.strip() for l in reversed(tail.splitlines()) if l.strip()), "")
-        if last_line.endswith("login:"):
-            write_line("user")
-            time.sleep(2)
-            write_line("live")
-        elif "~$" in last_line or "~#" in last_line or last_line.endswith(("$", "#")) or attempts % 4 == 2:
-            key("ctrl-c")
-            time.sleep(0.2)
-            key("ctrl-u")
-            write_line("sudo -n mount -r -L P10PROOF /mnt && sudo -n sh /mnt/proof.sh")
-        elif attempts % 5 == 0:
-            key("ctrl-alt-f2")
-            time.sleep(0.5)
-            key("ret")
-        attempts += 1
-        time.sleep(5)
+        time.sleep(2)
 
     text = serial_text()
     if "VELRU_P10_OK" not in text:

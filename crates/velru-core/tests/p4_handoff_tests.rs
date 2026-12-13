@@ -455,6 +455,7 @@ fn seed_published_image(
         trusted_catalogue_version: Some(1),
         explicit_acknowledgement: trust_tier == TrustTier::Unverified,
         compatibility_evidence_ids: vec![],
+        secure_boot_support: None,
     };
     publish_verified_image(
         store,
@@ -577,7 +578,21 @@ fn p4_02_boot_plan_and_reboot_gates_prevent_unsafe_or_unconfirmed_reboot() {
     .unwrap_err();
     assert_eq!(err_unk.code, ErrorCode::BootConfigInvalid);
 
-    // Happy-path plan creation with UEFI + SecureBoot=Enabled + PublisherVerified.
+    // Publisher verification alone cannot establish strict boot compatibility.
+    assert_eq!(
+        prepare_boot_plan(
+            &probe,
+            &mounter,
+            &store,
+            &mint_rec.image_id,
+            BootPlanMode::ManualGuided
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::PolicyRejected
+    );
+    probe.0.lock().unwrap().secure_boot = SecureBootState::Disabled;
+    // The same verified image can be handed off on a system with enforcement disabled.
     let plan = prepare_boot_plan(
         &probe,
         &mounter,
@@ -622,6 +637,7 @@ fn p4_02_boot_plan_and_reboot_gates_prevent_unsafe_or_unconfirmed_reboot() {
         trusted_catalogue_version: Some(1),
         explicit_acknowledgement: false,
         compatibility_evidence_ids: vec![],
+        secure_boot_support: None,
         phase: PublishPhase::ImageMoved,
         created_at_unix: 1000,
     };
@@ -660,6 +676,7 @@ fn p4_02_boot_plan_and_reboot_gates_prevent_unsafe_or_unconfirmed_reboot() {
             &plan.plan_id,
             true,
             true,
+            (plan.firmware, plan.secure_boot),
         )
         .unwrap_err()
         .code,
@@ -667,6 +684,21 @@ fn p4_02_boot_plan_and_reboot_gates_prevent_unsafe_or_unconfirmed_reboot() {
     );
     *probe.0.lock().unwrap() = inv.clone();
 
+    assert_eq!(
+        execute_reboot_plan(
+            &probe,
+            &mounter,
+            &store,
+            &rebooter,
+            &plan.plan_id,
+            true,
+            true
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::BootConfigInvalid
+    );
+    probe.0.lock().unwrap().secure_boot = SecureBootState::Disabled;
     // --dry-run must pass without changing state or calling reboot/unmount.
     let dry = execute_reboot_plan(
         &probe,
@@ -835,6 +867,7 @@ fake\n\
         "fedora-workstation-44-x86_64",
         None,
         None,
+        None,
     )
     .unwrap_err();
     assert_eq!(dl_err.code, ErrorCode::ImageHashMismatch);
@@ -904,4 +937,40 @@ fake\n\
             .code,
         ErrorCode::InvalidManagedPath
     );
+}
+
+#[test]
+fn removal_rejects_a_mismatched_receipt_and_only_deletes_the_selected_iso() {
+    use velru_core::app::remove_library_image;
+    let inv = build_inventory(FirmwareMode::Uefi, SecureBootState::Disabled, "11111111-01");
+    let probe = MockProbe(Mutex::new(inv.clone()));
+    let mounter = MockMount::default();
+    let store = MemStore::with_launcher_iso();
+    let (session, mount) = verified_mount(&inv, &mounter);
+    let rec = seed_published_image(
+        &store,
+        &session,
+        &mount,
+        "removal-test",
+        b"fixture",
+        TrustTier::PublisherVerified,
+        123,
+    );
+    let meta = format!("state/receipts/{}.json", rec.image_id);
+    let path = format!("bootable/images/{}", rec.generated_name);
+    let mut forged = rec.clone();
+    forged.generated_name = "../velru-launcher.iso".into();
+    store.put(&meta, &serde_json::to_vec(&forged).unwrap());
+    assert_eq!(
+        remove_library_image(&probe, &mounter, &store, &rec.image_id)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidManagedPath
+    );
+    assert!(store.get(&path).is_some());
+    store.put(&meta, &serde_json::to_vec(&rec).unwrap());
+    remove_library_image(&probe, &mounter, &store, &rec.image_id).unwrap();
+    assert!(store.get(&path).is_none());
+    assert!(store.get(&meta).is_none());
+    assert!(store.get("bootable/velru-launcher.iso").is_some());
 }

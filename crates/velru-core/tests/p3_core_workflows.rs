@@ -447,6 +447,7 @@ fn http_range_and_resume_state_machine_handles_206_200_416_and_validators() {
         trusted_catalogue_version: Some(1),
         explicit_acknowledgement: false,
         compatibility_evidence_ids: vec![],
+        secure_boot_support: None,
     };
     // Weak ETag must refuse unsafe splice and restart from 0.
     assert_eq!(plan_resume(&job, 100), ResumePlan::FreshStart);
@@ -594,6 +595,7 @@ fn durable_publish_recovers_from_crash_at_every_commit_boundary() {
         trusted_catalogue_version: Some(1),
         explicit_acknowledgement: false,
         compatibility_evidence_ids: vec![],
+        secure_boot_support: None,
     };
 
     // 1. Crash after Prepared: staging remains intact, target is NOT exposed.

@@ -17,4 +17,5 @@ pub mod library;
 pub mod model;
 pub mod policy;
 pub mod ports;
+pub mod release;
 pub mod verification;

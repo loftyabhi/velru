@@ -1,20 +1,20 @@
-# Velru — remaining work and development roadmap (P9–P13)
+# Velru — remaining work and development roadmap (P9–P14)
 
-**Status:** Software implementation and virtual CI integration complete for P9, P10 graphical ISO & flasher VM verification (`49093119012` UEFI + SeaBIOS), P11 compliance/packaging, P12 telemetry/Pages, and P13 software regression checks (`P9`–`P13` test reports in `docs/testing/`). Offline production root key custody (`P11-01`), Windows VM live provisioning (`P10-04`), multi-GB Mint/Ubuntu/Fedora leakage (`P10-05`), and physical real-hardware testing remain gated on the human operator.
+P9–P13 record previous milestones. The latest changes still require fresh CI and VM results. See [P14 verification and release procedure](testing/P14.md) for the current build.
 
 ## P9 — Complete real GUI functionality (highest priority)
 
 - [x] **P9-01 — Critical:** Connect Slint download, progress, pause, resume, retry, cancellation and recovery to real persisted Rust jobs via a narrow authenticated helper API; keep UI responsive during I/O.
 - [x] **P9-02 — Critical:** Replace simulated verification, library mutation, URL/local ISO imports and demo receipts with actual managed operations. Isolate all demo/fault scenarios from release runtime. Never display success without a real verified receipt.
 - [x] **P9-03 — High:** Implement actual NetworkManager discovery/connect/disconnect, offline state and error handling; never log or retain Wi-Fi secrets unnecessarily.
-- [x] **P9-04 — High:** Apply supported language/keyboard settings, test input and real system terminal launch/return; keep terminal unprivileged without unrestricted disk/sudo access.
+- [ ] **P9-04 — High:** Apply supported language/keyboard settings, test input and real system terminal launch/return; keep terminal unprivileged without unrestricted disk/sudo access. Setup, navigation and common actions are localized. Some diagnostics and secondary screens remain English.
 - [x] **Exit:** End-to-end GUI tests against mock/IPC helper backends, including failure, pause/resume, local USB ISO import, Wi-Fi modal secret wipe, and cancellation (`ui_flows`, `p6_ipc_policy`, `p5_fault_injection`).
 
 ## P10 — USB creator hardening and full virtual integration
 
 - [x] **P10-01 — Critical:** Re-discover target and verify stable identity immediately before and inside privileged formatting; reject disconnect/replacement, ambiguity, system disks and unexpected mounts. Reverify trusted Ventoy archive at privilege boundary; validate resulting partition identity, payload readback, flush and unmount outcomes.
 - [x] **P10-02 — Critical:** Replace the old console ISO digest in [flasher engine](../crates/velru-flasher/src/engine.rs) with versioned, authenticated `ReleaseManifest` metadata bound to the exact graphical artifact version (`velru-flasher verify-manifest`).
-- [x] **P10-03 — Critical:** Graphical P8 QEMU/OVMF/SeaBIOS harness ([`p10-graphical-vm.yml`](../.github/workflows/p10-graphical-vm.yml), `tools/p10/`) verified on GitHub Actions run `49093119012` (`7bc47be`: UEFI + SeaBIOS VMs + `< 1 GiB` ISO build + flasher loop test all passed) alongside retained `p2-vm-smoke.yml`.
+- [x] **P10-03 — Critical:** Graphical P8 QEMU/OVMF/SeaBIOS harness ([`p10-graphical-vm.yml`](../.github/workflows/p10-graphical-vm.yml), `tools/p10/`) verified on GitHub Actions run `49093119012` (`7bc47be`: UEFI + SeaBIOS VMs + `< 1 GiB` ISO build + manifest and VM checks passed on that revision) alongside retained `p2-vm-smoke.yml`.
 - [ ] **P10-04 — High:** `.deb` install check in Debian `trixie` and manifest/ISO CLI dry-run checks wired in CI; run Windows VM USB provisioning test when Windows VM runner/hardware test is executed.
 - [ ] **P10-05 — High:** Full multi-GB Mint/Ubuntu/Fedora download-to-install VM workflows remain open (Debian P1-11 leakage passed; Mint/Ubuntu/Fedora retain `Untested` Secure Boot verdicts until installed & verified).
 
@@ -35,6 +35,14 @@
 - [x] **P13-01:** Local workspace, flasher, UI, IPC, ceremony, SBOM, and P12 worker/site suites executed cleanly; CI workflows wired for candidate verification.
 - [x] **P13-02:** Security/privacy review recorded in [`docs/testing/P13.md`](testing/P13.md).
 - [x] **P13-03:** Small-screen light/dark render smoke (`1024×768` & `1366×768`), `< 1 GiB` ISO size gate, [`USER_GUIDE.md`](USER_GUIDE.md), [`P9.md`](testing/P9.md)–[`P13.md`](testing/P13.md) updated with honest physical hardware / production key limitations.
+
+## P14 — Audit follow-up
+
+- [x] Integrate signed catalogue lookup and refresh, reject invalid checkpoints, retry reviewed mirrors, and recheck strict Secure Boot eligibility at handoff.
+- [x] Recheck disk identity inside the Linux and Windows elevated processes. Run provisioning off the UI thread and implement confirmed removal of managed images.
+- [x] Stage signed launcher upgrades alongside the default ISO and add candidate assembly, verification and explicit publishing commands.
+- [ ] Re-run Rust, P8 and graphical P10 workflows on this revision. The Linux loop setup uses the provisioning script. It does not exercise the flasher's full privileged formatting path.
+- [ ] Finish localization, Windows provisioning and multi-distribution VM checks. Complete offline signing, verify the exact candidate and publish only after release approval.
 
 ## Execution order
 

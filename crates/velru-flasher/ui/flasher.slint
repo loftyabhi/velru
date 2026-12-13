@@ -127,6 +127,7 @@ component InputField inherits Rectangle {
         VerticalLayout {
             alignment: center;
             ti := TextInput {
+                read-only: FlashData.busy;
                 text <=> root.text;
                 font-size: 13px;
                 color: FlashTheme.ink;
@@ -303,6 +304,7 @@ export component FlashWindow inherits Window {
                             border-color: d.selected ? FlashTheme.accent : FlashTheme.line;
                             background: d.selected ? FlashTheme.soft : FlashTheme.panel;
                             TouchArea {
+                                enabled: !FlashData.busy;
                                 mouse-cursor: pointer;
                                 clicked => { FlashLogic.select-drive(d.device-path); }
                             }
@@ -358,11 +360,13 @@ export component FlashWindow inherits Window {
                             alignment: start;
                             ActionBtn {
                                 label: "Official pinned release (HTTPS)";
+                                enabled: !FlashData.busy;
                                 primary: !FlashData.use-local-iso;
                                 clicked => { FlashLogic.set-source-mode(false); }
                             }
                             ActionBtn {
                                 label: "Local verified ISO";
+                                enabled: !FlashData.busy;
                                 primary: FlashData.use-local-iso;
                                 clicked => { FlashLogic.set-source-mode(true); }
                             }
@@ -411,6 +415,7 @@ export component FlashWindow inherits Window {
                         }
 
                         CheckBox {
+                            enabled: !FlashData.busy;
                             text: "I confirm all existing data ONLY on the selected USB drive will be erased.";
                             checked <=> FlashData.confirm-erase;
                             toggled => { FlashLogic.toggle-confirm(self.checked); }

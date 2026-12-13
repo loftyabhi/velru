@@ -9,7 +9,7 @@ export component LibraryView inherits VerticalLayout {
     spacing: 14px;
 
     SectionHeader {
-        title: "Library";
+        title: AppData.localized("Library", "Bibliothek", "Bibliothèque", "लाइब्रेरी");
         subtitle: "Downloads and saved installation images, together.";
     }
 
@@ -82,7 +82,7 @@ export component LibraryView inherits VerticalLayout {
                     clicked => { AppLogic.navigate("verification"); }
                 }
                 VelruButton {
-                    label: "Prepare installer";
+                    label: AppData.localized("Prepare installer", "Installation vorbereiten", "Préparer l’installation", "इंस्टॉलर तैयार करें");
                     primary: true;
                     clicked => { AppLogic.navigate("handoff"); }
                 }
@@ -128,12 +128,12 @@ export component LibraryView inherits VerticalLayout {
                     spacing: 9px;
 
                     VelruButton {
-                        label: "Cancel";
+                        label: AppData.localized("Cancel", "Abbrechen", "Annuler", "रद्द करें");
                         clicked => { AppLogic.open-cancel-modal(); }
                     }
 
                     if AppData.job-state == "failed": VelruButton {
-                        label: "Retry";
+                        label: AppData.localized("Retry", "Erneut versuchen", "Réessayer", "फिर से प्रयास करें");
                         primary: true;
                         clicked => { AppLogic.retry-download(); }
                     }
@@ -218,11 +218,11 @@ export component LibraryView inherits VerticalLayout {
                 HorizontalLayout {
                     spacing: 8px;
                     VelruButton {
-                        label: "Evidence";
+                        label: AppData.localized("Evidence", "Prüfdaten", "Preuves", "प्रमाण");
                         clicked => { AppLogic.view-evidence(entry.id); }
                     }
-                    if !AppData.live-helper: VelruButton {
-                        label: "Remove";
+                    VelruButton {
+                        label: AppData.localized("Remove", "Entfernen", "Supprimer", "हटाएँ");
                         clicked => { AppLogic.request-remove-item(entry.id); }
                     }
                 }
@@ -234,12 +234,12 @@ export component LibraryView inherits VerticalLayout {
         spacing: 10px;
         alignment: start;
         VelruButton {
-            label: "Browse catalogue";
+            label: AppData.localized("Browse catalogue", "Katalog öffnen", "Parcourir le catalogue", "सूची देखें");
             quiet: true;
             clicked => { AppLogic.navigate("catalogue"); }
         }
         VelruButton {
-            label: "Refresh USB library";
+            label: AppData.localized("Refresh USB library", "Bibliothek aktualisieren", "Actualiser la bibliothèque", "लाइब्रेरी अपडेट करें");
             quiet: true;
             clicked => { AppLogic.reconcile-usb(); }
         }
@@ -260,7 +260,7 @@ export component VerificationView inherits VerticalLayout {
         HorizontalLayout {
             alignment: start;
             VelruButton {
-                label: "Back to Library";
+                label: AppData.localized("Back to Library", "Zur Bibliothek", "Bibliothèque", "लाइब्रेरी में वापस जाएँ");
                 clicked => { AppLogic.navigate("library"); }
             }
         }
@@ -323,16 +323,16 @@ export component VerificationView inherits VerticalLayout {
             alignment: end;
             spacing: 9px;
             VelruButton {
-                label: "Back to Library";
+                label: AppData.localized("Back to Library", "Zur Bibliothek", "Bibliothèque", "लाइब्रेरी में वापस जाएँ");
                 clicked => { AppLogic.navigate("library"); }
             }
             if AppData.verify-passed: VelruButton {
-                label: "Prepare installer";
+                label: AppData.localized("Prepare installer", "Installation vorbereiten", "Préparer l’installation", "इंस्टॉलर तैयार करें");
                 primary: true;
                 clicked => { AppLogic.navigate("handoff"); }
             }
             if !AppData.verify-passed: VelruButton {
-                label: "Retry download";
+                label: AppData.localized("Retry download", "Download wiederholen", "Réessayer", "फिर डाउनलोड करें");
                 primary: true;
                 clicked => { AppLogic.retry-download(); }
             }
@@ -344,7 +344,7 @@ export component ImportView inherits VerticalLayout {
     spacing: 14px;
 
     SectionHeader {
-        title: "Import custom image";
+        title: AppData.localized("Import custom image", "Eigenes Abbild importieren", "Importer une image", "अपनी इमेज आयात करें");
         subtitle: "Advanced mode · direct HTTPS URL or an image already on the USB.";
     }
 

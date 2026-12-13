@@ -15,6 +15,7 @@ on:
       - tools/p8/**
       - tools/p11/**
       - tools/p12/**
+      - tools/p14/**
       - .github/workflows/rust-ci.yml
   pull_request:
     paths:
@@ -23,6 +24,10 @@ on:
       - rust-toolchain.toml
       - catalogue/**
       - crates/**
+      - tools/p12/**
+      - tools/p14/**
+      - site/**
+      - telemetry/**
       - .github/workflows/rust-ci.yml
 
 permissions:
@@ -55,8 +60,9 @@ jobs:
       - name: P12 telemetry worker and static site tests
         run: |
           node --test telemetry/worker.test.mjs
-          python3 tools/p12/test_build.py
-          python3 tools/p12/check_site.py
+          python3 -m unittest discover -s tools/p12
+          python3 -m unittest discover -s tools/p14
+          node --check site/status.js
       - name: CLI smoke check (fail-closed outside live ISO)
         run: |
           cargo build --workspace --locked

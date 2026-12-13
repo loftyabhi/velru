@@ -9,7 +9,7 @@ export component HandoffView inherits VerticalLayout {
     spacing: 14px;
 
     SectionHeader {
-        title: "Prepare installer";
+        title: AppData.localized("Prepare installer", "Installation vorbereiten", "Préparer l’installation", "इंस्टॉलर तैयार करें");
         subtitle: "Review the hand-off before restarting.";
     }
 
@@ -19,7 +19,7 @@ export component HandoffView inherits VerticalLayout {
         HorizontalLayout {
             alignment: start;
             VelruButton {
-                label: "Back to Library";
+                label: AppData.localized("Back to Library", "Zur Bibliothek", "Bibliothèque", "लाइब्रेरी में वापस जाएँ");
                 clicked => { AppLogic.navigate("library"); }
             }
         }
@@ -151,11 +151,11 @@ export component HandoffView inherits VerticalLayout {
             alignment: end;
             spacing: 9px;
             VelruButton {
-                label: "Back to Library";
+                label: AppData.localized("Back to Library", "Zur Bibliothek", "Bibliothèque", "लाइब्रेरी में वापस जाएँ");
                 clicked => { AppLogic.navigate("library"); }
             }
             VelruButton {
-                label: "Restart now";
+                label: AppData.localized("Restart now", "Jetzt neu starten", "Redémarrer", "अभी रीस्टार्ट करें");
                 primary: true;
                 enabled: AppData.handoff-eligible;
                 clicked => { AppLogic.open-restart-modal(); }
@@ -217,7 +217,7 @@ export component RecoveryView inherits VerticalLayout {
                 HorizontalLayout {
                     alignment: end;
                     spacing: 9px;
-                    VelruButton { label: "Diagnostics"; clicked => { AppLogic.navigate("diagnostics"); } }
+                    VelruButton { label: AppData.localized("Diagnostics", "Diagnose", "Diagnostic", "निदान"); clicked => { AppLogic.navigate("diagnostics"); } }
                     VelruButton { label: "Back to catalogue"; primary: true; clicked => { AppLogic.navigate("catalogue"); } }
                 }
             }
@@ -233,8 +233,8 @@ export component RecoveryView inherits VerticalLayout {
                 HorizontalLayout {
                     alignment: end;
                     spacing: 9px;
-                    VelruButton { label: "Back to Library"; clicked => { AppLogic.navigate("library"); } }
-                    VelruButton { label: "Retry download"; primary: true; clicked => { AppLogic.retry-download(); } }
+                    VelruButton { label: AppData.localized("Back to Library", "Zur Bibliothek", "Bibliothèque", "लाइब्रेरी में वापस जाएँ"); clicked => { AppLogic.navigate("library"); } }
+                    VelruButton { label: AppData.localized("Retry download", "Download wiederholen", "Réessayer", "फिर डाउनलोड करें"); primary: true; clicked => { AppLogic.retry-download(); } }
                 }
             }
         }
@@ -245,7 +245,7 @@ export component DiagnosticsView inherits VerticalLayout {
     spacing: 14px;
 
     SectionHeader {
-        title: "Diagnostics";
+        title: AppData.localized("Diagnostics", "Diagnose", "Diagnostic", "निदान");
         subtitle: "Read-only system information and a privacy-safe report.";
     }
 
@@ -327,7 +327,7 @@ export component TerminalView inherits VerticalLayout {
     spacing: 14px;
 
     SectionHeader {
-        title: "Terminal";
+        title: AppData.localized("Terminal", "Terminal", "Terminal", "टर्मिनल");
         subtitle: "Access the native Debian live shell.";
     }
 
@@ -399,7 +399,7 @@ export component SettingsView inherits VerticalLayout {
     spacing: 14px;
 
     SectionHeader {
-        title: "Settings";
+        title: AppData.localized("Settings", "Einstellungen", "Paramètres", "सेटिंग्स");
         subtitle: "Experience preferences and non-destructive test scenarios.";
     }
 
@@ -433,7 +433,7 @@ export component SettingsView inherits VerticalLayout {
                     }
                 }
                 Rectangle { height: 1px; background: Theme.hairline; }
-                StatRow { label: "Language"; value: AppData.language; }
+                StatRow { label: AppData.localized("Language", "Sprache", "Langue", "भाषा"); value: AppData.language; }
                 StatRow { label: "Keyboard"; value: AppData.keyboard; show-divider: false; }
 
                 HorizontalLayout {
@@ -444,7 +444,7 @@ export component SettingsView inherits VerticalLayout {
                         clicked => { AppLogic.setup-reset(); }
                     }
                     if AppData.mode == "Advanced": VelruButton {
-                        label: "Import custom image";
+                        label: AppData.localized("Import custom image", "Eigenes Abbild importieren", "Importer une image", "अपनी इमेज आयात करें");
                         primary: true;
                         clicked => { AppLogic.navigate("import"); }
                     }

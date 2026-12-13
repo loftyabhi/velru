@@ -593,6 +593,12 @@ fn p5_01_http_range_interrupt_and_resume_recovery_matrix() {
             assert!(matches!(policy, UrlPolicy::CuratedMirrors { .. }));
             let n = self.call_no.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
+                return Err(VelruError::new(
+                    ErrorCode::NetworkOffline,
+                    "first mirror unavailable",
+                ));
+            }
+            if n == 1 {
                 sink.prepare_fresh()?;
                 sink.write_chunk(&self.payload[..16])?;
                 let _ = sink.flush_checkpoint()?;
@@ -651,6 +657,7 @@ fn p5_01_http_range_interrupt_and_resume_recovery_matrix() {
         "debian-live-13.6.0-amd64-standard",
         None,
         None,
+        None,
     )
     .unwrap_err();
     assert_eq!(first_err.code, ErrorCode::NetworkOffline);
@@ -659,6 +666,8 @@ fn p5_01_http_range_interrupt_and_resume_recovery_matrix() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, JobState::Paused);
     assert_eq!(jobs[0].durable_offset, 16);
+    assert_eq!(jobs[0].attempts, 2);
+    assert!(jobs[0].source_url_fetch.contains("/debian-cd/"));
 
     let id = &jobs[0].job_id;
     let record = format!("state/jobs/{id}.json");
@@ -750,6 +759,7 @@ fn p5_01_http_range_interrupt_and_resume_recovery_matrix() {
         trusted_catalogue_version: None,
         explicit_acknowledgement: true,
         compatibility_evidence_ids: vec![],
+        secure_boot_support: None,
     };
     store.put(&custom_record, &serde_json::to_vec(&custom_job).unwrap());
     assert_eq!(
@@ -965,6 +975,7 @@ fn p5_01_and_p5_02_expanded_device_loss_storage_traps_and_ro_failures() {
         trusted_catalogue_version: Some(1),
         explicit_acknowledgement: false,
         compatibility_evidence_ids: vec![],
+        secure_boot_support: None,
     };
     persist_job(&store, &session, &mount, &job).unwrap();
     let rec = publish_verified_image(
@@ -994,4 +1005,110 @@ fn p5_01_and_p5_02_expanded_device_loss_storage_traps_and_ro_failures() {
         )
         .unwrap());
     assert!(!embedded_fixture_catalogue().is_empty());
+}
+
+#[test]
+fn launcher_update_preserves_default_and_only_publishes_verified_bytes() {
+    use velru_core::catalogue::{CatalogueTrustContext, CatalogueTrustRoot};
+    use velru_core::release::*;
+    const VERSION: &str = "999.0.0";
+    const KEY: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const URL:&str="https://github.com/loftyabhi/velru/releases/download/v999.0.0/velru-launcher-999.0.0-amd64.iso";
+    struct Update(&'static [u8], bool);
+    impl HttpDownloadPort for Update {
+        fn fetch_bounded_bytes(
+            &self,
+            url: &str,
+            _: &UrlPolicy,
+            _: usize,
+        ) -> Result<Vec<u8>, VelruError> {
+            if url == versioned_manifest_sig_url(VERSION) {
+                return Ok(b"signature".to_vec());
+            }
+            assert_eq!(url, versioned_manifest_url(VERSION));
+            Ok(serde_json::to_vec(&ReleaseManifest {
+                schema_version: 1,
+                version: VERSION.into(),
+                artifact_name: "velru-launcher-999.0.0-amd64.iso".into(),
+                iso_url: URL.into(),
+                iso_sha256: sha256_hex(b"updated"),
+                ventoy_version: VENTOY_VERSION.into(),
+                ventoy_linux_url: VENTOY_LINUX_URL.into(),
+                ventoy_linux_sha256: VENTOY_LINUX_SHA256.into(),
+                ventoy_windows_url: VENTOY_WINDOWS_URL.into(),
+                ventoy_windows_sha256: VENTOY_WINDOWS_SHA256.into(),
+            })
+            .unwrap())
+        }
+        fn download_stream(
+            &self,
+            url: &str,
+            _: &UrlPolicy,
+            _: &ResumePlan,
+            _: Option<u64>,
+            _: u64,
+            _: u64,
+            sink: &mut dyn DownloadSink,
+        ) -> Result<StreamTransferOutcome, VelruError> {
+            assert_eq!(url, URL);
+            sink.prepare_fresh()?;
+            sink.write_chunk(self.0)?;
+            Ok(StreamTransferOutcome {
+                total_written_bytes: sink.flush_checkpoint()?,
+                strong_etag: None,
+                completed: self.1,
+            })
+        }
+    }
+    impl SignatureVerifierPort for Update {
+        fn verify_detached(
+            &self,
+            _: &[u8],
+            sig: &[u8],
+            _: &[u8],
+            pins: &[&str],
+        ) -> Result<GpgvOutcome, VelruError> {
+            assert_eq!(sig, b"signature");
+            assert_eq!(pins, &[KEY]);
+            Ok(GpgvOutcome {
+                signer_fingerprint: KEY.into(),
+            })
+        }
+    }
+    let root = CatalogueTrustRoot {
+        schema_version: 1,
+        root_version: 1,
+        published_at_unix: 1_700_000_000,
+        expires_at_unix: u64::MAX,
+        root_key_fingerprints: vec!["A".repeat(40)],
+        catalogue_key_fingerprints: vec![KEY.into()],
+        retired_key_fingerprints: vec![],
+    };
+    let trust = CatalogueTrustContext {
+        bootstrap_root: &root,
+        root_keyring: b"root",
+        catalogue_keyring: b"ring",
+    };
+    let probe = SequenceProbe::single(baseline_inventory(true));
+    let store = FaultyStore::with_launcher();
+    let stage = |update: &Update| {
+        stage_signed_launcher(&probe, &FixedMount, &store, update, update, VERSION, &trust)
+    };
+    let dest = "bootable/launchers/velru-launcher-999.0.0-amd64.iso";
+    assert_eq!(
+        stage(&Update(b"up", false)).unwrap_err().code,
+        ErrorCode::CommitInterrupted
+    );
+    assert_eq!(
+        stage(&Update(b"tampered", true)).unwrap_err().code,
+        ErrorCode::ImageHashMismatch
+    );
+    assert!(store.get(dest).is_none());
+    assert_eq!(stage(&Update(b"updated", true)).unwrap(), dest);
+    assert!(stage(&Update(b"updated", true)).is_err());
+    assert_eq!(store.get(dest).unwrap(), b"updated");
+    assert_eq!(
+        store.get("bootable/velru-launcher.iso").unwrap(),
+        b"LAUNCHER-BASELINE"
+    );
 }

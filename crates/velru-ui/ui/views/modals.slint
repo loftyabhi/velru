@@ -112,7 +112,7 @@ export component ModalOverlay inherits Rectangle {
 
                 if AppData.active-modal == "wifi": HorizontalLayout {
                     spacing: 9px;
-                    VelruButton { label: "Cancel"; clicked => { AppLogic.close-modal(); } }
+                    VelruButton { label: AppData.localized("Cancel", "Abbrechen", "Annuler", "रद्द करें"); clicked => { AppLogic.close-modal(); } }
                     VelruButton {
                         label: AppData.live-helper ? "Connect" : "Connect (preview)";
                         primary: true;
@@ -129,19 +129,19 @@ export component ModalOverlay inherits Rectangle {
 
                 if AppData.active-modal == "remove-item": HorizontalLayout {
                     spacing: 9px;
-                    VelruButton { label: "Cancel"; clicked => { AppLogic.close-modal(); } }
-                    VelruButton { label: "Remove image"; primary: true; clicked => { AppLogic.confirm-remove-item(); } }
+                    VelruButton { label: AppData.localized("Cancel", "Abbrechen", "Annuler", "रद्द करें"); clicked => { AppLogic.close-modal(); } }
+                    VelruButton { label: AppData.localized("Remove image", "Abbild löschen", "Supprimer l’image", "इमेज हटाएँ"); primary: true; clicked => { AppLogic.confirm-remove-item(); } }
                 }
 
                 if AppData.active-modal == "restart": HorizontalLayout {
                     spacing: 9px;
-                    VelruButton { label: "Cancel"; clicked => { AppLogic.close-modal(); } }
+                    VelruButton { label: AppData.localized("Cancel", "Abbrechen", "Annuler", "रद्द करें"); clicked => { AppLogic.close-modal(); } }
                     VelruButton { label: "Confirm hand-off"; primary: true; clicked => { AppLogic.confirm-restart(); } }
                 }
 
                 if AppData.active-modal == "local-import": HorizontalLayout {
                     spacing: 9px;
-                    VelruButton { label: "Cancel"; clicked => { AppLogic.close-modal(); } }
+                    VelruButton { label: AppData.localized("Cancel", "Abbrechen", "Annuler", "रद्द करें"); clicked => { AppLogic.close-modal(); } }
                     VelruButton { label: "Acknowledge and stage"; primary: true; clicked => { AppLogic.confirm-local-import(); } }
                 }
 

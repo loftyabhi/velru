@@ -14,10 +14,10 @@ use velru_flasher::engine::VENTOY_LINUX_URL;
 #[cfg(target_os = "windows")]
 use velru_flasher::engine::VENTOY_WINDOWS_URL;
 use velru_flasher::engine::{
-    fetch_versioned_release_manifest, is_safe_usb_target, user_private_cache_dir,
-    validate_artifact_url_and_sha, validate_release_manifest, verify_file_sha256,
-    versioned_manifest_url, ReleaseManifest, UsbDrive, EXPECTED_VENTOY_ARCHIVE_SHA256,
-    VELRU_VERSION,
+    embedded_release_trust_bundle, fetch_and_verify_signed_release_manifest, is_safe_usb_target,
+    parse_and_verify_signed_release_manifest, user_private_cache_dir, validate_release_manifest,
+    verify_file_sha256, versioned_manifest_sig_url, versioned_manifest_url, FlashUiState,
+    GpgvVerifier, ReleaseManifest, EXPECTED_VENTOY_ARCHIVE_SHA256, VELRU_VERSION,
 };
 use velru_flasher::platform::{discover_usb_drives, execute_usb_provision};
 use velru_flasher::{FlashData, FlashLogic, FlashWindow, UsbDriveItem};
@@ -48,27 +48,24 @@ enum FlashCommand {
         #[arg(long)]
         sha256: String,
     },
-    /// Validate a versioned release manifest JSON file
+    /// Cryptographically verify a versioned, detached-OpenPGP-signed release manifest JSON file
     VerifyManifest {
         manifest: PathBuf,
         #[arg(long, default_value = VELRU_VERSION)]
         version: String,
+        /// Detached OpenPGP signature file (e.g. velru-release-manifest.json.sig)
+        #[arg(long)]
+        sig: Option<PathBuf>,
+        /// Public binary OpenPGP keyring file verifying the manifest signature
+        #[arg(long)]
+        keyring: Option<PathBuf>,
+        /// Pinned 40-char uppercase hex OpenPGP key fingerprint (repeatable)
+        #[arg(long = "fingerprint")]
+        fingerprints: Vec<String>,
+        /// Explicit opt-in to validate JSON schema only when no signature exists yet (e.g., unsigned CI candidate build)
+        #[arg(long)]
+        unsafe_allow_unsigned_schema_only: bool,
     },
-}
-
-struct UiState {
-    drives: Vec<UsbDrive>,
-    selected_device: String,
-    use_local_iso: bool,
-    iso_path: String,
-    iso_sha256: String,
-    confirm_erase: bool,
-    busy: bool,
-    dark_mode: bool,
-    status_title: String,
-    status_detail: String,
-    status_tone: String,
-    progress: i32,
 }
 
 fn main() -> ExitCode {
@@ -140,7 +137,14 @@ fn run_cli(cmd: FlashCommand) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        FlashCommand::VerifyManifest { manifest, version } => {
+        FlashCommand::VerifyManifest {
+            manifest,
+            version,
+            sig,
+            keyring,
+            fingerprints,
+            unsafe_allow_unsigned_schema_only,
+        } => {
             let bytes = match std::fs::read(&manifest) {
                 Ok(b) => b,
                 Err(e) => {
@@ -148,17 +152,92 @@ fn run_cli(cmd: FlashCommand) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let parsed: ReleaseManifest = match serde_json::from_slice(&bytes) {
-                Ok(m) => m,
+            if unsafe_allow_unsigned_schema_only {
+                let parsed: ReleaseManifest = match serde_json::from_slice(&bytes) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("Invalid release manifest JSON: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                return match validate_release_manifest(&parsed, &version) {
+                    Ok(spec) => {
+                        println!(
+                            "Release manifest schema valid (UNSIGNED): version={} artifact={} sha256={}",
+                            spec.version, spec.artifact_name, spec.iso_sha256
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+
+            let Some(sig_path) = sig else {
+                eprintln!(
+                    "Refusing unverified manifest {}: pass --sig <manifest.sig> --keyring <ring.gpg> --fingerprint <FPR>",
+                    manifest.display()
+                );
+                return ExitCode::FAILURE;
+            };
+            let sig_bytes = match std::fs::read(&sig_path) {
+                Ok(b) => b,
                 Err(e) => {
-                    eprintln!("Invalid release manifest JSON: {e}");
+                    eprintln!(
+                        "Failed reading manifest signature {}: {e}",
+                        sig_path.display()
+                    );
                     return ExitCode::FAILURE;
                 }
             };
-            match validate_release_manifest(&parsed, &version) {
+            let (keyring_bytes, pin_strings): (Vec<u8>, Vec<String>) = match (
+                keyring,
+                fingerprints.is_empty(),
+            ) {
+                (Some(ring_path), false) => {
+                    let ring = match std::fs::read(&ring_path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!(
+                                "Failed reading OpenPGP keyring {}: {e}",
+                                ring_path.display()
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    (ring, fingerprints)
+                }
+                (None, true) => match embedded_release_trust_bundle() {
+                    Some(bundle) => (bundle.keyring_bytes.to_vec(), bundle.pinned_fingerprints),
+                    None => {
+                        eprintln!(
+                                "No embedded release trust root is provisioned; supply --keyring and --fingerprint"
+                            );
+                        return ExitCode::FAILURE;
+                    }
+                },
+                _ => {
+                    eprintln!(
+                        "Both --keyring and at least one --fingerprint must be provided together"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            let pin_refs: Vec<&str> = pin_strings.iter().map(String::as_str).collect();
+            let verifier = GpgvVerifier;
+            match parse_and_verify_signed_release_manifest(
+                &bytes,
+                &sig_bytes,
+                &keyring_bytes,
+                &pin_refs,
+                &version,
+                &verifier,
+            ) {
                 Ok(spec) => {
                     println!(
-                        "Release manifest valid: version={} artifact={} sha256={}",
+                        "Signed release manifest verified: version={} artifact={} sha256={}",
                         spec.version, spec.artifact_name, spec.iso_sha256
                     );
                     ExitCode::SUCCESS
@@ -172,7 +251,7 @@ fn run_cli(cmd: FlashCommand) -> ExitCode {
     }
 }
 
-fn sync_flash_ui(ui: &FlashWindow, s: &UiState) {
+fn sync_flash_ui(ui: &FlashWindow, s: &FlashUiState) {
     ui.set_dark_mode(s.dark_mode);
     let data = ui.global::<FlashData>();
     let items: Vec<UsbDriveItem> = s
@@ -210,25 +289,7 @@ fn sync_flash_ui(ui: &FlashWindow, s: &UiState) {
 fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
     let window = FlashWindow::new()?;
     let drives = discover_usb_drives().unwrap_or_default();
-    let selected_device = drives
-        .first()
-        .map(|d| d.device_path.clone())
-        .unwrap_or_default();
-
-    let state = Rc::new(RefCell::new(UiState {
-        drives,
-        selected_device,
-        use_local_iso: true,
-        iso_path: String::new(),
-        iso_sha256: String::new(),
-        confirm_erase: false,
-        busy: false,
-        dark_mode: false,
-        status_title: "Ready to provision".to_string(),
-        status_detail: "Select a removable USB drive and verify launcher ISO checksum.".to_string(),
-        status_tone: "info".to_string(),
-        progress: 0,
-    }));
+    let state = Rc::new(RefCell::new(FlashUiState::new(drives)));
 
     sync_flash_ui(&window, &state.borrow());
 
@@ -238,6 +299,9 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
         let weak = window.as_weak();
         logic.on_toggle_theme(move || {
             let mut s = st.borrow_mut();
+            if s.busy {
+                return;
+            }
             s.dark_mode = !s.dark_mode;
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
@@ -249,21 +313,18 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
         let weak = window.as_weak();
         logic.on_refresh_drives(move || {
             let mut s = st.borrow_mut();
+            if s.busy {
+                return;
+            }
             match discover_usb_drives() {
                 Ok(d) => {
-                    s.drives = d;
-                    if !s.drives.iter().any(|x| x.device_path == s.selected_device) {
-                        s.selected_device = s
-                            .drives
-                            .first()
-                            .map(|x| x.device_path.clone())
-                            .unwrap_or_default();
-                    }
+                    s.apply_refreshed_drives(d);
                     s.status_title = "Drives refreshed".to_string();
                     s.status_detail = format!("{} removable USB drive(s) found.", s.drives.len());
                     s.status_tone = "info".to_string();
                 }
                 Err(e) => {
+                    s.apply_refreshed_drives(Vec::new());
                     s.status_title = "Scan failed".to_string();
                     s.status_detail = e.message;
                     s.status_tone = "bad".to_string();
@@ -279,7 +340,10 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
         let weak = window.as_weak();
         logic.on_select_drive(move |dev| {
             let mut s = st.borrow_mut();
-            s.selected_device = dev.to_string();
+            if s.busy {
+                return;
+            }
+            s.select_drive(&dev);
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
             }
@@ -290,6 +354,9 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
         let weak = window.as_weak();
         logic.on_set_source_mode(move |local| {
             let mut s = st.borrow_mut();
+            if s.busy {
+                return;
+            }
             s.use_local_iso = local;
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
@@ -301,6 +368,9 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
         let weak = window.as_weak();
         logic.on_update_iso_path(move |p| {
             let mut s = st.borrow_mut();
+            if s.busy {
+                return;
+            }
             s.iso_path = p.to_string();
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
@@ -312,6 +382,9 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
         let weak = window.as_weak();
         logic.on_update_iso_sha256(move |h| {
             let mut s = st.borrow_mut();
+            if s.busy {
+                return;
+            }
             s.iso_sha256 = h.to_string();
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
@@ -323,6 +396,9 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
         let weak = window.as_weak();
         logic.on_toggle_confirm(move |c| {
             let mut s = st.borrow_mut();
+            if s.busy {
+                return;
+            }
             s.confirm_erase = c;
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
@@ -332,152 +408,176 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
     {
         let st = Rc::clone(&state);
         let weak = window.as_weak();
+        let poll = slint::Timer::default();
+        let closing = state.clone();
+        window.window().on_close_requested(move || {
+            if closing.borrow().busy {
+                slint::CloseRequestResponse::KeepWindowShown
+            } else {
+                slint::CloseRequestResponse::HideWindow
+            }
+        });
         logic.on_start_provision(move || {
             let mut s = st.borrow_mut();
+            if s.busy || !s.confirm_erase {
+                return;
+            }
             let Some(drive) = s
                 .drives
                 .iter()
                 .find(|d| d.device_path == s.selected_device)
                 .cloned()
             else {
-                s.status_title = "No valid USB drive".to_string();
-                s.status_detail = "Select an eligible removable USB drive first.".to_string();
-                s.status_tone = "bad".to_string();
-                if let Some(ui) = weak.upgrade() {
-                    sync_flash_ui(&ui, &s);
-                }
                 return;
             };
-
-            let cache_dir = match user_private_cache_dir() {
-                Ok(d) => d,
-                Err(e) => {
-                    s.status_title = "Cache directory error".to_string();
-                    s.status_detail = e.message;
-                    s.status_tone = "bad".to_string();
-                    if let Some(ui) = weak.upgrade() {
-                        sync_flash_ui(&ui, &s);
-                    }
-                    return;
-                }
-            };
-            #[cfg(target_os = "windows")]
-            let (default_ventoy_url, ventoy_archive) = (
-                VENTOY_WINDOWS_URL,
-                cache_dir.join("ventoy-1.1.19-windows.zip"),
-            );
-            #[cfg(not(target_os = "windows"))]
-            let (default_ventoy_url, ventoy_archive) = (
-                VENTOY_LINUX_URL,
-                cache_dir.join("ventoy-1.1.19-linux.tar.gz"),
-            );
-
-            let (ventoy_url, ventoy_sha, iso_url_opt, iso_sha, iso_path) = if s.use_local_iso {
+            let source = s.use_local_iso.then(|| {
                 (
-                    default_ventoy_url.to_string(),
-                    EXPECTED_VENTOY_ARCHIVE_SHA256.to_string(),
-                    None,
-                    s.iso_sha256.clone(),
                     PathBuf::from(s.iso_path.trim()),
+                    s.iso_sha256.trim().to_string(),
                 )
-            } else {
-                let manifest_url = versioned_manifest_url(VELRU_VERSION);
-                match fetch_versioned_release_manifest(&manifest_url, VELRU_VERSION) {
-                    Ok(spec) => {
-                        let dest = cache_dir.join(&spec.artifact_name);
-                        (
-                            spec.ventoy_url,
-                            spec.ventoy_sha256,
-                            Some(spec.iso_url),
-                            spec.iso_sha256,
-                            dest,
-                        )
-                    }
-                    Err(e) => {
-                        s.status_title = "Release manifest unavailable".to_string();
-                        s.status_detail = format!(
-                            "{} (Use local verified ISO path + SHA-256 while release manifest v{} is unpublished.)",
-                            e.message, VELRU_VERSION
-                        );
-                        s.status_tone = "bad".to_string();
-                        if let Some(ui) = weak.upgrade() {
-                            sync_flash_ui(&ui, &s);
-                        }
-                        return;
-                    }
-                }
-            };
-
-            if let Err(e) = validate_artifact_url_and_sha(&ventoy_url, &ventoy_sha) {
-                s.status_title = "Manifest check failed".to_string();
-                s.status_detail = e.message;
-                s.status_tone = "bad".to_string();
-                if let Some(ui) = weak.upgrade() {
-                    sync_flash_ui(&ui, &s);
-                }
-                return;
-            }
-
-            if !ventoy_archive.exists() {
-                if let Err(e) = velru_flasher::engine::download_and_verify_https(
-                    &ventoy_url,
-                    &ventoy_sha,
-                    &ventoy_archive,
-                    velru_flasher::engine::MAX_ARTIFACT_BYTES,
-                ) {
-                    s.status_title = "Ventoy download failed".to_string();
-                    s.status_detail = e.message;
-                    s.status_tone = "bad".to_string();
-                    if let Some(ui) = weak.upgrade() {
-                        sync_flash_ui(&ui, &s);
-                    }
-                    return;
-                }
-            }
-
-            if let Some(iso_url) = iso_url_opt {
-                if !iso_path.exists() {
-                    if let Err(e) = velru_flasher::engine::download_and_verify_https(
-                        &iso_url,
-                        &iso_sha,
-                        &iso_path,
-                        velru_flasher::engine::MAX_ARTIFACT_BYTES,
-                    ) {
-                        s.status_title = "Launcher ISO download failed".to_string();
-                        s.status_detail = e.message;
-                        s.status_tone = "bad".to_string();
-                        if let Some(ui) = weak.upgrade() {
-                            sync_flash_ui(&ui, &s);
-                        }
-                        return;
-                    }
-                }
-            }
-
-            s.progress = 60;
-            match execute_usb_provision(&drive, &ventoy_archive, &ventoy_sha, &iso_path, &iso_sha) {
-                Ok(()) => {
-                    s.progress = 100;
-                    s.status_title = "Velru USB ready".to_string();
-                    s.status_detail =
-                        "Ventoy + verified launcher ISO installed and read-back checked."
-                            .to_string();
-                    s.status_tone = "good".to_string();
-                }
-                Err(e) => {
-                    s.progress = 0;
-                    s.status_title = "Provisioning stopped".to_string();
-                    s.status_detail = e.message;
-                    s.status_tone = "bad".to_string();
-                }
-            }
-
+            });
+            s.busy = true;
+            s.confirm_erase = false;
+            s.progress = 0;
+            s.status_title = "Preparing USB".into();
+            s.status_detail = "Checking source and target…".into();
+            s.status_tone = "info".into();
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
             }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let result = provision(drive, source, |n, message| {
+                    let _ = tx.send((n, message));
+                });
+                let _ = tx.send(match result {
+                    Ok(()) => (100, "USB written and launcher checksum verified.".into()),
+                    Err(err) => (-1, err.message),
+                });
+            });
+            let st = st.clone();
+            let weak = weak.clone();
+            poll.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_millis(100),
+                move || {
+                    let mut s = st.borrow_mut();
+                    if !s.busy {
+                        return;
+                    }
+                    let mut update = None;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(event) => update = Some(event),
+                            Err(std::sync::mpsc::TryRecvError::Disconnected)
+                                if update.is_none() =>
+                            {
+                                update =
+                                    Some((-1, "Provisioning worker exited unexpectedly.".into()));
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some((n, message)) = update {
+                        s.status_detail = message;
+                        s.progress = n.max(0);
+                        if n < 0 || n == 100 {
+                            s.busy = false;
+                            s.status_title = if n < 0 {
+                                "Provisioning stopped"
+                            } else {
+                                "Velru USB ready"
+                            }
+                            .into();
+                            s.status_tone = if n < 0 { "bad" } else { "good" }.into();
+                        }
+                        if let Some(ui) = weak.upgrade() {
+                            sync_flash_ui(&ui, &s);
+                        }
+                    }
+                },
+            );
         });
     }
-
     window.run()?;
     Ok(())
+}
+
+fn provision(
+    drive: velru_flasher::engine::UsbDrive,
+    local: Option<(PathBuf, String)>,
+    progress: impl Fn(i32, String),
+) -> Result<(), velru_core::error::VelruError> {
+    use velru_core::error::{ErrorCode, VelruError};
+    use velru_flasher::engine::{download_and_verify_https, MAX_ARTIFACT_BYTES};
+    is_safe_usb_target(&drive)?;
+    let cache = user_private_cache_dir()?;
+    #[cfg(target_os = "windows")]
+    let (url, archive) = (VENTOY_WINDOWS_URL, cache.join("ventoy-1.1.19-windows.zip"));
+    #[cfg(not(target_os = "windows"))]
+    let (url, archive) = (VENTOY_LINUX_URL, cache.join("ventoy-1.1.19-linux.tar.gz"));
+    let (iso, sha) = if let Some((path, sha)) = local {
+        verify_file_sha256(&path, &sha)?;
+        (path, sha)
+    } else {
+        progress(2, "Verifying release signature…".into());
+        let trust=embedded_release_trust_bundle().ok_or_else(||VelruError::new(ErrorCode::SignatureInvalid,"Release trust unavailable. Check gpgv and the embedded signing keys, or use a verified local ISO."))?;
+        let pins: Vec<_> = trust
+            .pinned_fingerprints
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let spec = fetch_and_verify_signed_release_manifest(
+            &versioned_manifest_url(VELRU_VERSION),
+            &versioned_manifest_sig_url(VELRU_VERSION),
+            trust.keyring_bytes,
+            &pins,
+            VELRU_VERSION,
+            &GpgvVerifier,
+        )?;
+        let path = cache.join(spec.artifact_name);
+        if verify_file_sha256(&path, &spec.iso_sha256).is_err() {
+            download_and_verify_https(
+                &spec.iso_url,
+                &spec.iso_sha256,
+                &path,
+                MAX_ARTIFACT_BYTES,
+                |done, total| {
+                    progress(
+                        5 + (40 * done / total.max(1)).min(40) as i32,
+                        format!("Downloading launcher · {} MiB", done / 1048576),
+                    );
+                },
+            )?;
+        }
+        (path, spec.iso_sha256)
+    };
+    progress(45, "Checking Ventoy archive…".into());
+    if verify_file_sha256(&archive, EXPECTED_VENTOY_ARCHIVE_SHA256).is_err() {
+        download_and_verify_https(
+            url,
+            EXPECTED_VENTOY_ARCHIVE_SHA256,
+            &archive,
+            MAX_ARTIFACT_BYTES,
+            |done, total| {
+                progress(
+                    45 + (15 * done / total.max(1)).min(15) as i32,
+                    format!("Downloading Ventoy · {} MiB", done / 1048576),
+                );
+            },
+        )?;
+    }
+    progress(
+        60,
+        "Rechecking target and installing Ventoy. Keep the USB connected.".into(),
+    );
+    execute_usb_provision(
+        &drive,
+        &archive,
+        EXPECTED_VENTOY_ARCHIVE_SHA256,
+        &iso,
+        &sha,
+        &progress,
+    )
 }

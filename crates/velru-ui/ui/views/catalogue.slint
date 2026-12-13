@@ -99,8 +99,8 @@ export component CatalogueView inherits VerticalLayout {
     spacing: 12px;
 
     SectionHeader {
-        title: "Choose an operating system";
-        subtitle: "Download an official installer to your Velru USB.";
+        title: AppData.localized("Choose an operating system", "Betriebssystem wählen", "Choisir un système", "ऑपरेटिंग सिस्टम चुनें");
+        subtitle: AppData.localized("Download an official installer to your Velru USB.", "Offizielles Installationsabbild auf den USB-Stick laden.", "Téléchargez une image officielle sur la clé USB.", "आधिकारिक इंस्टॉलर USB पर डाउनलोड करें।");
         show-mode-switch: true;
         mode: AppData.mode;
         mode-changed(m) => { AppLogic.set-mode(m); }
@@ -165,7 +165,7 @@ export component CatalogueView inherits VerticalLayout {
                         VerticalLayout {
                             alignment: center;
                             VelruButton {
-                                label: "Select";
+                                label: AppData.localized("Select", "Auswählen", "Choisir", "चुनें");
                                 quiet: true;
                                 clicked => { AppLogic.select-os(AppData.os-list.length > 0 ? AppData.os-list[0].id : ""); }
                             }
@@ -204,7 +204,7 @@ export component CatalogueView inherits VerticalLayout {
             if AppData.mode == "Advanced": HorizontalLayout {
                 alignment: start;
                 VelruButton {
-                    label: "Import custom image";
+                    label: AppData.localized("Import custom image", "Eigenes Abbild importieren", "Importer une image", "अपनी इमेज आयात करें");
                     quiet: true;
                     clicked => { AppLogic.navigate("import"); }
                 }
@@ -316,7 +316,7 @@ export component CatalogueView inherits VerticalLayout {
                             alignment: end;
                             padding-top: 4px;
                             VelruButton {
-                                label: "Download image";
+                                label: AppData.localized("Download image", "Abbild laden", "Télécharger l’image", "इमेज डाउनलोड करें");
                                 primary: true;
                                 enabled: AppData.can-download;
                                 clicked => { AppLogic.start-download(); }

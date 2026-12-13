@@ -36,6 +36,12 @@ pub struct SystemSnapshot {
 pub trait VelruBackend: Send + Sync {
     fn snapshot(&self) -> Result<SystemSnapshot, VelruError>;
     fn reconcile_usb(&self) -> Result<ReconcileOutcome, VelruError>;
+    fn remove_image(&self, _image_id: &str) -> Result<(), VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Library removal unavailable",
+        ))
+    }
     fn verify_image(&self, image_id: &str) -> Result<ImageReceipt, VelruError>;
     fn prepare_boot_plan(
         &self,
@@ -107,6 +113,21 @@ impl VelruBackend for LiveBackend {
 
         if let Some(client) = self.helper_client() {
             if let Ok(HelperPayload::Doctor(doctor)) = client.call(HelperRequest::Doctor) {
+                let (catalogue_freshness, catalogue, notice) =
+                    match client.call(HelperRequest::CatalogueList) {
+                        Ok(HelperPayload::CatalogueList(f, items)) => (f, items, None),
+                        Ok(_) => {
+                            return Err(VelruError::new(
+                                ErrorCode::Io,
+                                "Unexpected catalogue response",
+                            ))
+                        }
+                        Err(e) => (
+                            CatalogueFreshness::EmbeddedBaseline,
+                            vec![],
+                            Some(format!("Catalogue unavailable: {}", e.message)),
+                        ),
+                    };
                 let recovery = match client.call(HelperRequest::RecoveryStatus {
                     mount: false,
                     read_write: false,
@@ -137,7 +158,7 @@ impl VelruBackend for LiveBackend {
                     library,
                     ventoy_status,
                     network,
-                    notice: None,
+                    notice,
                 });
             }
         }
@@ -176,6 +197,20 @@ impl VelruBackend for LiveBackend {
         }
     }
 
+    fn remove_image(&self, image_id: &str) -> Result<(), VelruError> {
+        let client = self
+            .helper_client()
+            .ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "USB helper unavailable"))?;
+        match client.call(HelperRequest::LibraryRemove {
+            image_id: image_id.into(),
+        })? {
+            HelperPayload::Ack => Ok(()),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected response to removal",
+            )),
+        }
+    }
     fn verify_image(&self, image_id: &str) -> Result<ImageReceipt, VelruError> {
         let client = self.helper_client().ok_or_else(|| {
             VelruError::new(

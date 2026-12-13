@@ -5,6 +5,7 @@
 # - Runs non-root velru CLI & local ISO verification checks via helper IPC
 # - Checks terminal emulator availability without root/sudo escalation
 set -eu
+[ "$(cat /sys/class/dmi/id/product_name)" = VelruP10Test ] || exit 0
 exec >/dev/ttyS0 2>&1
 trap 'rc=$?; if [ "$rc" -ne 0 ]; then
     echo "--- P10 GRAPHICAL DEBUG (rc=$rc) ---"
@@ -68,6 +69,15 @@ grep -q '"state": "ready"' /tmp/p10-reboot.json
 command -v xfce4-terminal >/dev/null || command -v xterm >/dev/null || command -v x-terminal-emulator >/dev/null
 test "$(su -s /bin/sh user -c 'id -u')" = "1000"
 
+command -v setxkbmap >/dev/null
+if su -s /bin/sh user -c 'sudo -n true' 2>/dev/null; then
+    echo "Unexpected passwordless sudo in the live session" >&2
+    exit 11
+fi
+if su -s /bin/sh user -c 'id -nG' | tr ' ' '\n' | grep -Eq '^(disk|sudo)$'; then
+    echo "Live user has privileged group access" >&2
+    exit 12
+fi
 echo "VELRU_P10_OK"
 sync
 if [ "${POWEROFF:-0}" = "1" ]; then

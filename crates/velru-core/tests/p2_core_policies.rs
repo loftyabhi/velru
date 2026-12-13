@@ -443,6 +443,7 @@ fn managed_path_guard_enforces_containment_and_reserved_names() {
     assert!(validate_managed_rel_path("downloads/mint-22.part").is_ok());
     assert!(validate_managed_rel_path("bootable/images/mint-22-abc123.iso").is_ok());
     assert!(validate_managed_rel_path("state/jobs/j1.json").is_ok());
+    assert!(validate_managed_rel_path("bootable/launchers/velru-launcher-1.0.0-amd64.iso").is_ok());
 
     for bad in [
         "",
@@ -459,6 +460,9 @@ fn managed_path_guard_enforces_containment_and_reserved_names() {
         "bootable/velru-launcher.iso",
         "BOOTABLE/VELRU-LAUNCHER.ISO",
         "bootable/unmanaged.iso",
+        "bootable/unmanaged/entry.iso",
+        "bootable/launchers/other.iso",
+        "bootable/launchers/velru-launcher-latest-amd64.iso",
         "vtoyefi/grub.cfg",
         "unknown_root/file.bin",
     ] {

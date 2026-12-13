@@ -3,6 +3,8 @@ use std::process::Command;
 
 use velru_core::error::{ErrorCode, VelruError};
 
+#[cfg(target_os = "windows")]
+use crate::engine::build_windows_elevated_ps_script;
 use crate::engine::{
     filter_safe_usb_targets, is_safe_usb_target, validate_ventoy_and_iso_artifacts,
     verify_stable_target, UsbDrive,
@@ -22,7 +24,7 @@ pub fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
             "-b",
             "-p",
             "-o",
-            "PATH,KNAME,TYPE,RM,TRAN,SIZE,VENDOR,MODEL,MOUNTPOINTS",
+            "NAME,PATH,KNAME,PKNAME,TYPE,RM,TRAN,SIZE,VENDOR,MODEL,MOUNTPOINTS",
         ])
         .output()
         .map_err(|e| {
@@ -38,90 +40,26 @@ pub fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
             "lsblk exited with non-zero status",
         ));
     }
-    let val: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| VelruError::new(ErrorCode::Io, format!("Invalid lsblk JSON output: {e}")))?;
-    let mut out = Vec::new();
-    if let Some(arr) = val.get("blockdevices").and_then(|v| v.as_array()) {
-        for dev in arr {
-            let dtype = dev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if dtype != "disk" {
-                continue;
-            }
-            let path = dev
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let kname = dev
-                .get("kname")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let removable = dev.get("rm").and_then(|v| v.as_bool()).unwrap_or(false);
-            let transport = dev
-                .get("tran")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let size_bytes = dev
-                .get("size")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                .unwrap_or(0);
-            let vendor = dev
-                .get("vendor")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
+    let mut disks = crate::engine::parse_lsblk_drives(&output.stdout)?;
+    for disk in &mut disks {
+        let name = disk.kname.trim_start_matches("/dev/");
+        if disk.removable && disk.transport == "usb" {
+            disk.media_id = std::fs::read_to_string(format!("/sys/class/block/{name}/diskseq"))
+                .unwrap_or_default()
                 .trim()
                 .to_string();
-            let model = dev
-                .get("model")
-                .and_then(|v| v.as_str())
-                .unwrap_or("USB Drive")
-                .trim()
-                .to_string();
-            let mut mountpoints = Vec::new();
-            collect_lsblk_mounts(dev, &mut mountpoints);
-            let has_system_mount = mountpoints
-                .iter()
-                .any(|m| m == "/" || m.starts_with("/boot") || m == "/home");
-
-            out.push(UsbDrive {
-                device_path: path,
-                kname,
-                vendor,
-                model,
-                size_bytes,
-                transport,
-                removable,
-                has_system_mount,
-                mountpoints,
-            });
         }
     }
-    Ok(out)
-}
-
-#[cfg(target_os = "linux")]
-fn collect_lsblk_mounts(node: &serde_json::Value, out: &mut Vec<String>) {
-    if let Some(mps) = node.get("mountpoints").and_then(|v| v.as_array()) {
-        for mp in mps {
-            if let Some(s) = mp.as_str() {
-                if !s.is_empty() {
-                    out.push(s.to_string());
-                }
-            }
-        }
-    }
-    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
-        for child in children {
-            collect_lsblk_mounts(child, out);
-        }
-    }
+    Ok(disks)
 }
 
 #[cfg(target_os = "windows")]
 pub fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
-    let ps = "Get-Disk | Where-Object { $_.BusType -eq 'USB' } | Select-Object Number,FriendlyName,Manufacturer,Size,BusType,IsSystem,IsBoot | ConvertTo-Json";
+    let ps = r#"$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$removable = @(Get-CimInstance Win32_DiskDrive | Where-Object { $_.Capabilities -contains 7 } | Select-Object -ExpandProperty Index)
+Get-Disk | Where-Object { $_.BusType -eq 'USB' -and $removable -contains $_.Number } |
+    Select-Object Number,UniqueId,FriendlyName,Manufacturer,Size,BusType,IsSystem,IsBoot | ConvertTo-Json"#;
     let output = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", ps])
         .output()
@@ -151,7 +89,17 @@ pub fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
     };
     let mut out = Vec::new();
     for d in rows {
-        let num = d.get("Number").and_then(|v| v.as_u64()).unwrap_or(0);
+        let Some(num) = d.get("Number").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(media_id) = d
+            .get("UniqueId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
         let is_sys = d.get("IsSystem").and_then(|v| v.as_bool()).unwrap_or(true)
             || d.get("IsBoot").and_then(|v| v.as_bool()).unwrap_or(true);
         let size_bytes = d.get("Size").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -171,6 +119,7 @@ pub fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
             device_path: format!("\\\\.\\PhysicalDrive{num}"),
             kname: format!("PhysicalDrive{num}"),
             vendor,
+            media_id: media_id.to_string(),
             model,
             size_bytes,
             transport: "usb".to_string(),
@@ -194,8 +143,17 @@ pub fn execute_usb_provision(
     expected_ventoy_sha: &str,
     iso_path: &Path,
     expected_iso_sha: &str,
+    progress: &dyn Fn(i32, String),
 ) -> Result<(), VelruError> {
     is_safe_usb_target(drive)?;
+    if drive.media_id.is_empty()
+        || expected_ventoy_sha != crate::engine::EXPECTED_VENTOY_ARCHIVE_SHA256
+    {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Missing disk identity or untrusted Ventoy digest",
+        ));
+    }
     validate_ventoy_and_iso_artifacts(
         ventoy_archive,
         expected_ventoy_sha,
@@ -207,19 +165,63 @@ pub fn execute_usb_provision(
 
     #[cfg(target_os = "linux")]
     {
-        // Re-verify Ventoy archive digest inside the privileged pkexec script before unpacking/formatting.
+        const PRIVILEGED_SCRIPT: &str = r#"set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp -- "$1" "$tmp/ventoy.tar.gz"
+cd "$tmp"
+printf '%s  ventoy.tar.gz\n' "$3" | sha256sum -c - >/dev/null
+tar -xzf ventoy.tar.gz
+cd ventoy-1.1.19
+check_target() {
+    [[ -b "$2" && "$2" =~ ^/dev/sd[a-z]+$ ]]
+    [[ "$(cat "/sys/class/block/${2##*/}/diskseq")" = "$7" ]]
+    [[ "$(lsblk -bdno TYPE,RM,TRAN,SIZE -r "$2")" = "disk 1 usb $4" ]]
+    [[ "$(lsblk -bdno VENDOR "$2" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')" = "$5" ]]
+    [[ "$(lsblk -bdno MODEL "$2" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')" = "$6" ]]
+}
+check_target "$@"
+# Only ordinary desktop automounts may be unmounted. Failed scans abort.
+mounts=$(lsblk -nrpo PATH,TYPE,MOUNTPOINTS "$2")
+while read -r node kind mp; do
+    [[ "$kind" == disk || "$kind" == part ]]
+    [[ -z "$mp" ]] && continue
+    case "$mp" in
+        /media/*|/run/media/*) umount -- "$node" ;;
+        *) exit 42 ;;
+    esac
+done <<< "$mounts"
+remaining=$(lsblk -nro MOUNTPOINTS "$2")
+[[ -z "$remaining" ]]
+check_target "$@"
+printf 'y\ny\n' | sh Ventoy2Disk.sh -I -g -s "$2"
+udevadm settle
+check_target "$@"
+[[ "$(lsblk -ndro FSTYPE "${2}1")" = exfat ]]
+[[ "$(lsblk -ndro LABEL "${2}2")" = VTOYEFI ]]
+"#;
+        // Re-verify Ventoy archive digest, USB identity, and child mounts inside privileged pkexec boundary.
         let status = Command::new("pkexec")
             .args([
                 "bash",
                 "-c",
-                "set -euo pipefail; printf '%s  %s\\n' \"$3\" \"$1\" | sha256sum -c - >/dev/null; [ -b \"$2\" ]; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; tar -xzf \"$1\" -C \"$tmp\"; vdir=$(find \"$tmp\" -maxdepth 1 -type d -name 'ventoy-*' | head -n1); [ -n \"$vdir\" ]; \"$vdir/Ventoy2Disk.sh\" -I -g -s \"$2\"",
+                PRIVILEGED_SCRIPT,
                 "_",
                 &ventoy_archive.to_string_lossy(),
                 &verified_drive.device_path,
                 expected_ventoy_sha,
+                &verified_drive.size_bytes.to_string(),
+                &verified_drive.vendor,
+                &verified_drive.model,
+                &verified_drive.media_id,
             ])
             .status()
-            .map_err(|e| VelruError::new(ErrorCode::CommandFailed, format!("pkexec launch failed: {e}")))?;
+            .map_err(|e| {
+                VelruError::new(
+                    ErrorCode::CommandFailed,
+                    format!("pkexec launch failed: {e}"),
+                )
+            })?;
         if !status.success() {
             return Err(VelruError::new(
                 ErrorCode::CommandFailed,
@@ -227,41 +229,47 @@ pub fn execute_usb_provision(
             ));
         }
         let part1 = format!("{}1", verified_drive.device_path);
-        let mnt_out = Command::new("udisksctl")
+        verify_stable_target(&verified_drive, &discover_raw_drives()?)?;
+        let mount = Command::new("udisksctl")
             .args(["mount", "-b", &part1])
             .output()
             .map_err(|e| {
-                VelruError::new(
-                    ErrorCode::CommandFailed,
-                    format!("udisksctl mount failed: {e}"),
-                )
+                VelruError::new(ErrorCode::MountMismatch, format!("USB mount failed: {e}"))
             })?;
-        if !mnt_out.status.success() {
-            return Err(VelruError::new(
-                ErrorCode::MountMismatch,
-                "Failed mounting newly created Ventoy data partition",
-            ));
-        }
-        let stdout = String::from_utf8_lossy(&mnt_out.stdout);
-        let mount_path = stdout
-            .split(" at ")
-            .nth(1)
-            .map(|s| s.trim().trim_end_matches('.'))
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                VelruError::new(
-                    ErrorCode::MountMismatch,
-                    "Could not resolve mounted USB data partition path",
-                )
-            })?;
-        let write_res = crate::engine::write_managed_usb_payload(
-            Path::new(mount_path),
-            iso_path,
-            expected_iso_sha,
-            crate::engine::EMBEDDED_VENTOY_JSON,
-            "velru-oneclick-usb-v1",
-            None,
-        );
+        // Desktop automount can win this race. Check the actual mounted source in either case.
+        let write_res = (|| {
+            let out = Command::new("findmnt")
+                .args(["--json", "--source", &part1, "-o", "TARGET,FSTYPE"])
+                .output()
+                .map_err(|e| VelruError::new(ErrorCode::MountMismatch, e.to_string()))?;
+            let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+            let mount_path = info["filesystems"]
+                .as_array()
+                .filter(|a| a.len() == 1 && a[0]["fstype"] == "exfat")
+                .and_then(|a| a[0]["target"].as_str())
+                .filter(|p| p.starts_with("/media/") || p.starts_with("/run/media/"))
+                .ok_or_else(|| {
+                    VelruError::new(
+                        ErrorCode::MountMismatch,
+                        if mount.status.success() {
+                            "Could not verify Ventoy mount"
+                        } else {
+                            "Unable to mount Ventoy partition"
+                        },
+                    )
+                })?;
+            verify_stable_target(&verified_drive, &discover_raw_drives()?)?;
+            progress(80, "Copying launcher and verifying USB readback…".into());
+            crate::engine::write_managed_usb_payload(
+                Path::new(mount_path),
+                iso_path,
+                expected_iso_sha,
+                crate::engine::EMBEDDED_VENTOY_JSON,
+                "velru-oneclick-usb-v1",
+                None,
+            )
+        })();
+        verify_stable_target(&verified_drive, &discover_raw_drives()?)?;
         let umount = Command::new("udisksctl")
             .args(["unmount", "-b", &part1])
             .status()
@@ -297,75 +305,33 @@ pub fn execute_usb_provision(
                 )
             })?;
 
-        let extract_dir =
-            std::env::temp_dir().join(format!("velru-ventoy-win-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&extract_dir);
-        std::fs::create_dir_all(&extract_dir).map_err(|e| {
-            VelruError::new(ErrorCode::Io, format!("Failed creating extract dir: {e}"))
-        })?;
-
-        let expand_cmd = format!(
-            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-            ventoy_archive.to_string_lossy().replace('\'', "''"),
-            extract_dir.to_string_lossy().replace('\'', "''")
-        );
-        let expand_status = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &expand_cmd])
-            .status()
-            .map_err(|e| {
-                VelruError::new(
-                    ErrorCode::CommandFailed,
-                    format!("Expand-Archive failed: {e}"),
-                )
-            })?;
-        if !expand_status.success() {
-            return Err(VelruError::new(
-                ErrorCode::CommandFailed,
-                "Failed extracting Ventoy Windows zip archive",
-            ));
-        }
-
-        // Locate Ventoy2Disk.exe cleanly inside extracted folder
-        let ventoy_exe = std::fs::read_dir(&extract_dir)
-            .ok()
-            .and_then(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .map(|e| e.path().join("Ventoy2Disk.exe"))
-                    .find(|p| p.exists())
-            })
-            .ok_or_else(|| {
-                VelruError::new(
-                    ErrorCode::Io,
-                    "Ventoy2Disk.exe not found inside extracted archive",
-                )
-            })?;
-
-        // Run Ventoy2Disk.exe with elevated UAC prompt targeting verified PhyDrive:<N>
+        // Keep elevated code out of user-writable temporary files. Extract only after
+        // re-hashing a private copy inside the privileged process.
+        let script = build_windows_elevated_ps_script(ventoy_archive, &verified_drive, disk_num);
         let run_uac = format!(
-            "$p = Start-Process -FilePath '{}' -ArgumentList 'VTOYCLI','/I','/GPT','/SECB','/PhyDrive:{disk_num}' -Verb RunAs -PassThru -Wait; exit $p.ExitCode",
-            ventoy_exe.to_string_lossy().replace('\'', "''")
+            r#"$ErrorActionPreference='Stop'
+$cmd=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('{}'))
+$p=Start-Process -FilePath "$PSHOME\powershell.exe" -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$cmd -Verb RunAs -PassThru -Wait
+exit $p.ExitCode"#,
+            script.replace('\'', "''")
         );
-        let uac_status = Command::new("powershell")
+        let status = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &run_uac])
             .status()
             .map_err(|e| {
-                VelruError::new(
-                    ErrorCode::CommandFailed,
-                    format!("UAC Ventoy invocation failed: {e}"),
-                )
+                VelruError::new(ErrorCode::CommandFailed, format!("UAC launch failed: {e}"))
             })?;
-        if !uac_status.success() {
+        if !status.success() {
             return Err(VelruError::new(
                 ErrorCode::CommandFailed,
-                "Elevated Ventoy2Disk.exe installation failed or was cancelled",
+                "Ventoy failed, the target changed, or UAC was cancelled",
             ));
         }
-
-        let letter_cmd = format!(
-            "(Get-Partition -DiskNumber {disk_num} | Where-Object {{ $_.PartitionNumber -eq 1 }}).DriveLetter"
+        let part_cmd = format!(
+            "$parts = @(Get-Partition -DiskNumber {disk_num}); if ($parts.Count -lt 2) {{ exit 46 }}; $p1 = $parts | Where-Object {{ $_.PartitionNumber -eq 1 }} | Select-Object -First 1; if ($null -eq $p1) {{ exit 46 }}; $v = $p1 | Get-Volume; if ($v.FileSystem -ne 'exFAT' -or $v.FileSystemLabel -ne 'Ventoy') {{exit 47}}; $p1.DriveLetter"
         );
         let letter_out = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &letter_cmd])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &part_cmd])
             .output()
             .map_err(|e| {
                 VelruError::new(
@@ -373,16 +339,27 @@ pub fn execute_usb_provision(
                     format!("Failed querying USB drive letter: {e}"),
                 )
             })?;
+        if !letter_out.status.success() {
+            return Err(VelruError::new(
+                ErrorCode::MountMismatch,
+                "Expected Ventoy partitions were not created on target USB disk",
+            ));
+        }
         let letter = String::from_utf8_lossy(&letter_out.stdout)
             .trim()
             .to_string();
-        if letter.len() != 1 || !letter.chars().all(|c| c.is_ascii_alphabetic()) {
+        if letter.len() != 1
+            || !letter.chars().all(|c| c.is_ascii_alphabetic())
+            || letter.eq_ignore_ascii_case("C")
+        {
             return Err(VelruError::new(
                 ErrorCode::MountMismatch,
-                "Could not resolve assigned Windows drive letter for Ventoy data partition",
+                "Could not resolve safe assigned Windows drive letter for Ventoy data partition",
             ));
         }
         let usb_root = format!("{letter}:\\");
+        verify_stable_target(&verified_drive, &discover_raw_drives()?)?;
+        progress(80, "Copying launcher and verifying USB readback…".into());
         crate::engine::write_managed_usb_payload(
             Path::new(&usb_root),
             iso_path,
@@ -391,7 +368,7 @@ pub fn execute_usb_provision(
             "velru-oneclick-usb-v1",
             None,
         )?;
-        let _ = std::fs::remove_dir_all(&extract_dir);
+        verify_stable_target(&verified_drive, &discover_raw_drives()?)?;
         Ok(())
     }
 

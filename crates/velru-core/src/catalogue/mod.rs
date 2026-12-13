@@ -15,8 +15,8 @@ pub use fixture::embedded_fixture_catalogue;
 pub use signed::{
     check_metadata_window, inspect_cached_manifest_status, parse_and_validate_catalogue_manifest,
     parse_and_validate_trust_root, validate_catalogue_manifest_schema, CatalogueFreshness,
-    CatalogueRefreshReport, CatalogueTrustRoot, SignedCatalogueManifest, CACHE_CATALOGUE_REL,
-    CACHE_CATALOGUE_SIG_REL, CACHE_TRUST_ROOT_REL, CACHE_TRUST_ROOT_SIG_REL,
+    CatalogueRefreshReport, CatalogueTrustContext, CatalogueTrustRoot, SignedCatalogueManifest,
+    CACHE_CATALOGUE_REL, CACHE_CATALOGUE_SIG_REL, CACHE_TRUST_ROOT_REL, CACHE_TRUST_ROOT_SIG_REL,
     DEFAULT_CATALOGUE_SIG_URL, DEFAULT_CATALOGUE_URL, MAX_CATALOGUE_MANIFEST_BYTES,
     MAX_TRUST_METADATA_BYTES, MINIMUM_SANE_UNIX_EPOCH,
 };
@@ -94,7 +94,7 @@ pub struct ReleaseEntry {
 }
 
 /// Result of comparing a [`ReleaseEntry`] against the running host [`Inventory`] (§6.4).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompatibilityAssessment {
     pub release_id: String,
     pub verdict: CompatibilitySupport,

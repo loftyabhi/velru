@@ -26,6 +26,14 @@ pub const DEFAULT_CATALOGUE_URL: &str =
 pub const DEFAULT_CATALOGUE_SIG_URL: &str =
     "https://raw.githubusercontent.com/loftyabhi/velru/main/catalogue/catalogue.json.sig";
 
+/// Trusted bootstrap root and binary OpenPGP keyrings required to reverify cached USB metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct CatalogueTrustContext<'a> {
+    pub bootstrap_root: &'a CatalogueTrustRoot,
+    pub root_keyring: &'a [u8],
+    pub catalogue_keyring: &'a [u8],
+}
+
 /// Trusted signing keys & rotation state (`P7-01`, §6.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogueTrustRoot {
@@ -85,7 +93,7 @@ fn validate_fingerprint_hex(fp: &str) -> Result<(), VelruError> {
     if fp.len() != 40
         || !fp
             .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
     {
         return Err(VelruError::new(
             ErrorCode::SignatureInvalid,
@@ -121,7 +129,7 @@ pub fn check_metadata_window(
             format!("Host clock appears behind {label} published_at_unix ({now_unix} < {published_at_unix})"),
         ));
     }
-    if now_unix > expires_at_unix {
+    if now_unix >= expires_at_unix {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
             format!("{label} expired at unix {expires_at_unix} (now={now_unix})"),
@@ -130,11 +138,10 @@ pub fn check_metadata_window(
     Ok(())
 }
 
-/// Parse and validate a [`CatalogueTrustRoot`] including key rotation invariants (`P7-01`).
-pub fn parse_and_validate_trust_root(
+/// Validate structural, key-fingerprint, retired-key, and monotonic version invariants for a [`CatalogueTrustRoot`] without checking wall-clock expiry.
+pub fn validate_trust_root_structure(
     raw: &[u8],
     current: Option<&CatalogueTrustRoot>,
-    now_unix: u64,
 ) -> Result<CatalogueTrustRoot, VelruError> {
     if raw.len() > MAX_TRUST_METADATA_BYTES {
         return Err(VelruError::new(
@@ -190,14 +197,39 @@ pub fn parse_and_validate_trust_root(
         }
     }
 
-    check_metadata_window(
-        root.published_at_unix,
-        root.expires_at_unix,
-        now_unix,
-        "catalogue trust-root",
-    )?;
+    if root.expires_at_unix <= root.published_at_unix {
+        return Err(VelruError::new(
+            ErrorCode::SignatureInvalid,
+            format!(
+                "catalogue trust-root expires_at_unix ({}) must be after published_at_unix ({})",
+                root.expires_at_unix, root.published_at_unix
+            ),
+        ));
+    }
 
+    if root.root_version == 0 {
+        return Err(VelruError::new(
+            ErrorCode::SignatureInvalid,
+            "Invalid root version",
+        ));
+    }
     if let Some(prev) = current {
+        if root.root_version == prev.root_version && root != *prev {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Changed trust root requires a new version",
+            ));
+        }
+        if !prev
+            .retired_key_fingerprints
+            .iter()
+            .all(|fp| retired.contains(fp.as_str()))
+        {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Trust-root cannot forget retired keys",
+            ));
+        }
         if root.root_version < prev.root_version {
             return Err(VelruError::new(
                 ErrorCode::PolicyRejected,
@@ -209,6 +241,22 @@ pub fn parse_and_validate_trust_root(
         }
     }
 
+    Ok(root)
+}
+
+/// Parse and validate a [`CatalogueTrustRoot`] including key rotation invariants (`P7-01`).
+pub fn parse_and_validate_trust_root(
+    raw: &[u8],
+    current: Option<&CatalogueTrustRoot>,
+    now_unix: u64,
+) -> Result<CatalogueTrustRoot, VelruError> {
+    let root = validate_trust_root_structure(raw, current)?;
+    check_metadata_window(
+        root.published_at_unix,
+        root.expires_at_unix,
+        now_unix,
+        "catalogue trust-root",
+    )?;
     Ok(root)
 }
 
@@ -317,7 +365,10 @@ pub fn inspect_cached_manifest_status(
             format!("Corrupt cached catalogue.json: {e}"),
         )
     })?;
-    if manifest.schema_version != 1 || manifest.releases.is_empty() {
+    if manifest.schema_version != 1
+        || manifest.catalogue_version == 0
+        || manifest.releases.is_empty()
+    {
         return Err(VelruError::new(
             ErrorCode::RecoveryRequired,
             "Cached catalogue.json failed baseline validation",
@@ -366,4 +417,34 @@ pub fn inspect_cached_manifest_status(
     };
 
     Ok((manifest, freshness))
+}
+
+/// Bootstrap exclusively from bytes compiled into this build, never from the USB.
+pub fn embedded_trust(
+    verifier: &dyn crate::ports::SignatureVerifierPort,
+) -> Result<Option<(CatalogueTrustRoot, &'static [u8])>, VelruError> {
+    let root = include_bytes!(concat!(env!("OUT_DIR"), "/trust-root.json"));
+    let sig = include_bytes!(concat!(env!("OUT_DIR"), "/trust-root.json.sig"));
+    let ring = include_bytes!(concat!(env!("OUT_DIR"), "/velru-trust-root.gpg"));
+    if root.is_empty() {
+        return Ok(None);
+    }
+    let parsed = validate_trust_root_structure(root, None)?;
+    let pins: Vec<_> = parsed
+        .root_key_fingerprints
+        .iter()
+        .map(String::as_str)
+        .collect();
+    verifier.verify_detached(root, sig, ring, &pins)?;
+    Ok(Some((parsed, ring)))
+}
+
+impl<'a> CatalogueTrustContext<'a> {
+    pub fn from_bundle(bundle: &'a (CatalogueTrustRoot, &'static [u8])) -> Self {
+        Self {
+            bootstrap_root: &bundle.0,
+            root_keyring: bundle.1,
+            catalogue_keyring: bundle.1,
+        }
+    }
 }

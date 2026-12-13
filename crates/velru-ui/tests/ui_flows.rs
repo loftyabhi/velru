@@ -172,6 +172,7 @@ impl VelruBackend for StubBackend {
             verified_at_unix: 0,
             explicit_acknowledgement: false,
             compatibility_evidence_ids: vec!["ev-1".to_string()],
+            secure_boot_support: None,
         })
     }
     fn prepare_boot_plan(
@@ -302,6 +303,11 @@ fn setup_theme_compatibility_and_fail_closed_host_flows() {
     logic.invoke_toggle_theme();
     assert!(!theme.get_dark());
 
+    logic.invoke_select_language("Deutsch".into());
+    assert_eq!(data.get_language().as_str(), "Deutsch");
+    logic.invoke_select_language("Unsupported".into());
+    assert_eq!(data.get_language().as_str(), "Deutsch");
+    logic.invoke_select_language("English".into());
     // Complete 3-step setup flow -> lands on Catalogue
     logic.invoke_setup_next();
     assert_eq!(data.get_setup_step(), 1);
@@ -506,6 +512,7 @@ fn persisted_checkpoints_exclude_secrets_and_cannot_simulate_live_success() {
         trusted_catalogue_version: None,
         explicit_acknowledgement: false,
         compatibility_evidence_ids: vec![],
+        secure_boot_support: None,
     };
     stub.snapshot.jobs = vec![
         job.clone(),
@@ -629,6 +636,7 @@ impl VelruBackend for RecordingLiveBackend {
             verified_at_unix: 100,
             explicit_acknowledgement: false,
             compatibility_evidence_ids: vec!["ev-1".into()],
+            secure_boot_support: None,
         };
         let snap = g.snapshot.as_mut().unwrap();
         snap.jobs
@@ -658,6 +666,7 @@ impl VelruBackend for RecordingLiveBackend {
             trusted_catalogue_version: Some(1),
             explicit_acknowledgement: false,
             compatibility_evidence_ids: vec!["ev-1".into()],
+            secure_boot_support: None,
         };
         Ok((job, receipt))
     }
@@ -692,6 +701,7 @@ impl VelruBackend for RecordingLiveBackend {
             verified_at_unix: 101,
             explicit_acknowledgement: ack,
             compatibility_evidence_ids: Vec::new(),
+            secure_boot_support: None,
         };
         g.snapshot.as_mut().unwrap().library.push(receipt.clone());
         let job = JobRecord {
@@ -718,6 +728,7 @@ impl VelruBackend for RecordingLiveBackend {
             trusted_catalogue_version: None,
             explicit_acknowledgement: ack,
             compatibility_evidence_ids: Vec::new(),
+            secure_boot_support: None,
         };
         Ok((job, receipt))
     }
@@ -753,6 +764,7 @@ impl VelruBackend for RecordingLiveBackend {
             trusted_catalogue_version: None,
             explicit_acknowledgement: false,
             compatibility_evidence_ids: Vec::new(),
+            secure_boot_support: None,
         })
     }
     fn list_local_isos(&self) -> Result<Vec<String>, VelruError> {
@@ -786,6 +798,7 @@ impl VelruBackend for RecordingLiveBackend {
             verified_at_unix: 102,
             explicit_acknowledgement: ack,
             compatibility_evidence_ids: Vec::new(),
+            secure_boot_support: None,
         };
         g.snapshot.as_mut().unwrap().library.push(receipt.clone());
         let job = JobRecord {
@@ -812,6 +825,7 @@ impl VelruBackend for RecordingLiveBackend {
             trusted_catalogue_version: None,
             explicit_acknowledgement: ack,
             compatibility_evidence_ids: Vec::new(),
+            secure_boot_support: None,
         };
         Ok((job, receipt))
     }
@@ -906,6 +920,7 @@ fn live_helper_embedded_download_resume_and_cancel_work_nonblocking() {
         trusted_catalogue_version: None,
         explicit_acknowledgement: false,
         compatibility_evidence_ids: Vec::new(),
+        secure_boot_support: None,
     }];
     let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
     let window = AppWindow::new().expect("AppWindow");
@@ -964,6 +979,7 @@ fn live_helper_embedded_download_resume_and_cancel_work_nonblocking() {
             trusted_catalogue_version: None,
             explicit_acknowledgement: false,
             compatibility_evidence_ids: Vec::new(),
+            secure_boot_support: None,
         });
     backend.set_fail_transfer(true);
     logic.invoke_start_download();

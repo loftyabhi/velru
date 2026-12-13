@@ -685,6 +685,7 @@ fn p6_02_ipc_transfer_import_and_cancel_redact_secrets_and_enforce_ports() {
         trusted_catalogue_version: None,
         explicit_acknowledgement: false,
         compatibility_evidence_ids: vec![],
+        secure_boot_support: None,
     };
     {
         let mut g = store.0.lock().unwrap();

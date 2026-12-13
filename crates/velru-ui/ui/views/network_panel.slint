@@ -18,7 +18,7 @@ export component NetworkPanel inherits VerticalLayout {
             }
 
             StatRow {
-                label: "Connection";
+                label: AppData.localized("Connection", "Verbindung", "Connexion", "कनेक्शन");
                 value: AppData.network-state == "Ethernet" ? "Connected (active)" : "Not selected";
                 show-divider: false;
             }
@@ -26,7 +26,7 @@ export component NetworkPanel inherits VerticalLayout {
             HorizontalLayout {
                 alignment: start;
                 VelruButton {
-                    label: "Use Ethernet";
+                    label: AppData.localized("Use Ethernet", "Ethernet verwenden", "Utiliser Ethernet", "ईथरनेट इस्तेमाल करें");
                     pressed-state: AppData.network-state == "Ethernet";
                     clicked => { AppLogic.set-network("Ethernet"); }
                 }
@@ -49,7 +49,7 @@ export component NetworkPanel inherits VerticalLayout {
                     vertical-alignment: center;
                 }
                 if AppData.live-helper: VelruButton {
-                    label: "Scan Wi-Fi";
+                    label: AppData.localized("Scan Wi-Fi", "WLAN suchen", "Rechercher des réseaux", "वाई-फ़ाई खोजें");
                     quiet: true;
                     clicked => { AppLogic.refresh-network(); }
                 }
@@ -85,7 +85,7 @@ export component NetworkPanel inherits VerticalLayout {
                         vertical-alignment: center;
                     }
                     VelruButton {
-                        label: "Connect";
+                        label: AppData.localized("Connect", "Verbinden", "Se connecter", "जुड़ें");
                         clicked => { AppLogic.open-wifi-modal(); }
                     }
                 }
@@ -101,7 +101,7 @@ export component NetworkPanel inherits VerticalLayout {
                     vertical-alignment: center;
                 }
                 VelruButton {
-                    label: "Enter SSID";
+                    label: AppData.localized("Enter SSID", "SSID eingeben", "Saisir le SSID", "SSID दर्ज करें");
                     clicked => { AppLogic.open-wifi-modal(); }
                 }
             }
@@ -150,7 +150,7 @@ export component NetworkPanel inherits VerticalLayout {
         spacing: 12px;
         alignment: start;
         VelruButton {
-            label: "Continue offline";
+            label: AppData.localized("Continue offline", "Offline fortfahren", "Continuer hors ligne", "ऑफ़लाइन जारी रखें");
             pressed-state: AppData.network-state == "Offline";
             clicked => { AppLogic.set-network("Offline"); }
         }

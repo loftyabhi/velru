@@ -337,14 +337,12 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_select_language(move |lang| {
                 let mut s = st.borrow_mut();
-                s.language = lang.to_string();
-                if s.snapshot.helper_connected {
-                    if let Ok(code) = velru_linux::locale_for_language_label(&s.language) {
-                        s.toast = format!("Language preference recorded ({code}).");
-                    }
-                    if let Some(ui) = weak.upgrade() {
-                        sync_window(&ui, &s);
-                    }
+                if velru_linux::locale_for_language_label(&lang).is_ok() {
+                    s.language = lang.to_string();
+                    s.toast.clear();
+                }
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
                 }
             });
         }
@@ -683,8 +681,12 @@ impl AppController {
                     data.set_active_modal("remove-item".into());
                     data.set_modal_title("Remove cached image?".into());
                     data.set_modal_body(
-                        "Removes the selected entry from the staged library view without altering internal disks."
-                            .into(),
+                        if s.snapshot.helper_connected {
+                            "Permanently delete this ISO and its receipt from the Velru USB?"
+                        } else {
+                            "Remove the selected preview entry?"
+                        }
+                        .into(),
                     );
                 }
             });
@@ -696,7 +698,23 @@ impl AppController {
             logic.on_confirm_remove_item(move || {
                 let mut s = st.borrow_mut();
                 if let Some(id) = s.pending_remove_id.take() {
-                    s.demo_library.retain(|e| e.id != id);
+                    if s.snapshot.helper_connected {
+                        match s.backend.remove_image(&id) {
+                            Ok(()) => {
+                                s.snapshot.library.retain(|r| r.image_id != id);
+                                if s.selected_verify_id.as_deref() == Some(&id) {
+                                    s.selected_verify_id = None;
+                                }
+                                s.toast = "Removed image from the USB.".into();
+                                if let Ok(snap) = s.backend.snapshot() {
+                                    s.snapshot = snap;
+                                }
+                            }
+                            Err(err) => s.toast = err.message,
+                        }
+                    } else {
+                        s.demo_library.retain(|e| e.id != id);
+                    }
                     if s.job.as_ref().is_some_and(|j| j.id == id) {
                         s.job = None;
                     }
@@ -931,7 +949,7 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_launch_terminal(move || {
                 let mut s = st.borrow_mut();
-                let status = spawn_unprivileged_terminal();
+                let status = spawn_unprivileged_terminal(&s.language);
                 s.toast = status.clone();
                 if let Some(ui) = weak.upgrade() {
                     ui.global::<AppData>().set_terminal_status(status.into());
@@ -1567,10 +1585,11 @@ fn poll_live_transfer(s: &mut ControllerState) -> bool {
                 s.snapshot.library.push(receipt.clone());
             }
             s.active_job_id = None;
+            let trust_label = trust_tier_label(receipt.trust_tier);
             s.selected_verify_id = Some(receipt.image_id);
             s.job = None;
             s.page = "verification".to_string();
-            s.toast = format!("{} verified and saved to USB library.", outcome.label);
+            s.toast = format!("{} saved to USB library. {trust_label}.", outcome.label);
         }
         Err(err) => {
             if let Ok(snap) = s.backend.snapshot() {
@@ -1779,7 +1798,10 @@ fn saved_from_receipt(r: &ImageReceipt) -> SavedLibraryEntry {
             .clone()
             .unwrap_or_else(|| format!("{:?}", r.verification_method)),
         source_note: format!("Receipt verified ({:?})", r.verification_method),
-        is_supported: r.trust_tier == TrustTier::PublisherVerified,
+        is_supported: velru_core::verification::receipt_secure_boot_support(
+            r,
+            &velru_core::catalogue::embedded_fixture_catalogue(),
+        ) == CompatibilitySupport::Supported,
     }
 }
 
@@ -1946,7 +1968,8 @@ fn try_copy_to_clipboard(text: &str) -> bool {
     false
 }
 
-fn spawn_unprivileged_terminal() -> String {
+fn spawn_unprivileged_terminal(language: &str) -> String {
+    let locale = velru_linux::locale_for_language_label(language).unwrap_or("en_US.UTF-8");
     let custom = std::env::var("VELRU_TERMINAL").ok();
     let candidates: Vec<&str> = match custom.as_deref() {
         Some(bin) if !bin.trim().is_empty() => vec![bin],
@@ -1961,6 +1984,8 @@ fn spawn_unprivileged_terminal() -> String {
     };
     for bin in candidates {
         if let Ok(_child) = Command::new(bin)
+            .env("LANG", locale)
+            .env("LC_ALL", locale)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -2305,7 +2330,7 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
             }
             .into(),
         );
-        data.set_verify_note("Verified receipt stored outside temporary staging.".into());
+        data.set_verify_note(entry.trust_label.into());
 
         data.set_handoff_name(entry.name.into());
         data.set_handoff_version(entry.version.into());

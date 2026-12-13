@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::catalogue::CompatibilitySupport;
 use crate::error::{ErrorCode, VelruError};
 use crate::policy::url_policy::MAX_CUSTOM_IMAGE_BYTES;
 use crate::verification::{TrustTier, VerificationMethod};
@@ -49,6 +50,8 @@ pub struct JobRecord {
     pub trusted_catalogue_version: Option<u64>,
     pub explicit_acknowledgement: bool,
     pub compatibility_evidence_ids: Vec<String>,
+    #[serde(default)]
+    pub secure_boot_support: Option<CompatibilitySupport>,
 }
 
 /// Return true if an HTTP ETag is strong (non-empty and not weak `W/` per RFC 9110).

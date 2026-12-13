@@ -5,6 +5,9 @@ xserver-xorg-input-libinput
 xinit
 openbox
 fonts-dejavu-core
+fonts-noto-core
+x11-xkb-utils
+locales-all
 libfontconfig1
 libx11-6
 libx11-xcb1

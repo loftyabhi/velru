@@ -42,7 +42,7 @@ pub fn validate_managed_rel_path(rel: &str) -> Result<String, VelruError> {
 }
 
 /// Validate a relative managed path strictly for read-only inspection (`file_exists` / `stream_sha256`),
-/// allowing baseline `/bootable/velru-launcher.iso` reads while still forbidding writes outside `bootable/images/`.
+/// allowing reads of the protected baseline launcher.
 pub fn validate_readable_managed_rel_path(rel: &str) -> Result<String, VelruError> {
     validate_managed_rel_path_inner(rel, false)
 }
@@ -141,16 +141,21 @@ fn validate_managed_rel_path_inner(rel: &str, writable: bool) -> Result<String, 
             format!("Refusing write to protected path {rel:?}"),
         ));
     }
-    if lower == "bootable"
-        || (segments[0].eq_ignore_ascii_case("bootable")
-            && segments.len() == 2
-            && (writable || lower != "bootable/velru-launcher.iso"))
-    {
-        // Only allow `/bootable/images/<file>` — never arbitrary files directly in `/bootable/`.
-        return Err(VelruError::new(
-            ErrorCode::InvalidManagedPath,
-            "Managed bootable images must live under bootable/images/",
-        ));
+    if top.eq_ignore_ascii_case("bootable") && lower != "bootable/velru-launcher.iso" {
+        let valid = match segments.as_slice() {
+            ["bootable", "images", name] => name.ends_with(".iso"),
+            ["bootable", "launchers", name] => name
+                .strip_prefix("velru-launcher-")
+                .and_then(|s| s.strip_suffix("-amd64.iso"))
+                .is_some_and(|version| crate::release::numeric_version(version).is_ok()),
+            _ => false,
+        };
+        if !valid {
+            return Err(VelruError::new(
+                ErrorCode::InvalidManagedPath,
+                "Expected a managed image or versioned launcher inside bootable/",
+            ));
+        }
     }
 
     Ok(rel.to_string())

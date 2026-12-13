@@ -15,6 +15,7 @@ use crate::app::{
     list_local_import_isos, prepare_boot_plan, reconcile_usb_state, restore_ventoy_backup_cmd,
     sync_ventoy_config_cmd, transfer_embedded_release, verify_published_image,
 };
+use crate::catalogue::{CatalogueFreshness, CompatibilityAssessment, ReleaseEntry};
 use crate::download::JobRecord;
 use crate::error::{ErrorCode, VelruError};
 use crate::handoff::{BootPlan, BootPlanMode, VentoySyncReport};
@@ -58,6 +59,14 @@ pub enum HelperRequest {
         mount: bool,
     },
     JobsList,
+    StageLauncher {
+        version: String,
+    },
+    CatalogueList,
+    CatalogueSync,
+    LibraryRemove {
+        image_id: String,
+    },
     LibraryList,
     LibraryVerify {
         image_id: String,
@@ -105,6 +114,12 @@ pub enum HelperPayload {
     RecoveryStatus(Box<RecoveryReport>),
     RecoveryReconcile(Box<ReconcileOutcome>),
     JobsList(Vec<JobRecord>),
+    CatalogueList(
+        CatalogueFreshness,
+        Vec<(ReleaseEntry, CompatibilityAssessment)>,
+    ),
+    CatalogueSynced(crate::catalogue::CatalogueRefreshReport),
+    StagedLauncher(String),
     LibraryList(Vec<ImageReceipt>),
     LibraryVerify(Box<ImageReceipt>),
     VentoyStatus(Map<String, Value>),
@@ -162,6 +177,7 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
         ));
     }
     match &env.request {
+        HelperRequest::StageLauncher { version } => crate::release::validate_upgrade(version)?,
         HelperRequest::RecoveryStatus { mount, read_write } => {
             if *read_write && !*mount {
                 return Err(VelruError::new(
@@ -170,7 +186,7 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
                 ));
             }
         }
-        HelperRequest::LibraryVerify { image_id } => {
+        HelperRequest::LibraryRemove { image_id } | HelperRequest::LibraryVerify { image_id } => {
             validate_opaque_id(image_id, "image_id")?;
         }
         HelperRequest::PrepareBootPlan { image_id, .. } => {
@@ -233,6 +249,8 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
         | HelperRequest::Doctor
         | HelperRequest::RecoveryReconcile { .. }
         | HelperRequest::JobsList
+        | HelperRequest::CatalogueList
+        | HelperRequest::CatalogueSync
         | HelperRequest::LibraryList
         | HelperRequest::ListLocalIsos
         | HelperRequest::TransferProgress
@@ -278,6 +296,8 @@ fn reject_unknown_ipc_keys(raw: &[u8]) -> Result<(), VelruError> {
         "status"
         | "doctor"
         | "jobs_list"
+        | "catalogue_list"
+        | "catalogue_sync"
         | "library_list"
         | "list_local_isos"
         | "transfer_progress"
@@ -287,7 +307,8 @@ fn reject_unknown_ipc_keys(raw: &[u8]) -> Result<(), VelruError> {
         | "ventoy_restore" => &["op"],
         "recovery_status" => &["op", "mount", "read_write"],
         "recovery_reconcile" => &["op", "mount"],
-        "library_verify" => &["op", "image_id"],
+        "stage_launcher" => &["op", "version"],
+        "library_remove" | "library_verify" => &["op", "image_id"],
         "prepare_boot_plan" => &["op", "image_id", "experimental_default"],
         "confirm_reboot" => &["op", "plan_id", "confirm", "dry_run"],
         "transfer_embedded_release" => &["op", "release_id", "resume_job_id"],
@@ -434,6 +455,34 @@ pub fn dispatch_helper_request_with_ports(
         HelperRequest::JobsList => list_jobs(probe, mounter, store).map(|jobs| {
             HelperPayload::JobsList(jobs.into_iter().map(redact_job_for_ipc).collect())
         }),
+        HelperRequest::CatalogueSync => match (http, verifier) {
+            (Some(h), Some(v)) => crate::app::sync_catalogue(probe, mounter, h, v, store)
+                .map(HelperPayload::CatalogueSynced),
+            _ => Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Missing catalogue adapters",
+            )),
+        },
+        HelperRequest::CatalogueList => verifier
+            .ok_or_else(|| {
+                VelruError::new(ErrorCode::PolicyRejected, "Catalogue verifier unavailable")
+            })
+            .and_then(|v| crate::app::runtime_catalogue(probe, mounter, store, v))
+            .map(|(state, items)| HelperPayload::CatalogueList(state, items)),
+        HelperRequest::LibraryRemove { image_id } => {
+            crate::app::remove_library_image(probe, mounter, store, image_id)
+                .map(|_| HelperPayload::Ack)
+        }
+        HelperRequest::StageLauncher { version } => match (http, verifier) {
+            (Some(h), Some(v)) => {
+                crate::release::stage_launcher(probe, mounter, store, h, v, version)
+                    .map(HelperPayload::StagedLauncher)
+            }
+            _ => Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Missing update adapters",
+            )),
+        },
         HelperRequest::LibraryList => {
             list_library(probe, mounter, store).map(HelperPayload::LibraryList)
         }

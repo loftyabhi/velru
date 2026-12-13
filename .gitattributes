@@ -1,0 +1,4 @@
+# Keep detached signatures valid when checking out on Windows.
+catalogue/*.json -text
+catalogue/*.sig binary
+catalogue/keys/*.gpg binary

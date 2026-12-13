@@ -62,7 +62,7 @@ export component SetupView inherits VerticalLayout {
     HorizontalLayout {
         spacing: 12px;
 
-        for step[idx] in ["1 · Language & keyboard", "2 · Network", "3 · Mode"]: VerticalLayout {
+        for step[idx] in [AppData.localized("1 · Language & keyboard", "1 · Sprache & Tastatur", "1 · Langue et clavier", "1 · भाषा और कीबोर्ड"), AppData.localized("2 · Network", "2 · Netzwerk", "2 · Réseau", "2 · नेटवर्क"), AppData.localized("3 · Mode", "3 · Modus", "3 · Mode", "3 · मोड")]: VerticalLayout {
             horizontal-stretch: 1;
             spacing: 6px;
             Text {
@@ -81,8 +81,8 @@ export component SetupView inherits VerticalLayout {
     if AppData.setup-step == 0: VerticalLayout {
         spacing: 14px;
         SectionHeader {
-            title: "Welcome to Velru";
-            subtitle: "Set up your language and keyboard before connecting.";
+            title: AppData.localized("Welcome to Velru", "Willkommen bei Velru", "Bienvenue dans Velru", "Velru में आपका स्वागत है");
+            subtitle: AppData.localized("Set up your language and keyboard before connecting.", "Sprache und Tastatur vor der Verbindung einrichten.", "Choisissez votre langue et votre clavier avant la connexion.", "कनेक्ट करने से पहले अपनी भाषा और कीबोर्ड चुनें।");
         }
         PanelCard {
             VerticalLayout {
@@ -92,7 +92,7 @@ export component SetupView inherits VerticalLayout {
                 VerticalLayout {
                     spacing: 5px;
                     Text {
-                        text: "Language";
+                        text: AppData.localized("Language", "Sprache", "Langue", "भाषा");
                         font-size: 12px;
                         font-weight: 700;
                         color: Theme.muted;
@@ -107,7 +107,7 @@ export component SetupView inherits VerticalLayout {
                 VerticalLayout {
                     spacing: 5px;
                     Text {
-                        text: "Keyboard layout";
+                        text: AppData.localized("Keyboard layout", "Tastaturbelegung", "Disposition du clavier", "कीबोर्ड लेआउट");
                         font-size: 12px;
                         font-weight: 700;
                         color: Theme.muted;
@@ -122,19 +122,19 @@ export component SetupView inherits VerticalLayout {
                 VerticalLayout {
                     spacing: 5px;
                     Text {
-                        text: "Test your keyboard";
+                        text: AppData.localized("Test your keyboard", "Tastatur testen", "Tester le clavier", "कीबोर्ड जाँचें");
                         font-size: 12px;
                         font-weight: 700;
                         color: Theme.muted;
                     }
                     VelruTextInput {
-                        placeholder-text: "Type a few characters here";
+                        placeholder-text: AppData.localized("Type a few characters here", "Hier einige Zeichen eingeben", "Saisissez quelques caractères", "यहाँ कुछ अक्षर लिखें");
                         text <=> AppData.keyboard-test-text;
                     }
                 }
 
                 Text {
-                    text: "Select your preferred locale and layout before entering credentials or downloading installers.";
+                    text: AppData.localized("Select your preferred locale and layout before entering credentials or downloading installers.", "Wählen Sie Sprache und Tastatur vor der Eingabe von Zugangsdaten.", "Vérifiez le clavier avant de saisir vos identifiants.", "पासवर्ड डालने से पहले भाषा और कीबोर्ड जाँच लें।");
                     font-size: 12px;
                     color: Theme.muted;
                     wrap: word-wrap;
@@ -146,8 +146,8 @@ export component SetupView inherits VerticalLayout {
     if AppData.setup-step == 1: VerticalLayout {
         spacing: 14px;
         SectionHeader {
-            title: "Connect to a network";
-            subtitle: "Use Ethernet, Wi-Fi or continue with cached images.";
+            title: AppData.localized("Connect to a network", "Mit einem Netzwerk verbinden", "Connexion au réseau", "नेटवर्क से जुड़ें");
+            subtitle: AppData.localized("Use Ethernet, Wi-Fi or continue with cached images.", "Ethernet, WLAN oder gespeicherte Abbilder verwenden.", "Utilisez Ethernet, le Wi-Fi ou les images en cache.", "ईथरनेट, वाई-फ़ाई या सहेजी गई इमेज का उपयोग करें।");
         }
         NetworkPanel {}
     }
@@ -155,18 +155,18 @@ export component SetupView inherits VerticalLayout {
     if AppData.setup-step == 2: VerticalLayout {
         spacing: 12px;
         SectionHeader {
-            title: "Choose your experience";
-            subtitle: "You can switch modes at any time.";
+            title: AppData.localized("Choose your experience", "Modus wählen", "Choisissez un mode", "मोड चुनें");
+            subtitle: AppData.localized("You can switch modes at any time.", "Der Modus kann jederzeit geändert werden.", "Vous pouvez changer de mode à tout moment.", "आप कभी भी मोड बदल सकते हैं।");
         }
         ModeChoiceCard {
-            title: "Smart · Recommended";
-            body: "Curated compatible choices, simple guided downloads and fewer controls.";
+            title: AppData.localized("Smart · Recommended", "Smart · Empfohlen", "Smart · Recommandé", "स्मार्ट · अनुशंसित");
+            body: AppData.localized("Curated compatible choices, simple guided downloads and fewer controls.", "Kompatible Systeme und geführte Downloads.", "Systèmes compatibles et téléchargements guidés.", "संगत सिस्टम और आसान डाउनलोड।");
             selected: AppData.mode == "Smart";
             clicked => { AppLogic.set-mode("Smart"); }
         }
         ModeChoiceCard {
-            title: "Advanced";
-            body: "All catalogue entries, technical evidence and custom image imports.";
+            title: AppData.localized("Advanced", "Erweitert", "Avancé", "उन्नत");
+            body: AppData.localized("All catalogue entries, technical evidence and custom image imports.", "Alle Einträge, Prüfdaten und eigene Abbilder.", "Catalogue complet, preuves et importation d’images.", "पूरी सूची, जाँच के नतीजे और अपनी इमेज आयात करें।");
             selected: AppData.mode == "Advanced";
             clicked => { AppLogic.set-mode("Advanced"); }
         }
@@ -176,11 +176,11 @@ export component SetupView inherits VerticalLayout {
         alignment: end;
         spacing: 10px;
         if AppData.setup-step > 0: VelruButton {
-            label: "Back";
+            label: AppData.localized("Back", "Zurück", "Retour", "पीछे");
             clicked => { AppLogic.setup-back(); }
         }
         VelruButton {
-            label: AppData.setup-step == 2 ? "Open Velru" : "Continue";
+            label: AppData.setup-step == 2 ? AppData.localized("Open Velru", "Velru öffnen", "Ouvrir Velru", "Velru खोलें") : AppData.localized("Continue", "Weiter", "Continuer", "आगे");
             primary: true;
             clicked => { AppLogic.setup-next(); }
         }

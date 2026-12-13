@@ -136,42 +136,42 @@ export component AppWindow inherits Window {
                         spacing: 6px;
 
                         NavItem {
-                            label: "Catalogue";
+                            label: AppData.localized("Catalogue", "Katalog", "Catalogue", "सूची");
                             icon: @image-url("icons/catalogue.svg");
                             active: AppData.page == "catalogue" || AppData.page == "import";
                             compact: root.compact-nav;
                             clicked => { AppLogic.navigate("catalogue"); }
                         }
                         NavItem {
-                            label: "Library";
+                            label: AppData.localized("Library", "Bibliothek", "Bibliothèque", "लाइब्रेरी");
                             icon: @image-url("icons/library.svg");
                             active: AppData.page == "library" || AppData.page == "verification" || AppData.page == "handoff" || AppData.page == "recovery";
                             compact: root.compact-nav;
                             clicked => { AppLogic.navigate("library"); }
                         }
                         NavItem {
-                            label: "Network";
+                            label: AppData.localized("Network", "Netzwerk", "Réseau", "नेटवर्क");
                             icon: @image-url("icons/network.svg");
                             active: AppData.page == "network";
                             compact: root.compact-nav;
                             clicked => { AppLogic.navigate("network"); }
                         }
                         NavItem {
-                            label: "Diagnostics";
+                            label: AppData.localized("Diagnostics", "Diagnose", "Diagnostic", "निदान");
                             icon: @image-url("icons/diagnostics.svg");
                             active: AppData.page == "diagnostics";
                             compact: root.compact-nav;
                             clicked => { AppLogic.navigate("diagnostics"); }
                         }
                         NavItem {
-                            label: "Terminal";
+                            label: AppData.localized("Terminal", "Terminal", "Terminal", "टर्मिनल");
                             icon: @image-url("icons/terminal.svg");
                             active: AppData.page == "terminal";
                             compact: root.compact-nav;
                             clicked => { AppLogic.navigate("terminal"); }
                         }
                         NavItem {
-                            label: "Settings";
+                            label: AppData.localized("Settings", "Einstellungen", "Paramètres", "सेटिंग्स");
                             icon: @image-url("icons/settings.svg");
                             active: AppData.page == "settings";
                             compact: root.compact-nav;
@@ -226,7 +226,7 @@ export component AppWindow inherits Window {
                     if AppData.page == "network": VerticalLayout {
                         spacing: 14px;
                         SectionHeader {
-                            title: "Network";
+                            title: AppData.localized("Network", "Netzwerk", "Réseau", "नेटवर्क");
                             subtitle: "Connect before downloading.";
                         }
                         NetworkPanel {}

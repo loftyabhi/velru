@@ -2,11 +2,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use velru_core::app::{download_curated_release, list_active_catalogue, refresh_signed_catalogue};
+use velru_core::app::{
+    download_curated_release, list_active_catalogue_verified, refresh_signed_catalogue,
+};
 use velru_core::catalogue::{
     embedded_fixture_catalogue, parse_and_validate_catalogue_manifest,
     parse_and_validate_trust_root, validate_catalogue_manifest_schema, CatalogueFreshness,
-    CatalogueTrustRoot, SignedCatalogueManifest, CACHE_CATALOGUE_REL, CACHE_TRUST_ROOT_REL,
+    CatalogueTrustContext, CatalogueTrustRoot, SignedCatalogueManifest, CACHE_CATALOGUE_REL,
+    CACHE_CATALOGUE_SIG_REL, CACHE_TRUST_ROOT_REL,
 };
 use velru_core::download::ResumePlan;
 use velru_core::error::{ErrorCode, VelruError};
@@ -442,6 +445,29 @@ fn p7_01_signed_catalogue_validates_expiry_clock_rollback_and_key_rotation() {
     assert!(!rep.rotated_trust_root);
     assert_eq!(store.get(CACHE_CATALOGUE_REL).unwrap(), cat_v2_bytes);
 
+    // A corrupt cache must not reset the rollback floor during a refresh.
+    let saved_sig = store.get(CACHE_CATALOGUE_SIG_REL).unwrap();
+    store.put(CACHE_CATALOGUE_SIG_REL, b"bad");
+    let error = refresh_signed_catalogue(
+        &probe,
+        &mounter,
+        &http,
+        &verifier,
+        &store,
+        &bootstrap_root,
+        b"root-ring",
+        b"cat-ring",
+        "https://cat.example.org/catalogue.json",
+        "https://cat.example.org/catalogue.json.sig",
+        None,
+        None,
+        Some(now),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::SignatureInvalid);
+    assert_eq!(store.get(CACHE_CATALOGUE_SIG_REL).unwrap(), b"bad");
+    store.put(CACHE_CATALOGUE_SIG_REL, &saved_sig);
+
     // 2. Rollback to v1 must be REJECTED and prior v2 cache kept intact!
     let manifest_v1 = SignedCatalogueManifest {
         schema_version: 1,
@@ -647,8 +673,19 @@ fn p7_01_expired_cache_stays_browsable_offline_but_blocks_new_smart_downloads() 
     );
     store.put(CACHE_CATALOGUE_REL, &raw_cat);
 
+    let trust = CatalogueTrustContext {
+        bootstrap_root: &expired_root,
+        root_keyring: b"root-ring",
+        catalogue_keyring: b"cat-ring",
+    };
+    let list =
+        || list_active_catalogue_verified(&probe, &mounter, &store, &MockSigVerifier, &trust);
+    assert_eq!(list().unwrap_err().code, ErrorCode::SignatureInvalid);
+    store.put(CACHE_CATALOGUE_SIG_REL, &synthetic_sig(KEY_CAT_B, &raw_cat));
+    assert_eq!(list().unwrap_err().code, ErrorCode::SignatureInvalid);
+    store.put(CACHE_CATALOGUE_SIG_REL, &synthetic_sig(KEY_CAT_A, &raw_cat));
     // Browsing offline succeeds and flags `Expired` clearly.
-    let (freshness, items) = list_active_catalogue(&probe, &mounter, &store).unwrap();
+    let (freshness, items) = list().unwrap();
     assert!(matches!(
         freshness,
         CatalogueFreshness::Expired {
@@ -670,6 +707,7 @@ fn p7_01_expired_cache_stays_browsable_offline_but_blocks_new_smart_downloads() 
         "debian-live-13.6.0-amd64-standard",
         None,
         None,
+        Some(&trust),
     )
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::PolicyRejected);

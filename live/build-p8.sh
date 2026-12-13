@@ -36,7 +36,7 @@ cd "$work"
 
 export SOURCE_DATE_EPOCH=1796860800
 snapshot=https://snapshot.debian.org/archive/debian/20261210T000000Z/
-boot_args='boot=live components nopersistence noresume systemd.gpt_auto=0'
+boot_args='boot=live components live-config.noroot nopersistence noresume systemd.gpt_auto=0'
 
 lb config --distribution trixie --architecture amd64 --binary-image iso-hybrid \
     --bootloaders 'syslinux grub-efi' --uefi-secure-boot enable \
@@ -46,7 +46,8 @@ lb config --distribution trixie --architecture amd64 --binary-image iso-hybrid \
     --debian-installer none --bootappend-live "$boot_args" \
     --iso-volume VELRU_LIVE
 
-cp "$source_dir/config/package-lists/velru.list.chroot" config/package-lists/
+# Keep the console-only sudo dependency out of the graphical package list.
+sed '/^sudo$/d' "$source_dir/config/package-lists/velru.list.chroot" > config/package-lists/velru.list.chroot
 cp "$source_dir/config/package-lists/velru-desktop.list.chroot" config/package-lists/
 
 # Inject compiled binaries, helper systemd service, notices, and GUI auto-launch config

@@ -58,6 +58,9 @@ export global AppData {
     in-out property <string> secure-boot-label: "Unknown";
     in-out property <string> secure-boot-tone: "warn";
 
+    public pure function localized(en: string, de: string, fr: string, hi: string) -> string {
+        return AppData.language == "Deutsch" ? de : AppData.language == "Français" ? fr : AppData.language == "हिन्दी" ? hi : en;
+    }
     // Preferences
     in-out property <string> mode: "Smart"; // Smart | Advanced
     in-out property <string> language: "English";

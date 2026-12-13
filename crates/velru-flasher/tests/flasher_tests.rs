@@ -8,12 +8,13 @@ use velru_core::model::UsbIdentityMarker;
 use velru_core::ports::SignatureVerifierPort;
 use velru_core::verification::GpgvOutcome;
 use velru_flasher::engine::{
-    filter_safe_usb_targets, is_safe_usb_target, parse_and_verify_signed_release_manifest,
-    validate_artifact_url_and_sha, validate_release_manifest, validate_ventoy_and_iso_artifacts,
-    verify_file_sha256, verify_stable_target, versioned_manifest_url, write_managed_usb_payload,
-    ReleaseManifest, UsbDrive, EMBEDDED_VENTOY_JSON, MIN_USB_TARGET_BYTES, VELRU_VERSION,
-    VENTOY_LINUX_SHA256, VENTOY_LINUX_URL, VENTOY_VERSION, VENTOY_WINDOWS_SHA256,
-    VENTOY_WINDOWS_URL,
+    build_windows_elevated_ps_script, filter_safe_usb_targets, is_safe_usb_target,
+    parse_and_verify_signed_release_manifest, parse_lsblk_drives, validate_artifact_url_and_sha,
+    validate_release_manifest, validate_ventoy_and_iso_artifacts, validate_ventoy_cli_done,
+    verify_file_sha256, verify_stable_target, versioned_manifest_sig_url, versioned_manifest_url,
+    windows_ventoy_cli_args, write_managed_usb_payload, FlashUiState, ReleaseManifest, UsbDrive,
+    EMBEDDED_VENTOY_JSON, MIN_USB_TARGET_BYTES, VELRU_VERSION, VENTOY_LINUX_SHA256,
+    VENTOY_LINUX_URL, VENTOY_VERSION, VENTOY_WINDOWS_SHA256, VENTOY_WINDOWS_URL,
 };
 use velru_flasher::{FlashData, FlashTheme, FlashWindow};
 
@@ -21,6 +22,7 @@ fn make_drive(path: &str, transport: &str, removable: bool, sys: bool, size: u64
     UsbDrive {
         device_path: path.to_string(),
         kname: path.trim_start_matches("/dev/").to_string(),
+        media_id: "41".into(),
         vendor: "SanDisk".to_string(),
         model: "Ultra USB 3.0".to_string(),
         size_bytes: size,
@@ -287,4 +289,175 @@ fn p10_02_versioned_release_manifest_blocks_latest_urls_and_stale_hashes() {
         &StubVerifier
     )
     .is_ok());
+}
+
+#[test]
+fn p14_lsblk_parser_detects_mounted_child_partitions_in_tree_and_flat_outputs() {
+    // Nested lsblk -J tree output where disk itself has null mountpoints, but child partition holds /boot/efi and /
+    let tree_json = br#"{
+        "blockdevices": [
+            {
+                "name": "/dev/sdb",
+                "path": "/dev/sdb",
+                "kname": "/dev/sdb",
+                "type": "disk",
+                "rm": true,
+                "tran": "usb",
+                "size": 32000000000,
+                "vendor": "SanDisk ",
+                "model": "Extreme USB",
+                "mountpoints": [null],
+                "children": [
+                    {
+                        "name": "/dev/sdb1",
+                        "path": "/dev/sdb1",
+                        "kname": "/dev/sdb1",
+                        "type": "part",
+                        "mountpoints": ["/boot/efi"]
+                    },
+                    {
+                        "name": "/dev/sdb2",
+                        "path": "/dev/sdb2",
+                        "kname": "/dev/sdb2",
+                        "type": "part",
+                        "mountpoints": ["/"]
+                    }
+                ]
+            },
+            {
+                "name": "/dev/sdc",
+                "path": "/dev/sdc",
+                "kname": "/dev/sdc",
+                "type": "disk",
+                "rm": true,
+                "tran": "usb",
+                "size": 32000000000,
+                "vendor": "Samsung",
+                "model": "FIT Plus",
+                "mountpoints": [null],
+                "children": [
+                    {
+                        "name": "/dev/sdc1",
+                        "path": "/dev/sdc1",
+                        "kname": "/dev/sdc1",
+                        "type": "part",
+                        "mountpoints": ["/media/user/MYUSB"]
+                    }
+                ]
+            }
+        ]
+    }"#;
+    let parsed = parse_lsblk_drives(tree_json).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert!(parsed[0].has_system_mount);
+    assert_eq!(
+        is_safe_usb_target(&parsed[0]).unwrap_err().code,
+        ErrorCode::InternalStoragePolicyFailed
+    );
+    assert!(!parsed[1].has_system_mount);
+    assert!(is_safe_usb_target(&parsed[1]).is_ok());
+
+    // Flat lsblk output with pkname (e.g. if NAME was omitted or flat mode used) + [SWAP] child
+    let flat_json = br#"{
+        "blockdevices": [
+            {
+                "path": "/dev/sdd",
+                "kname": "/dev/sdd",
+                "pkname": null,
+                "type": "disk",
+                "rm": true,
+                "tran": "usb",
+                "size": 32000000000,
+                "vendor": "Kingston",
+                "model": "DataTraveler",
+                "mountpoints": [null]
+            },
+            {
+                "path": "/dev/sdd1",
+                "kname": "/dev/sdd1",
+                "pkname": "/dev/sdd",
+                "type": "part",
+                "mountpoints": ["[SWAP]"]
+            }
+        ]
+    }"#;
+    let flat_parsed = parse_lsblk_drives(flat_json).unwrap();
+    assert_eq!(flat_parsed.len(), 1);
+    assert!(flat_parsed[0].has_system_mount);
+    assert_eq!(
+        is_safe_usb_target(&flat_parsed[0]).unwrap_err().code,
+        ErrorCode::InternalStoragePolicyFailed
+    );
+}
+
+#[test]
+fn p14_erase_confirmation_resets_when_changing_or_refreshing_to_different_drive() {
+    let d1 = make_drive("/dev/sdb", "usb", true, false, 32 * 1024 * 1024 * 1024);
+    let mut d2 = make_drive("/dev/sdc", "usb", true, false, 64 * 1024 * 1024 * 1024);
+    d2.model = "Other USB".to_string();
+
+    let mut ui = FlashUiState::new(vec![d1.clone(), d2.clone()]);
+    assert_eq!(ui.selected_device, "/dev/sdb");
+    ui.confirm_erase = true;
+
+    // Selecting a different drive MUST reset confirm_erase
+    ui.select_drive("/dev/sdc");
+    assert_eq!(ui.selected_device, "/dev/sdc");
+    assert!(!ui.confirm_erase);
+
+    // Refreshing with identical hardware keeps confirmation; swapped hardware on same path resets it
+    ui.confirm_erase = true;
+    ui.apply_refreshed_drives(vec![d1.clone(), d2.clone()]);
+    assert!(ui.confirm_erase);
+    let mut replacement = ui.drives.clone();
+    let d = replacement
+        .iter_mut()
+        .find(|d| d.device_path == ui.selected_device)
+        .unwrap();
+    d.media_id = "42".into();
+    ui.apply_refreshed_drives(replacement);
+    assert!(!ui.confirm_erase);
+    ui.confirm_erase = true;
+
+    let mut swapped_d2 = d2.clone();
+    swapped_d2.size_bytes = 128 * 1024 * 1024 * 1024;
+    ui.apply_refreshed_drives(vec![d1, swapped_d2]);
+    assert!(!ui.confirm_erase);
+}
+
+#[test]
+fn p14_windows_ventoy_cli_args_and_completion_validation() {
+    let args = windows_ventoy_cli_args(2);
+    assert_eq!(args, vec!["VTOYCLI", "/I", "/PhyDrive:2", "/GPT"]);
+    assert!(!args.iter().any(|a| a.eq_ignore_ascii_case("/SECB")));
+
+    assert!(validate_ventoy_cli_done("0\r\n").is_ok());
+    assert_eq!(
+        validate_ventoy_cli_done("1").unwrap_err().code,
+        ErrorCode::CommandFailed
+    );
+    assert_eq!(
+        validate_ventoy_cli_done("").unwrap_err().code,
+        ErrorCode::CommandFailed
+    );
+
+    let drive = make_drive(
+        "\\\\.\\PhysicalDrive2",
+        "usb",
+        true,
+        false,
+        32 * 1024 * 1024 * 1024,
+    );
+    let script =
+        build_windows_elevated_ps_script(std::path::Path::new("C:\\tmp\\ventoy.zip"), &drive, 2);
+    assert!(script.contains("Get-Disk -Number 2"));
+    assert!(script.contains("BusType -ne 'USB'"));
+    assert!(script.contains("Capabilities -notcontains 7"));
+    assert!(script.contains("cli_done.txt"));
+    assert!(script.contains("VTOYCLI"));
+    assert!(!script.contains("/SECB"));
+
+    let sig_url = versioned_manifest_sig_url(VELRU_VERSION);
+    assert!(sig_url.ends_with("/velru-release-manifest.json.sig"));
+    assert!(!sig_url.contains("/releases/latest/"));
 }

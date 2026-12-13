@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 jobs:
-  flasher-package-and-loop-check:
+  flasher-package-and-manifest-check:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -32,29 +32,32 @@ jobs:
           toolchain: "1.85.0"
       - name: Build release binaries & verify .deb package install in Debian trixie
         run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_ENV"
           cargo build --release --workspace --locked
           mkdir -p dist/bin dist/linux
           for b in velru velrud velru-ui velru-flasher; do
             cp "target/release/$b" "dist/bin/$b"
             strip "dist/bin/$b"
           done
-          bash tools/p8/build-deb.sh dist/bin/velru-flasher dist/linux 0.2.0
+          bash tools/p8/build-deb.sh dist/bin/velru-flasher dist/linux ${version}
           deb_file=$(ls dist/linux/*.deb | head -n1)
           docker run --rm -v "$PWD/dist/linux:/pkg:ro" debian:trixie-slim bash -ec '
             apt-get update -qq
             apt-get install -y --no-install-recommends "/pkg/$(basename '"$deb_file"')"
             dpkg -s velru-flasher >/dev/null
           '
-      - name: Run velru-flasher dry-run against disposable loop device & manifest validation
+      - name: Verify the flasher manifest, signature and ISO digest
         run: |
           dd if=/dev/zero of=dummy-iso.iso bs=1M count=2 status=none
           iso_sha=$(sha256sum dummy-iso.iso | awk '{print $1}')
           cat > sample-manifest.json <<EOF
           {
             "schema_version": 1,
-            "version": "0.2.0",
-            "artifact_name": "velru-launcher-0.2.0-amd64.iso",
-            "iso_url": "https://github.com/loftyabhi/velru/releases/download/v0.2.0/velru-launcher-0.2.0-amd64.iso",
+            "version": "${version}",
+            "artifact_name": "velru-launcher-${version}-amd64.iso",
+            "iso_url": "https://github.com/loftyabhi/velru/releases/download/v${version}/velru-launcher-${version}-amd64.iso",
             "iso_sha256": "${iso_sha}",
             "ventoy_version": "1.1.19",
             "ventoy_linux_url": "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz",
@@ -63,7 +66,19 @@ jobs:
             "ventoy_windows_sha256": "08c5b2ffabcb81da89eb24fc3607842cb58ada3ee67579f16682208aef685b00"
           }
           EOF
-          ./dist/bin/velru-flasher verify-manifest sample-manifest.json --version 0.2.0
+          # Unsigned verify-manifest must fail closed; signed manifest with ephemeral test key must pass.
+          if ./dist/bin/velru-flasher verify-manifest sample-manifest.json --version ${version}; then
+            echo "Unsigned manifest accepted" >&2
+            exit 1
+          fi
+          gpghome=$(mktemp -d)
+          chmod 0700 "$gpghome"
+          gpg --homedir "$gpghome" --batch --passphrase '' --quick-generate-key "Velru CI Test <ci@velru.invalid>" ed25519 sign 1d >/dev/null 2>&1
+          ci_fpr=$(gpg --homedir "$gpghome" --with-colons --list-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+          gpg --homedir "$gpghome" --export "$ci_fpr" > test-ring.gpg
+          gpg --homedir "$gpghome" --batch --yes --armor --detach-sign -u "$ci_fpr" -o sample-manifest.json.sig sample-manifest.json
+          ./dist/bin/velru-flasher verify-manifest sample-manifest.json --sig sample-manifest.json.sig --keyring test-ring.gpg --fingerprint "$ci_fpr" --version ${version}
+          rm -rf "$gpghome" test-ring.gpg sample-manifest.json.sig
           ./dist/bin/velru-flasher verify-iso dummy-iso.iso --sha256 "$iso_sha"
       - uses: actions/upload-artifact@v4
         with:
@@ -72,7 +87,7 @@ jobs:
           retention-days: 3
 
   build-p8-iso-under-1gib:
-    needs: [flasher-package-and-loop-check]
+    needs: [flasher-package-and-manifest-check]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -95,18 +110,21 @@ jobs:
             -e TMPDIR=/build debian:trixie-slim bash -ec '
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y live-build ca-certificates
-              bash /repo/live/build-p8.sh --bin-dir /velru-bins
+              # Instrument only this disposable build. The P8 release recipe has no test service.
+              cp /repo/live/build-p8.sh /tmp/p10-build.sh
+              sed -i "s|^source_dir=.*|source_dir=/repo/live|; /^    lb bootstrap$/i\\    bash /repo/tools/p10/proof-bootstrap.sh" /tmp/p10-build.sh
+              bash /tmp/p10-build.sh --bin-dir /velru-bins
               chmod a+rx /build/velru-p8-build.*
             '
           iso=$(find "$RUNNER_TEMP/p10-build" -name velru-launcher.iso -type f | head -n1)
           sz=$(stat -c '%s' "$iso")
           echo "Built P8 graphical ISO: $sz bytes"
           test "$sz" -lt 1073741824
-          cp "$iso" "$RUNNER_TEMP/velru-launcher-0.2.0-amd64.iso"
+          cp "$iso" "$RUNNER_TEMP/velru-p10-test-amd64.iso"
       - uses: actions/upload-artifact@v4
         with:
           name: velru-p10-graphical-iso
-          path: ${{ runner.temp }}/velru-launcher-0.2.0-amd64.iso
+          path: ${{ runner.temp }}/velru-p10-test-amd64.iso
           retention-days: 3
 
   p10-graphical-vm:
@@ -133,7 +151,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/p10vm"
           cd "$RUNNER_TEMP/p10vm"
-          cp "$RUNNER_TEMP/iso/velru-launcher-0.2.0-amd64.iso" input.iso
+          cp "$RUNNER_TEMP/iso/velru-p10-test-amd64.iso" input.iso
           curl --fail --location --proto '=https' --retry 3 -o ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
           printf '7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9  ventoy.tar.gz\n' | sha256sum -c -
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
@@ -162,11 +180,8 @@ jobs:
       - name: Boot graphical P8 ISO in QEMU and check internal disk invariance
         run: |
           cd "$RUNNER_TEMP/p10vm"
-          genisoimage -quiet -R -V P10PROOF -o proof.iso -graft-points \
-            "proof.sh=$GITHUB_WORKSPACE/tools/p10/proof-bootstrap.sh" \
-            "run-p10.sh=$GITHUB_WORKSPACE/tools/p10/guest-p10-graphical.sh"
           python3 "$GITHUB_WORKSPACE/tools/p10/probe-p10-vm.py" \
-            "$PWD/stick.raw" "$PWD/proof.iso" \
+            "$PWD/stick.raw" \
             --firmware "${{ matrix.firmware }}" --writable-usb \
             --disk "sata:$PWD/sata.raw" --disk "nvme:$PWD/nvme.raw"
           sha256sum -c internal-before.sha256
