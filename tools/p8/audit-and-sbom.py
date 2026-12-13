@@ -20,6 +20,7 @@ KNOWN_COMPATIBLE_PREFIXES = (
     "ISC",
     "Zlib",
     "0BSD",
+    "BSL-1.0",
     "Unlicense",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
