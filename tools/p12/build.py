@@ -8,7 +8,7 @@ from html import escape
 from pathlib import Path
 
 GITHUB = "https://api.github.com/repos/loftyabhi/velru/releases?per_page=100&page="
-STATS = None  # Enable only after the production DB, cleanup and endpoint pass checks.
+STATS = "https://velru-telemetry.pdfworker.workers.dev/v1/stats"
 ASSET = re.compile(r"velru-flasher(?:_\d+\.\d+\.\d+_amd64\.deb|-\d+\.\d+\.\d+-(?:x86_64\.AppImage|windows-x86_64\.zip))")
 POLICIES = ("uefi", "legacy_bios", "secure_boot_strict")
 

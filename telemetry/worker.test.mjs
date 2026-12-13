@@ -40,7 +40,7 @@ const get = async env=>(await worker.fetch(new Request(base+"stats"),env)).json(
 
 test("only exact, bounded payloads reach D1",async()=>{
   for (const body of ["", "null", "[]", event(1,"terminal"), event(1).replace("1,","2,"),
-    event(1).replace("{", '{"v":1,'), event(1).replace("{",'{"ip":"x",'),event(1)+"\n"])
+    event(1).replace("{", '{"v":1,'), event(1).replace("{",'{"ip":"x",'),event(1)+"\n", "\uFEFF"+event(1)])
     assert.equal((await send({},body)).status,400);
   assert.equal((await send({},"z".repeat(129),{"content-length":"1"})).status,413);
   assert.equal((await send({},event(1),{"content-type":"text/plain"})).status,415);

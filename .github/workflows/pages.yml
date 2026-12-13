@@ -28,6 +28,7 @@ jobs:
           node-version: '24'
       - run: node telemetry/worker.test.mjs
       - run: python3 -m unittest discover -s tools/p12
+      - run: python3 tools/p12/smoke.py
       - run: python3 tools/p12/build.py
       - uses: actions/upload-pages-artifact@v4
         with:

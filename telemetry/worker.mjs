@@ -24,7 +24,7 @@ async function parse(request) {
   }
   // Exact canonical Rust payload. Also excludes duplicate keys and escaped fields.
   const match = /^\{"v":1,"kind":"(session|download)","id":"([0-9a-f]{32})"\}$/.exec(
-    new TextDecoder("utf-8", {ignoreBOM:true}).decode(bytes.subarray(0, size)));
+    String.fromCharCode(...bytes.subarray(0, size)));
   return match ? {kind:match[1], hash:await digest(match[2])} : 400;
 }
 
