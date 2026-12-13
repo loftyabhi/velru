@@ -2,11 +2,11 @@
 import datetime as dt
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from build import STATS, fetch, aggregate
+from build import AGENT, STATS, fetch, aggregate
 
 aggregate(fetch(STATS, 512), dt.datetime.now(dt.timezone.utc).date())
 request = Request(STATS.removesuffix("stats") + "events", data=b"{}",
-                  headers={"Content-Type": "application/json"})
+                  headers={"Content-Type": "application/json", "User-Agent": AGENT})
 try:
     with urlopen(request, timeout=10):
         raise RuntimeError("malformed event accepted")

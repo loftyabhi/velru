@@ -13,8 +13,12 @@ ASSET = re.compile(r"velru-flasher(?:_\d+\.\d+\.\d+_amd64\.deb|-\d+\.\d+\.\d+-(?
 POLICIES = ("uefi", "legacy_bios", "secure_boot_strict")
 
 
+AGENT = "Velru-Pages/1.0 (+https://github.com/loftyabhi/velru)"
+
+
 def fetch(url, limit):
-    with urllib.request.urlopen(url, timeout=15) as response:
+    request = urllib.request.Request(url, headers={"User-Agent": AGENT})
+    with urllib.request.urlopen(request, timeout=15) as response:
         if response.geturl() != url or response.status != 200:
             raise ValueError("unexpected upstream")
         data = response.read(limit + 1)
