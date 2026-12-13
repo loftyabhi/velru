@@ -15,9 +15,10 @@ use velru_flasher::engine::VENTOY_LINUX_URL;
 use velru_flasher::engine::VENTOY_WINDOWS_URL;
 use velru_flasher::engine::{
     embedded_release_trust_bundle, fetch_and_verify_signed_release_manifest, is_safe_usb_target,
-    parse_and_verify_signed_release_manifest, user_private_cache_dir, validate_release_manifest,
-    verify_file_sha256, versioned_manifest_sig_url, versioned_manifest_url, FlashUiState,
-    GpgvVerifier, ReleaseManifest, EXPECTED_VENTOY_ARCHIVE_SHA256, VELRU_VERSION,
+    parse_and_verify_signed_release_manifest, user_private_cache_dir,
+    validate_artifact_url_and_sha, validate_release_manifest, verify_file_sha256,
+    versioned_manifest_sig_url, versioned_manifest_url, FlashUiState, GpgvVerifier,
+    ReleaseManifest, EXPECTED_VENTOY_ARCHIVE_SHA256, VELRU_VERSION,
 };
 use velru_flasher::platform::{discover_usb_drives, execute_usb_provision};
 use velru_flasher::{FlashData, FlashLogic, FlashWindow, UsbDriveItem};
@@ -33,6 +34,8 @@ struct Args {
 enum FlashCommand {
     /// List detected safe removable USB target drives as JSON
     ListUsb,
+    /// Fetch and verify the launcher without accessing any USB device
+    DownloadIso,
     /// Verify a downloaded launcher ISO against its SHA-256 digest
     VerifyIso {
         path: PathBuf,
@@ -84,6 +87,16 @@ fn main() -> ExitCode {
 
 fn run_cli(cmd: FlashCommand) -> ExitCode {
     match cmd {
+        FlashCommand::DownloadIso => match fetch_launcher(|_, _| {}) {
+            Ok((path, sha)) => {
+                println!("{sha}  {}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
         FlashCommand::ListUsb => match discover_usb_drives() {
             Ok(drives) => {
                 println!(
@@ -267,7 +280,6 @@ fn sync_flash_ui(ui: &FlashWindow, s: &FlashUiState) {
         .collect();
     data.set_drives(ModelRc::new(VecModel::from(items)));
     data.set_selected_device(s.selected_device.clone().into());
-    data.set_use_local_iso(s.use_local_iso);
     data.set_iso_path(s.iso_path.clone().into());
     data.set_iso_sha256(s.iso_sha256.clone().into());
     data.set_confirm_erase(s.confirm_erase);
@@ -277,11 +289,8 @@ fn sync_flash_ui(ui: &FlashWindow, s: &FlashUiState) {
     data.set_status_detail(s.status_detail.clone().into());
     data.set_status_tone(s.status_tone.clone().into());
 
-    let source_ready = if s.use_local_iso {
-        !s.iso_path.trim().is_empty() && s.iso_sha256.trim().len() == 64
-    } else {
-        true
-    };
+    let source_ready = !s.iso_path.trim().is_empty()
+        && velru_core::verification::is_valid_sha256_hex(s.iso_sha256.trim());
     let can_start = !s.selected_device.is_empty() && s.confirm_erase && source_ready && !s.busy;
     data.set_can_start(can_start);
 }
@@ -352,15 +361,88 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
     {
         let st = Rc::clone(&state);
         let weak = window.as_weak();
-        logic.on_set_source_mode(move |local| {
+        logic.on_browse_iso(move || {
+            if st.borrow().busy {
+                return;
+            }
+            let mut s = st.borrow_mut();
+            match browse_iso() {
+                Ok(Some(path)) => s.select_local_iso(path),
+                Ok(None) => return,
+                Err(_) => {
+                    s.status_title = "File picker unavailable".into();
+                    s.status_detail = "Paste the full ISO path in the launcher field.".into();
+                    s.status_tone = "warn".into();
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                sync_flash_ui(&ui, &s);
+            }
+        });
+    }
+    // Both operations share one timer, so starting either replaces the previous receiver.
+    let worker_timer = Rc::new(slint::Timer::default());
+    {
+        let poll = worker_timer.clone();
+        let st = state.clone();
+        let weak = window.as_weak();
+        logic.on_download_iso(move || {
             let mut s = st.borrow_mut();
             if s.busy {
                 return;
             }
-            s.use_local_iso = local;
+            s.busy = true;
+            s.confirm_erase = false;
+            s.progress = 0;
+            s.status_title = "Getting Velru launcher".into();
+            s.status_detail = "Checking cached ISO…".into();
+            s.status_tone = "info".into();
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
             }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let result = fetch_launcher(|n, message| {
+                    let _ = tx.send(Ok((n, message)));
+                });
+                let _ = tx.send(Err(result));
+            });
+            let st = st.clone();
+            let weak = weak.clone();
+            let timer = Rc::downgrade(&poll);
+            poll.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_millis(100),
+                move || {
+                    let mut s = st.borrow_mut();
+                    loop {
+                        let event = match rx.try_recv() {
+                            Ok(event) => event,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(_) => Err(Err(velru_core::error::VelruError::new(
+                                velru_core::error::ErrorCode::Io,
+                                "Download stopped unexpectedly.",
+                            ))),
+                        };
+                        match event {
+                            Ok((n, message)) => {
+                                s.progress = n;
+                                s.status_detail = message;
+                            }
+                            Err(result) => {
+                                if let Some(timer) = timer.upgrade() {
+                                    timer.stop();
+                                }
+                                s.finish_download(result);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(ui) = weak.upgrade() {
+                        sync_flash_ui(&ui, &s);
+                    }
+                },
+            );
         });
     }
     {
@@ -371,7 +453,7 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
             if s.busy {
                 return;
             }
-            s.iso_path = p.to_string();
+            s.select_local_iso(p.to_string());
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
             }
@@ -385,6 +467,7 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
             if s.busy {
                 return;
             }
+            s.confirm_erase = false;
             s.iso_sha256 = h.to_string();
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
@@ -408,7 +491,7 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
     {
         let st = Rc::clone(&state);
         let weak = window.as_weak();
-        let poll = slint::Timer::default();
+        let poll = worker_timer;
         let closing = state.clone();
         window.window().on_close_requested(move || {
             if closing.borrow().busy {
@@ -430,12 +513,10 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
             else {
                 return;
             };
-            let source = s.use_local_iso.then(|| {
-                (
-                    PathBuf::from(s.iso_path.trim()),
-                    s.iso_sha256.trim().to_string(),
-                )
-            });
+            let source = (
+                PathBuf::from(s.iso_path.trim()),
+                s.iso_sha256.trim().to_string(),
+            );
             s.busy = true;
             s.confirm_erase = false;
             s.progress = 0;
@@ -504,22 +585,59 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn provision(
-    drive: velru_flasher::engine::UsbDrive,
-    local: Option<(PathBuf, String)>,
+fn browse_iso() -> std::io::Result<Option<String>> {
+    use std::process::Command;
+    #[cfg(windows)]
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-STA",
+            "-Command",
+            r#"
+        $ErrorActionPreference = 'Stop'
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        Add-Type -AssemblyName System.Windows.Forms
+        $d = New-Object System.Windows.Forms.OpenFileDialog
+        $d.Filter = 'Velru ISO (*.iso)|*.iso'
+        if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.FileName) }
+    "#,
+        ])
+        .output()?;
+    #[cfg(not(windows))]
+    let output = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Select Velru launcher",
+            "--file-filter=ISO | *.iso *.ISO",
+        ])
+        .output()
+        .or_else(|_| {
+            Command::new("kdialog")
+                .args(["--getopenfilename", ".", "*.iso *.ISO"])
+                .output()
+        })?;
+    if !output.status.success() {
+        if !cfg!(windows) && output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        return Err(std::io::Error::other("File picker failed"));
+    }
+    let path = String::from_utf8(output.stdout).map_err(std::io::Error::other)?;
+    let path = path.trim_end_matches(['\r', '\n']);
+    Ok((!path.is_empty()).then(|| path.to_string()))
+}
+
+fn fetch_launcher(
     progress: impl Fn(i32, String),
-) -> Result<(), velru_core::error::VelruError> {
+) -> Result<(PathBuf, String), velru_core::error::VelruError> {
     use velru_core::error::{ErrorCode, VelruError};
     use velru_flasher::engine::{download_and_verify_https, MAX_ARTIFACT_BYTES};
-    is_safe_usb_target(&drive)?;
     let cache = user_private_cache_dir()?;
-    #[cfg(target_os = "windows")]
-    let (url, archive) = (VENTOY_WINDOWS_URL, cache.join("ventoy-1.1.19-windows.zip"));
-    #[cfg(not(target_os = "windows"))]
-    let (url, archive) = (VENTOY_LINUX_URL, cache.join("ventoy-1.1.19-linux.tar.gz"));
-    let (iso, sha) = if let Some((path, sha)) = local {
-        verify_file_sha256(&path, &sha)?;
-        (path, sha)
+    let (url, sha) = if let (Some(commit), Some(pin)) = (
+        option_env!("VELRU_PREVIEW_COMMIT"),
+        option_env!("VELRU_PREVIEW_SHA256"),
+    ) {
+        (format!("https://loftyabhi.github.io/velru/downloads/{commit}/velru-launcher-{VELRU_VERSION}-amd64.iso"),pin.to_string())
     } else {
         progress(2, "Verifying release signature…".into());
         let trust=embedded_release_trust_bundle().ok_or_else(||VelruError::new(ErrorCode::SignatureInvalid,"Release trust unavailable. Check gpgv and the embedded signing keys, or use a verified local ISO."))?;
@@ -536,23 +654,35 @@ fn provision(
             VELRU_VERSION,
             &GpgvVerifier,
         )?;
-        let path = cache.join(spec.artifact_name);
-        if verify_file_sha256(&path, &spec.iso_sha256).is_err() {
-            download_and_verify_https(
-                &spec.iso_url,
-                &spec.iso_sha256,
-                &path,
-                MAX_ARTIFACT_BYTES,
-                |done, total| {
-                    progress(
-                        5 + (40 * done / total.max(1)).min(40) as i32,
-                        format!("Downloading launcher · {} MiB", done / 1048576),
-                    );
-                },
-            )?;
-        }
-        (path, spec.iso_sha256)
+        (spec.iso_url, spec.iso_sha256)
     };
+    validate_artifact_url_and_sha(&url, &sha)?;
+    let path = cache.join(format!("velru-launcher-{sha}.iso"));
+    if verify_file_sha256(&path, &sha).is_err() {
+        download_and_verify_https(&url, &sha, &path, MAX_ARTIFACT_BYTES, |done, total| {
+            progress(
+                (99 * done / total.max(1)).min(99) as i32,
+                format!("Downloading launcher · {} MiB", done / 1048576),
+            );
+        })?;
+    }
+    Ok((path, sha))
+}
+
+fn provision(
+    drive: velru_flasher::engine::UsbDrive,
+    local: (PathBuf, String),
+    progress: impl Fn(i32, String),
+) -> Result<(), velru_core::error::VelruError> {
+    use velru_flasher::engine::{download_and_verify_https, MAX_ARTIFACT_BYTES};
+    is_safe_usb_target(&drive)?;
+    let cache = user_private_cache_dir()?;
+    #[cfg(target_os = "windows")]
+    let (url, archive) = (VENTOY_WINDOWS_URL, cache.join("ventoy-1.1.19-windows.zip"));
+    #[cfg(not(target_os = "windows"))]
+    let (url, archive) = (VENTOY_LINUX_URL, cache.join("ventoy-1.1.19-linux.tar.gz"));
+    let (iso, sha) = local;
+    verify_file_sha256(&iso, &sha)?;
     progress(45, "Checking Ventoy archive…".into());
     if verify_file_sha256(&archive, EXPECTED_VENTOY_ARCHIVE_SHA256).is_err() {
         download_and_verify_https(

@@ -48,7 +48,9 @@ jobs:
   linux-packages:
     needs: version
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 90
+    outputs:
+      iso_sha256: ${{ steps.launcher.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,6 +67,69 @@ jobs:
             cp "target/release/$b" "dist/bin/$b"
             strip "dist/bin/$b"
           done
+      - name: Build P8 graphical velru-launcher.iso in Debian trixie
+        id: launcher
+        run: |
+          mkdir -p "$RUNNER_TEMP/p8-bin" "$RUNNER_TEMP/p8-build"
+          for b in velru velrud velru-ui; do
+            src=$(find dist/bin -name "$b" -type f | head -n1)
+            [[ -n "$src" ]] || { echo "Missing $b under downloaded/" >&2; exit 1; }
+            cp "$src" "$RUNNER_TEMP/p8-bin/$b"
+            chmod 0755 "$RUNNER_TEMP/p8-bin/$b"
+          done
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$RUNNER_TEMP/p8-bin:/velru-bins:ro" \
+            -v "$RUNNER_TEMP/p8-build:/build" \
+            -e TMPDIR=/build debian:trixie-slim bash -ec '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y live-build ca-certificates
+              bash /repo/live/build-p8.sh --bin-dir /velru-bins
+              chmod a+rx /build/velru-p8-build.*
+            '
+          bdir=$(find "$RUNNER_TEMP/p8-build" -maxdepth 1 -type d -name 'velru-p8-build.*' | head -n1)
+          sudo chown "$(id -u):$(id -g)" "$bdir" "$bdir/SHA256SUMS"
+          printf '%s\n' "$GITHUB_SHA" > "$bdir/velru-launcher.commit"
+          cp "$bdir/velru-launcher.iso" "$bdir/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso"
+          test "$(stat -c '%s' "$bdir/velru-launcher.iso")" -lt 1073741824
+          iso_sha=$(sha256sum "$bdir/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso" | awk '{print $1}')
+          echo "sha256=$iso_sha" >> "$GITHUB_OUTPUT"
+          if [ ! -f catalogue/keys/velru-trust-root.gpg ]; then
+            VELRU_PREVIEW_COMMIT="$GITHUB_SHA" VELRU_PREVIEW_SHA256="$iso_sha" cargo build --release --locked -p velru-flasher
+            cp target/release/velru-flasher dist/bin/
+            strip dist/bin/velru-flasher
+          fi
+          flasher=$(find dist/bin -name "velru-flasher" -type f | head -n1)
+          chmod 0755 "$flasher"
+          cat > "$bdir/velru-release-manifest.json" <<EOF
+          {
+            "schema_version": 1,
+            "version": "${{ needs.version.outputs.value }}",
+            "artifact_name": "velru-launcher-${{ needs.version.outputs.value }}-amd64.iso",
+            "iso_url": "https://github.com/loftyabhi/velru/releases/download/v${{ needs.version.outputs.value }}/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso",
+            "iso_sha256": "${iso_sha}",
+            "ventoy_version": "1.1.19",
+            "ventoy_linux_url": "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz",
+            "ventoy_linux_sha256": "7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9",
+            "ventoy_windows_url": "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-windows.zip",
+            "ventoy_windows_sha256": "08c5b2ffabcb81da89eb24fc3607842cb58ada3ee67579f16682208aef685b00"
+          }
+          EOF
+          "$flasher" verify-manifest "$bdir/velru-release-manifest.json" --version ${{ needs.version.outputs.value }} --unsafe-allow-unsigned-schema-only
+          (cd "$bdir" && sha256sum velru-launcher-${{ needs.version.outputs.value }}-amd64.iso velru-release-manifest.json > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velru-p8-launcher
+          path: |
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-release-manifest.json
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/SHA256SUMS
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/build-tools.txt
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-launcher.commit
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/live-image-amd64.packages
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - name: Run P11 offline key ceremony self-test
         run: bash tools/p11/ceremony-selftest.sh
       - name: Generate SBOM and verify licenses
@@ -98,7 +163,7 @@ jobs:
           retention-days: 7
 
   windows-provisioner:
-    needs: version
+    needs: [version, linux-packages]
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -113,6 +178,11 @@ jobs:
       - name: Test and build Windows USB creator (locked)
         shell: pwsh
         run: |
+          if (!(Test-Path catalogue/keys/velru-trust-root.gpg)) {
+            $env:VELRU_PREVIEW_COMMIT = $env:GITHUB_SHA
+            $env:VELRU_PREVIEW_SHA256 = "${{ needs.linux-packages.outputs.iso_sha256 }}"
+            if ($env:VELRU_PREVIEW_SHA256 -notmatch '^[0-9a-f]{64}$') { throw "Missing ISO digest" }
+          }
           cargo test -p velru-core -p velru-flasher --locked
           cargo build --release -p velru-flasher --locked
           New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
@@ -126,75 +196,4 @@ jobs:
         with:
           name: velru-windows-provisioner
           path: dist/windows/*
-          retention-days: 7
-
-  p8-live-iso:
-    needs: [linux-packages, version]
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/p8/')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: velru-linux-packages
-          path: downloaded
-      - name: Build P8 graphical velru-launcher.iso in Debian trixie
-        run: |
-          mkdir -p "$RUNNER_TEMP/p8-bin" "$RUNNER_TEMP/p8-build"
-          for b in velru velrud velru-ui; do
-            src=$(find downloaded -name "$b" -type f | head -n1)
-            [[ -n "$src" ]] || { echo "Missing $b under downloaded/" >&2; exit 1; }
-            cp "$src" "$RUNNER_TEMP/p8-bin/$b"
-            chmod 0755 "$RUNNER_TEMP/p8-bin/$b"
-          done
-          docker run --rm --privileged \
-            -v "$GITHUB_WORKSPACE:/repo:ro" \
-            -v "$RUNNER_TEMP/p8-bin:/velru-bins:ro" \
-            -v "$RUNNER_TEMP/p8-build:/build" \
-            -e TMPDIR=/build debian:trixie-slim bash -ec '
-              apt-get update
-              DEBIAN_FRONTEND=noninteractive apt-get install -y live-build ca-certificates
-              bash /repo/live/build-p8.sh --bin-dir /velru-bins
-              chmod a+rx /build/velru-p8-build.*
-            '
-          bdir=$(find "$RUNNER_TEMP/p8-build" -maxdepth 1 -type d -name 'velru-p8-build.*' | head -n1)
-          sudo chown "$(id -u):$(id -g)" "$bdir" "$bdir/SHA256SUMS"
-          printf '%s\n' "$GITHUB_SHA" > "$bdir/velru-launcher.commit"
-          cp "$bdir/velru-launcher.iso" "$bdir/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso"
-          test "$(stat -c '%s' "$bdir/velru-launcher.iso")" -lt 1073741824
-          iso_sha=$(sha256sum "$bdir/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso" | awk '{print $1}')
-          flasher=$(find downloaded -name "velru-flasher" -type f | head -n1)
-          chmod 0755 "$flasher"
-          cat > "$bdir/velru-release-manifest.json" <<EOF
-          {
-            "schema_version": 1,
-            "version": "${{ needs.version.outputs.value }}",
-            "artifact_name": "velru-launcher-${{ needs.version.outputs.value }}-amd64.iso",
-            "iso_url": "https://github.com/loftyabhi/velru/releases/download/v${{ needs.version.outputs.value }}/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso",
-            "iso_sha256": "${iso_sha}",
-            "ventoy_version": "1.1.19",
-            "ventoy_linux_url": "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz",
-            "ventoy_linux_sha256": "7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9",
-            "ventoy_windows_url": "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-windows.zip",
-            "ventoy_windows_sha256": "08c5b2ffabcb81da89eb24fc3607842cb58ada3ee67579f16682208aef685b00"
-          }
-          EOF
-          "$flasher" verify-manifest "$bdir/velru-release-manifest.json" --version ${{ needs.version.outputs.value }} --unsafe-allow-unsigned-schema-only
-          (cd "$bdir" && sha256sum velru-launcher.iso velru-launcher-${{ needs.version.outputs.value }}-amd64.iso velru-release-manifest.json > SHA256SUMS)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: velru-p8-launcher
-          path: |
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-launcher.iso
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-release-manifest.json
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/SHA256SUMS
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/build-tools.txt
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-launcher.commit
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/live-image-amd64.packages
-          if-no-files-found: error
-          compression-level: 0
           retention-days: 7

@@ -784,7 +784,6 @@ exit 0
 pub struct FlashUiState {
     pub drives: Vec<UsbDrive>,
     pub selected_device: String,
-    pub use_local_iso: bool,
     pub iso_path: String,
     pub iso_sha256: String,
     pub confirm_erase: bool,
@@ -805,7 +804,6 @@ impl FlashUiState {
         Self {
             drives,
             selected_device,
-            use_local_iso: true,
             iso_path: String::new(),
             iso_sha256: String::new(),
             confirm_erase: false,
@@ -816,6 +814,39 @@ impl FlashUiState {
                 .to_string(),
             status_tone: "info".to_string(),
             progress: 0,
+        }
+    }
+
+    pub fn select_local_iso(&mut self, path: String) {
+        if self.iso_path != path {
+            self.iso_path = path;
+            self.iso_sha256.clear();
+            self.confirm_erase = false;
+            self.progress = 0;
+            self.status_title = "Local launcher".into();
+            self.status_detail = "Enter the expected SHA-256 from the download page.".into();
+            self.status_tone = "info".into();
+        }
+    }
+
+    pub fn finish_download(&mut self, result: Result<(std::path::PathBuf, String), VelruError>) {
+        self.busy = false;
+        self.confirm_erase = false;
+        match result {
+            Ok((path, sha)) => {
+                self.iso_path = path.to_string_lossy().into_owned();
+                self.iso_sha256 = sha;
+                self.progress = 100;
+                self.status_title = "Launcher verified and selected".into();
+                self.status_detail = "Check the USB drive before confirming erasure.".into();
+                self.status_tone = "good".into();
+            }
+            Err(error) => {
+                self.progress = 0;
+                self.status_title = "Launcher download failed".into();
+                self.status_detail = error.message;
+                self.status_tone = "bad".into();
+            }
         }
     }
 

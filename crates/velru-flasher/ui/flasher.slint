@@ -32,7 +32,6 @@ export struct UsbDriveItem {
 export global FlashData {
     in-out property <[UsbDriveItem]> drives: [];
     in-out property <string> selected-device: "";
-    in-out property <bool> use-local-iso: false;
     in-out property <string> iso-path: "";
     in-out property <string> iso-sha256: "";
     in-out property <string> release-url: "";
@@ -49,7 +48,8 @@ export global FlashLogic {
     callback toggle-theme();
     callback refresh-drives();
     callback select-drive(string);
-    callback set-source-mode(bool);
+    callback download-iso();
+    callback browse-iso();
     callback update-iso-path(string);
     callback update-iso-sha256(string);
     callback toggle-confirm(bool);
@@ -359,31 +359,23 @@ export component FlashWindow inherits Window {
                             spacing: 8px;
                             alignment: start;
                             ActionBtn {
-                                label: "Official pinned release (HTTPS)";
+                                label: "Download Velru ISO";
                                 enabled: !FlashData.busy;
-                                primary: !FlashData.use-local-iso;
-                                clicked => { FlashLogic.set-source-mode(false); }
+                                primary: true;
+                                clicked => { FlashLogic.download-iso(); }
                             }
                             ActionBtn {
-                                label: "Local verified ISO";
+                                label: "Browse…";
                                 enabled: !FlashData.busy;
-                                primary: FlashData.use-local-iso;
-                                clicked => { FlashLogic.set-source-mode(true); }
+                                clicked => { FlashLogic.browse-iso(); }
                             }
                         }
 
-                        if !FlashData.use-local-iso: Text {
-                            text: "Fetches pinned Ventoy 1.1.19 + signed Velru launcher ISO over HTTPS with strict SHA-256 verification.";
-                            font-size: 12px;
-                            color: FlashTheme.muted;
-                            wrap: word-wrap;
-                        }
-
-                        if FlashData.use-local-iso: VerticalLayout {
+                        VerticalLayout {
                             spacing: 8px;
-                            Text { text: "Local velru-launcher.iso path"; font-size: 12px; font-weight: 700; color: FlashTheme.muted; }
+                            Text { text: "Launcher ISO · Download fills both fields, or choose a local file"; font-size: 12px; font-weight: 700; color: FlashTheme.muted; }
                             InputField {
-                                placeholder: "/path/to/velru-launcher.iso";
+                                placeholder: "Local path to the Velru launcher ISO";
                                 text <=> FlashData.iso-path;
                                 edited(v) => { FlashLogic.update-iso-path(v); }
                             }
