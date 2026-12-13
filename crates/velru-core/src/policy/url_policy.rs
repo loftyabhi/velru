@@ -65,6 +65,34 @@ fn is_forbidden_hostname(host: &str) -> bool {
         || h.ends_with(".home.arpa")
 }
 
+fn has_latest_path_segment(parsed: &Url) -> bool {
+    parsed
+        .path_segments()
+        .map(|mut segs| segs.any(|s| s.eq_ignore_ascii_case("latest")))
+        .unwrap_or(false)
+}
+
+/// Validate a redirect target URL derived from an already-validated endpoint.
+///
+/// For `CuratedMirrors`, initial requests must match the curated mirror host allowlist, while
+/// HTTP 301/302/303/307/308 redirect hops (commonly used by `cdimage.debian.org`, `kernel.org`,
+/// and Fedora geo-mirrors) are allowed to target any public HTTPS host without `/latest` segments.
+pub fn validate_redirect_url(raw: &str, policy: &UrlPolicy) -> Result<Url, VelruError> {
+    match policy {
+        UrlPolicy::CuratedMirrors { .. } => {
+            let parsed = validate_url(raw, &UrlPolicy::StrictPublicHttps)?;
+            if has_latest_path_segment(&parsed) {
+                return Err(VelruError::new(
+                    ErrorCode::PolicyRejected,
+                    "Mutable 'latest' URL paths are forbidden in curated catalogue",
+                ));
+            }
+            Ok(parsed)
+        }
+        other => validate_url(raw, other),
+    }
+}
+
 /// Parse and validate a URL against the active [`UrlPolicy`].
 pub fn validate_url(raw: &str, policy: &UrlPolicy) -> Result<Url, VelruError> {
     if raw.is_empty() || raw.len() > 2048 {
@@ -130,11 +158,7 @@ pub fn validate_url(raw: &str, policy: &UrlPolicy) -> Result<Url, VelruError> {
                     format!("Host {lower_host:?} is not in curated mirror allowlist"),
                 ));
             }
-            if parsed
-                .path_segments()
-                .map(|mut segs| segs.any(|s| s.eq_ignore_ascii_case("latest")))
-                .unwrap_or(false)
-            {
+            if has_latest_path_segment(&parsed) {
                 return Err(VelruError::new(
                     ErrorCode::PolicyRejected,
                     "Mutable 'latest' URL paths are forbidden in curated catalogue",

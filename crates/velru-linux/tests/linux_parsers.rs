@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use velru_core::model::{BootMode, DevNo, LiveMediaBacking, NetworkConnectionKind};
 use velru_linux::fs_stat::statvfs_available_bytes;
 use velru_linux::locale::{locale_for_language_label, xkb_layout_for_label};
-use velru_linux::network::{parse_nmcli_device_status, parse_nmcli_wifi_list};
+use velru_linux::network::{
+    parse_nmcli_device_status, parse_nmcli_has_wifi_device, parse_nmcli_wifi_list,
+};
 use velru_linux::sysfs::{
     detect_boot_mode, parse_mdstat, parse_meminfo, parse_mountinfo, parse_swaps, parse_udev_data,
     read_bounded_marker,
@@ -124,6 +126,10 @@ fn parses_udev_hex_escapes_and_enforces_bounded_marker_reads() {
 #[test]
 fn parses_nmcli_devices_wifi_and_validates_locale_allowlists() {
     let dev_out = "eth0:ethernet:disconnected:--\nwlan0:wifi:connected:Office\\:5G\n";
+    assert!(parse_nmcli_has_wifi_device(dev_out));
+    assert!(!parse_nmcli_has_wifi_device(
+        "eth0:ethernet:connected:Wired\n"
+    ));
     let (kind, active) = parse_nmcli_device_status(dev_out);
     assert_eq!(kind, NetworkConnectionKind::Wifi);
     assert_eq!(active.as_deref(), Some("Office:5G"));

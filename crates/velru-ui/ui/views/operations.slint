@@ -55,10 +55,11 @@ export component HandoffView inherits VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 2px;
                         Text {
-                            text: AppData.handoff-name + " " + AppData.handoff-version;
+                            text: AppData.handoff-name + (AppData.handoff-version != "" ? " " + AppData.handoff-version : "");
                             font-size: 17px;
                             font-weight: 700;
                             color: Theme.ink;
+                            wrap: word-wrap;
                         }
                         Text {
                             text: "Official installer hand-off";

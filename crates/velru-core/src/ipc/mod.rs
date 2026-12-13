@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::app::{
-    cancel_job, execute_reboot_plan, import_custom_url, import_local_iso, inspect_doctor,
-    inspect_recovery, inspect_status, inspect_ventoy_status, list_jobs, list_library,
-    list_local_import_isos, prepare_boot_plan, reconcile_usb_state, restore_ventoy_backup_cmd,
-    sync_ventoy_config_cmd, transfer_embedded_release, verify_published_image,
+    cancel_job, execute_reboot_plan, execute_system_power, import_custom_url, import_local_iso,
+    inspect_doctor, inspect_recovery, inspect_recovery_ephemeral, inspect_status,
+    inspect_ventoy_status, list_jobs, list_library, list_local_import_isos, prepare_boot_plan,
+    reconcile_usb_state, restore_ventoy_backup_cmd, sync_ventoy_config_cmd,
+    transfer_embedded_release, verify_published_image,
 };
 use crate::catalogue::{CatalogueFreshness, CompatibilityAssessment, ReleaseEntry};
 use crate::download::JobRecord;
@@ -55,6 +56,7 @@ pub enum HelperRequest {
         mount: bool,
         read_write: bool,
     },
+    RecoverySnapshot,
     RecoveryReconcile {
         mount: bool,
     },
@@ -82,6 +84,10 @@ pub enum HelperRequest {
         plan_id: String,
         confirm: bool,
         dry_run: bool,
+    },
+    SystemPower {
+        reboot: bool,
+        confirm: bool,
     },
     TransferEmbeddedRelease {
         release_id: String,
@@ -247,7 +253,9 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
         }
         HelperRequest::Status
         | HelperRequest::Doctor
+        | HelperRequest::RecoverySnapshot
         | HelperRequest::RecoveryReconcile { .. }
+        | HelperRequest::SystemPower { .. }
         | HelperRequest::JobsList
         | HelperRequest::CatalogueList
         | HelperRequest::CatalogueSync
@@ -295,6 +303,7 @@ fn reject_unknown_ipc_keys(raw: &[u8]) -> Result<(), VelruError> {
     let allowed: &[&str] = match op {
         "status"
         | "doctor"
+        | "recovery_snapshot"
         | "jobs_list"
         | "catalogue_list"
         | "catalogue_sync"
@@ -311,6 +320,7 @@ fn reject_unknown_ipc_keys(raw: &[u8]) -> Result<(), VelruError> {
         "library_remove" | "library_verify" => &["op", "image_id"],
         "prepare_boot_plan" => &["op", "image_id", "experimental_default"],
         "confirm_reboot" => &["op", "plan_id", "confirm", "dry_run"],
+        "system_power" => &["op", "reboot", "confirm"],
         "transfer_embedded_release" => &["op", "release_id", "resume_job_id"],
         "import_custom_url" => &["op", "url", "expected_sha256", "acknowledge_unverified"],
         "import_local_iso" => &[
@@ -448,6 +458,8 @@ pub fn dispatch_helper_request_with_ports(
             inspect_recovery(probe, mounter, scanner, *mount, *read_write)
                 .map(|(r, _, _)| HelperPayload::RecoveryStatus(Box::new(r)))
         }
+        HelperRequest::RecoverySnapshot => inspect_recovery_ephemeral(probe, mounter, scanner)
+            .map(|r| HelperPayload::RecoveryStatus(Box::new(r))),
         HelperRequest::RecoveryReconcile { mount } => {
             reconcile_usb_state(probe, mounter, store, *mount)
                 .map(|r| HelperPayload::RecoveryReconcile(Box::new(r)))
@@ -518,6 +530,10 @@ pub fn dispatch_helper_request_with_ports(
             dry_run,
         } => execute_reboot_plan(probe, mounter, store, rebooter, plan_id, *confirm, *dry_run)
             .map(|p| HelperPayload::BootPlan(Box::new(p))),
+        HelperRequest::SystemPower { reboot, confirm } => {
+            execute_system_power(probe, mounter, rebooter, *reboot, *confirm)
+                .map(|()| HelperPayload::Ack)
+        }
         HelperRequest::TransferEmbeddedRelease {
             release_id,
             resume_job_id,

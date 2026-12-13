@@ -13,10 +13,10 @@ export { Theme, AppData, AppLogic }
 
 export component AppWindow inherits Window {
     title: "Velru";
-    preferred-width: 1280px;
-    preferred-height: 768px;
+    preferred-width: 1080px;
+    preferred-height: 680px;
     min-width: 720px;
-    min-height: 600px;
+    min-height: 500px;
     background: Theme.bg;
 
     property <bool> compact-nav: root.width < 880px;
@@ -104,6 +104,22 @@ export component AppWindow inherits Window {
                             label: Theme.dark ? "Light theme" : "Dark theme";
                             quiet: true;
                             clicked => { AppLogic.toggle-theme(); }
+                        }
+                    }
+                    if AppData.live-helper: VerticalLayout {
+                        alignment: center;
+                        VelruButton {
+                            label: AppData.localized("Restart", "Neustart", "Redémarrer", "रीस्टार्ट");
+                            quiet: true;
+                            clicked => { AppLogic.open-power-modal(true); }
+                        }
+                    }
+                    if AppData.live-helper: VerticalLayout {
+                        alignment: center;
+                        VelruButton {
+                            label: AppData.localized("Power off", "Ausschalten", "Éteindre", "बंद करें");
+                            quiet: true;
+                            clicked => { AppLogic.open-power-modal(false); }
                         }
                     }
                 }

@@ -20,3 +20,10 @@ dbus-x11
 xterm
 polkitd
 pkexec
+xserver-xorg-video-amdgpu
+xserver-xorg-video-ati
+xserver-xorg-video-nouveau
+xserver-xorg-video-intel
+xserver-xorg-legacy
+x11-xserver-utils
+xkb-data

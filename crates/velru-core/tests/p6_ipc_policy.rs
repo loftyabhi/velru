@@ -408,6 +408,10 @@ impl RebootPort for MockRebooter {
     fn trigger_reboot(&self) -> Result<(), VelruError> {
         Ok(())
     }
+
+    fn trigger_poweroff(&self) -> Result<(), VelruError> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -786,4 +790,47 @@ fn p6_02_ipc_transfer_import_and_cancel_redact_secrets_and_enforce_ports() {
         } => assert_eq!(receipt.trust_tier, TrustTier::Unverified),
         other => panic!("unexpected import_local_iso response: {other:?}"),
     }
+
+    // SystemPower requires explicit confirm=true before invoking reboot/poweroff.
+    let unconfirmed_power = dispatch_helper_request(
+        &HelperRequestEnvelope {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            request: HelperRequest::SystemPower {
+                reboot: false,
+                confirm: false,
+            },
+        },
+        &probe,
+        &mounter,
+        &scanner,
+        &store,
+        &rebooter,
+    );
+    match unconfirmed_power {
+        HelperResponseEnvelope::Err { error, .. } => {
+            assert_eq!(error.code, ErrorCode::AcknowledgmentRequired);
+        }
+        other => panic!("expected AcknowledgmentRequired, got {other:?}"),
+    }
+    let confirmed_power = dispatch_helper_request(
+        &HelperRequestEnvelope {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            request: HelperRequest::SystemPower {
+                reboot: false,
+                confirm: true,
+            },
+        },
+        &probe,
+        &mounter,
+        &scanner,
+        &store,
+        &rebooter,
+    );
+    assert!(matches!(
+        confirmed_power,
+        HelperResponseEnvelope::Ok {
+            payload: HelperPayload::Ack,
+            ..
+        }
+    ));
 }

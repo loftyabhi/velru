@@ -8,7 +8,9 @@ use url::Url;
 
 use velru_core::download::{evaluate_http_response, HttpResponseAction, ResumePlan};
 use velru_core::error::{ErrorCode, VelruError};
-use velru_core::policy::{validate_resolved_ips, validate_url, UrlPolicy, MAX_HTTP_REDIRECTS};
+use velru_core::policy::{
+    validate_redirect_url, validate_resolved_ips, validate_url, UrlPolicy, MAX_HTTP_REDIRECTS,
+};
 use velru_core::ports::{DownloadSink, HttpDownloadPort, StreamTransferOutcome};
 
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -116,7 +118,7 @@ impl LinuxHttpAdapter {
                 let next = current.join(loc).map_err(|_| {
                     VelruError::new(ErrorCode::PolicyRejected, "Invalid redirect Location URL")
                 })?;
-                current = validate_url(next.as_str(), policy)?;
+                current = validate_redirect_url(next.as_str(), policy)?;
                 continue;
             }
             return Ok(resp);

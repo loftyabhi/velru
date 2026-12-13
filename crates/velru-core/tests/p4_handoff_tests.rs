@@ -405,6 +405,11 @@ impl RebootPort for MockRebooter {
         self.called.store(true, Ordering::SeqCst);
         Ok(())
     }
+
+    fn trigger_poweroff(&self) -> Result<(), VelruError> {
+        self.called.store(true, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 fn verified_mount(

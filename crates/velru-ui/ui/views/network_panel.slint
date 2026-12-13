@@ -49,8 +49,9 @@ export component NetworkPanel inherits VerticalLayout {
                     vertical-alignment: center;
                 }
                 if AppData.live-helper: VelruButton {
-                    label: AppData.localized("Scan Wi-Fi", "WLAN suchen", "Rechercher des réseaux", "वाई-फ़ाई खोजें");
+                    label: AppData.network-busy ? "Scanning..." : AppData.localized("Scan Wi-Fi", "WLAN suchen", "Rechercher des réseaux", "वाई-फ़ाई खोजें");
                     quiet: true;
+                    enabled: !AppData.network-busy;
                     clicked => { AppLogic.refresh-network(); }
                 }
             }
@@ -130,6 +131,7 @@ export component NetworkPanel inherits VerticalLayout {
                         VelruButton {
                             label: ap.active ? "Connected" : "Connect";
                             pressed-state: ap.active;
+                            enabled: !AppData.network-busy;
                             clicked => { AppLogic.connect-wifi-ssid(ap.ssid); }
                         }
                     }

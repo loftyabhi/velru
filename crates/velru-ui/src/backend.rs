@@ -49,6 +49,12 @@ pub trait VelruBackend: Send + Sync {
         experimental_default: bool,
     ) -> Result<BootPlan, VelruError>;
     fn confirm_reboot(&self, plan_id: &str, dry_run: bool) -> Result<BootPlan, VelruError>;
+    fn system_power(&self, _reboot: bool, _confirm: bool) -> Result<(), VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "System power control unavailable outside live runtime",
+        ))
+    }
     fn transfer_embedded_release(
         &self,
         release_id: &str,
@@ -128,10 +134,7 @@ impl VelruBackend for LiveBackend {
                             Some(format!("Catalogue unavailable: {}", e.message)),
                         ),
                     };
-                let recovery = match client.call(HelperRequest::RecoveryStatus {
-                    mount: false,
-                    read_write: false,
-                }) {
+                let recovery = match client.call(HelperRequest::RecoverySnapshot) {
                     Ok(HelperPayload::RecoveryStatus(r)) => Some(*r),
                     _ => None,
                 };
@@ -272,6 +275,22 @@ impl VelruBackend for LiveBackend {
         }
     }
 
+    fn system_power(&self, reboot: bool, confirm: bool) -> Result<(), VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        match client.call(HelperRequest::SystemPower { reboot, confirm })? {
+            HelperPayload::Ack => Ok(()),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected helper payload for system power",
+            )),
+        }
+    }
+
     fn transfer_embedded_release(
         &self,
         release_id: &str,
@@ -376,7 +395,7 @@ impl VelruBackend for LiveBackend {
     }
 
     fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
-        LinuxNetworkAdapter.status_and_scan()
+        LinuxNetworkAdapter.scan_wifi()
     }
 
     fn connect_wifi(&self, ssid: &str, passphrase: String) -> Result<(), VelruError> {

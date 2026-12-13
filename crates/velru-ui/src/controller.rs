@@ -19,7 +19,7 @@ use velru_core::verification::{is_valid_sha256_hex, ImageReceipt, TrustTier};
 
 use crate::backend::{SystemSnapshot, VelruBackend};
 use crate::reports::Reports;
-use crate::{AppData, AppLogic, AppWindow, LibraryItem, OsCardItem, WifiItem};
+use crate::{AppData, AppLogic, AppWindow, LibraryItem, OsCardItem, SavedJobItem, WifiItem};
 
 #[derive(Debug, Clone, Copy)]
 enum DemoJobState {
@@ -89,6 +89,21 @@ struct LiveTransferOutcome {
     result: Result<(JobRecord, ImageReceipt), VelruError>,
 }
 
+enum LiveNetworkTask {
+    Scan,
+    ConnectWifi { ssid: String, passphrase: String },
+    SetOffline,
+}
+
+enum LiveNetworkOutcome {
+    Scan(Result<velru_core::model::NetworkStatusSummary, VelruError>),
+    ConnectWifi {
+        ssid: String,
+        result: Result<velru_core::model::NetworkStatusSummary, VelruError>,
+    },
+    SetOffline(Result<(), VelruError>),
+}
+
 struct ControllerState {
     reports: Reports,
     backend: Arc<dyn VelruBackend>,
@@ -117,6 +132,8 @@ struct ControllerState {
     transfer_expected_bytes: Option<u64>,
     progress_poll_ticks: u8,
     poll_timer: Timer,
+    network_rx: Option<mpsc::Receiver<LiveNetworkOutcome>>,
+    network_timer: Timer,
     demo_library: Vec<SavedLibraryEntry>,
     selected_verify_id: Option<String>,
     pending_remove_id: Option<String>,
@@ -175,6 +192,8 @@ impl AppController {
             transfer_expected_bytes: None,
             progress_poll_ticks: 0,
             poll_timer: Timer::default(),
+            network_rx: None,
+            network_timer: Timer::default(),
             demo_library: Vec::new(),
             selected_verify_id: None,
             pending_remove_id: None,
@@ -196,6 +215,21 @@ impl AppController {
             let done = poll_live_transfer(&mut s);
             if done {
                 s.poll_timer.stop();
+            }
+            done
+        };
+        if completed {
+            self.sync_ui();
+        }
+        completed
+    }
+
+    pub fn poll_network(&self) -> bool {
+        let completed = {
+            let mut s = self.state.borrow_mut();
+            let done = poll_live_network(&mut s);
+            if done {
+                s.network_timer.stop();
             }
             done
         };
@@ -396,11 +430,14 @@ impl AppController {
             logic.on_set_network(move |net| {
                 let mut s = st.borrow_mut();
                 if is_live_helper_session(&s) && net == "Offline" {
-                    let _ = s.backend.disconnect_wifi_or_offline();
                     s.active_wifi_ssid = None;
+                    s.network = "Offline".to_string();
+                    s.toast.clear();
+                    spawn_live_network(&st, &weak, &mut s, LiveNetworkTask::SetOffline);
+                } else {
+                    s.network = net.to_string();
+                    s.toast.clear();
                 }
-                s.network = net.to_string();
-                s.toast.clear();
                 if let Some(ui) = weak.upgrade() {
                     sync_window(&ui, &s);
                 }
@@ -632,6 +669,67 @@ impl AppController {
         {
             let st = Rc::clone(&self.state);
             let weak = self.ui.clone();
+            logic.on_retry_saved_job(move |_job_id, release_id, is_custom| {
+                let mut s = st.borrow_mut();
+                if is_live_helper_session(&s) {
+                    if s.transfer_rx.is_some() {
+                        s.toast = "A download is already running in velrud.".to_string();
+                    } else if is_custom {
+                        s.page = "import".to_string();
+                        s.toast = "Re-enter the verified custom ISO URL and SHA-256 to retry."
+                            .to_string();
+                    } else {
+                        s.selected_id = release_id.to_string();
+                        start_live_selected_download(&st, &weak, &mut s);
+                    }
+                }
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_discard_saved_job(move |job_id| {
+                let mut s = st.borrow_mut();
+                if is_live_helper_session(&s) {
+                    if s.transfer_rx.is_some() {
+                        s.toast =
+                            "Cannot discard while helper transfer is in progress.".to_string();
+                    } else {
+                        let id = job_id.to_string();
+                        match s.backend.cancel_job(&id) {
+                            Ok(_) => {
+                                if s.active_job_id.as_deref() == Some(&id) {
+                                    s.active_job_id = None;
+                                    s.job = None;
+                                }
+                                if let Ok(snap) = s.backend.snapshot() {
+                                    s.reports.refresh(&snap);
+                                    s.snapshot = snap;
+                                } else {
+                                    s.snapshot.jobs.retain(|j| j.job_id != id);
+                                }
+                                s.toast = "Discarded saved checkpoint and partial staging file."
+                                    .to_string();
+                            }
+                            Err(err) => {
+                                s.toast = err.message;
+                            }
+                        }
+                    }
+                }
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
             logic.on_reconcile_usb(move || {
                 let mut s = st.borrow_mut();
                 match s.backend.reconcile_usb() {
@@ -776,13 +874,78 @@ impl AppController {
         {
             let st = Rc::clone(&self.state);
             let weak = self.ui.clone();
+            logic.on_open_power_modal(move |reboot| {
+                let s = st.borrow();
+                if let Some(ui) = weak.upgrade() {
+                    let data = ui.global::<AppData>();
+                    if s.transfer_rx.is_some() {
+                        data.set_global_toast(
+                            "Pause or cancel the active download before shutting down.".into(),
+                        );
+                        return;
+                    }
+                    data.set_modal_item_id(if reboot { "reboot" } else { "poweroff" }.into());
+                    data.set_active_modal("power".into());
+                    data.set_modal_title(
+                        if reboot {
+                            "Restart computer?"
+                        } else {
+                            "Power off computer?"
+                        }
+                        .into(),
+                    );
+                    data.set_modal_body(
+                        if reboot {
+                            "Velru will safely unmount the verified USB storage partition and restart the PC."
+                        } else {
+                            "Velru will safely unmount the verified USB storage partition and shut down the PC."
+                        }
+                        .into(),
+                    );
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_confirm_power(move || {
+                let mut s = st.borrow_mut();
+                let mut reboot = false;
+                if let Some(ui) = weak.upgrade() {
+                    reboot = ui.global::<AppData>().get_modal_item_id().as_str() == "reboot";
+                    ui.global::<AppData>().set_active_modal("none".into());
+                }
+                if s.transfer_rx.is_some() {
+                    s.toast = "Cannot power off or restart while a download is active.".to_string();
+                } else {
+                    match s.backend.system_power(reboot, true) {
+                        Ok(()) => {
+                            s.toast = if reboot {
+                                "Restarting system...".to_string()
+                            } else {
+                                "Powering off system...".to_string()
+                            };
+                        }
+                        Err(err) => {
+                            s.toast = err.message;
+                        }
+                    }
+                }
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
             logic.on_refresh_network(move || {
                 let mut s = st.borrow_mut();
                 if is_live_helper_session(&s) {
-                    match s.backend.network_status() {
-                        Ok(net) => apply_network_summary(&mut s, net),
-                        Err(err) => s.toast = format!("Network scan failed: {}", err.message),
-                    }
+                    s.toast = "Scanning wireless networks...".to_string();
+                    spawn_live_network(&st, &weak, &mut s, LiveNetworkTask::Scan);
                     if let Some(ui) = weak.upgrade() {
                         sync_window(&ui, &s);
                     }
@@ -861,20 +1024,13 @@ impl AppController {
                 }
                 if is_live_helper_session(&s) {
                     let ssid = s.selected_wifi_ssid.trim().to_string();
-                    match s.backend.connect_wifi(&ssid, passphrase) {
-                        Ok(()) => {
-                            if let Ok(net) = s.backend.network_status() {
-                                apply_network_summary(&mut s, net);
-                            } else {
-                                s.network = "Wi-Fi".to_string();
-                                s.active_wifi_ssid = Some(ssid.clone());
-                            }
-                            s.toast = format!("Connected to Wi-Fi `{ssid}` (non-persistent).");
-                        }
-                        Err(err) => {
-                            s.toast = format!("Wi-Fi connect failed: {}", err.message);
-                        }
-                    }
+                    s.toast = format!("Connecting to Wi-Fi `{ssid}`...");
+                    spawn_live_network(
+                        &st,
+                        &weak,
+                        &mut s,
+                        LiveNetworkTask::ConnectWifi { ssid, passphrase },
+                    );
                 } else {
                     drop(passphrase);
                     s.network = "Wi-Fi".to_string();
@@ -913,6 +1069,26 @@ impl AppController {
                         data.set_active_modal("report".into());
                         data.set_modal_title("Redacted system diagnostics".into());
                         data.set_modal_body(report.into());
+                    }
+                }
+            });
+        }
+
+        {
+            let weak = self.ui.clone();
+            logic.on_copy_sha256(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let data = ui.global::<AppData>();
+                    let digest = data.get_verify_sha256().to_string();
+                    if digest.is_empty() {
+                        data.set_global_toast("No SHA-256 digest available to copy.".into());
+                    } else if try_copy_to_clipboard(&digest) {
+                        data.set_global_toast("SHA-256 digest copied to clipboard.".into());
+                    } else {
+                        data.set_global_toast(
+                            "Select the SHA-256 field to copy manually (clipboard tool unavailable)."
+                                .into(),
+                        );
                     }
                 }
             });
@@ -1334,6 +1510,101 @@ fn apply_network_summary(s: &mut ControllerState, net: velru_core::model::Networ
     s.active_wifi_ssid = net.active_wifi_ssid.clone();
     s.wifi_networks = net.wifi_networks.clone();
     s.snapshot.network = Some(net);
+}
+
+fn spawn_live_network(
+    st: &Rc<RefCell<ControllerState>>,
+    weak: &Weak<AppWindow>,
+    s: &mut ControllerState,
+    task: LiveNetworkTask,
+) {
+    if s.network_rx.is_some() {
+        s.toast = "Network operation already in progress.".to_string();
+        return;
+    }
+    let (tx, rx) = mpsc::channel::<LiveNetworkOutcome>();
+    s.network_rx = Some(rx);
+    let backend = Arc::clone(&s.backend);
+    std::thread::spawn(move || {
+        let outcome = match task {
+            LiveNetworkTask::Scan => LiveNetworkOutcome::Scan(backend.network_status()),
+            LiveNetworkTask::ConnectWifi { ssid, passphrase } => {
+                let res = backend.connect_wifi(&ssid, passphrase).map(|()| {
+                    backend.network_status().unwrap_or_else(|_| {
+                        velru_core::model::NetworkStatusSummary {
+                            nm_available: true,
+                            kind: NetworkConnectionKind::Wifi,
+                            active_wifi_ssid: Some(ssid.clone()),
+                            wifi_networks: Vec::new(),
+                        }
+                    })
+                });
+                LiveNetworkOutcome::ConnectWifi { ssid, result: res }
+            }
+            LiveNetworkTask::SetOffline => {
+                LiveNetworkOutcome::SetOffline(backend.disconnect_wifi_or_offline())
+            }
+        };
+        let _ = tx.send(outcome);
+    });
+
+    let st_poll = Rc::clone(st);
+    let weak_poll = weak.clone();
+    s.network_timer
+        .start(TimerMode::Repeated, Duration::from_millis(80), move || {
+            let mut st_mut = st_poll.borrow_mut();
+            let done = poll_live_network(&mut st_mut);
+            if done {
+                st_mut.network_timer.stop();
+                if let Some(ui) = weak_poll.upgrade() {
+                    sync_window(&ui, &st_mut);
+                }
+            }
+        });
+}
+
+fn poll_live_network(s: &mut ControllerState) -> bool {
+    let Some(rx) = s.network_rx.as_ref() else {
+        return false;
+    };
+    let outcome = match rx.try_recv() {
+        Ok(outcome) => outcome,
+        Err(mpsc::TryRecvError::Empty) => return false,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            s.network_rx = None;
+            s.toast = "Network worker disconnected unexpectedly.".to_string();
+            return true;
+        }
+    };
+    s.network_rx = None;
+    match outcome {
+        LiveNetworkOutcome::Scan(Ok(net)) => {
+            let empty_wifi = net.wifi_networks.is_empty() && net.active_wifi_ssid.is_none();
+            apply_network_summary(s, net);
+            s.toast = if empty_wifi {
+                "Wi-Fi scan finished: no wireless networks found.".to_string()
+            } else {
+                "Wi-Fi scan updated.".to_string()
+            };
+        }
+        LiveNetworkOutcome::Scan(Err(err)) => {
+            s.toast = format!("Network scan failed: {}", err.message);
+        }
+        LiveNetworkOutcome::ConnectWifi { ssid, result } => match result {
+            Ok(net) => {
+                apply_network_summary(s, net);
+                s.toast = format!("Connected to Wi-Fi `{ssid}` (non-persistent).");
+            }
+            Err(err) => {
+                s.toast = format!("Wi-Fi connect failed: {}", err.message);
+            }
+        },
+        LiveNetworkOutcome::SetOffline(Err(err)) => {
+            s.toast = format!("Offline switch warning: {}", err.message);
+        }
+        LiveNetworkOutcome::SetOffline(Ok(())) => {}
+    }
+    true
 }
 
 fn start_live_selected_download(
@@ -1769,7 +2040,27 @@ fn handoff_eligible(boot: SecureBootState, supported: bool) -> (bool, String) {
     }
 }
 
-fn saved_from_receipt(r: &ImageReceipt) -> SavedLibraryEntry {
+fn receipt_display_name_and_version(
+    r: &ImageReceipt,
+    catalogue: &[(ReleaseEntry, CompatibilityAssessment)],
+) -> (String, String) {
+    if let Some((rel, _)) = find_release(catalogue, &r.release_id) {
+        let name = rel.display_name.clone();
+        let version = if name.contains(&rel.version) {
+            String::new()
+        } else {
+            rel.version.clone()
+        };
+        (name, version)
+    } else {
+        (r.generated_name.clone(), String::new())
+    }
+}
+
+fn saved_from_receipt(
+    r: &ImageReceipt,
+    catalogue: &[(ReleaseEntry, CompatibilityAssessment)],
+) -> SavedLibraryEntry {
     let lower = r.release_id.to_ascii_lowercase();
     let (mark_text, mark_kind) = if lower.contains("mint") {
         distro_mark("linuxmint")
@@ -1782,10 +2073,11 @@ fn saved_from_receipt(r: &ImageReceipt) -> SavedLibraryEntry {
     } else {
         distro_mark("custom")
     };
+    let (name, version) = receipt_display_name_and_version(r, catalogue);
     SavedLibraryEntry {
         id: r.image_id.clone(),
-        name: r.generated_name.clone(),
-        version: r.release_id.clone(),
+        name,
+        version,
         size_gib: size_gib(Some(r.size_bytes)),
         mark_text,
         mark_kind,
@@ -1805,7 +2097,10 @@ fn saved_from_receipt(r: &ImageReceipt) -> SavedLibraryEntry {
     }
 }
 
-fn receipt_to_library_item(r: &ImageReceipt) -> LibraryItem {
+fn receipt_to_library_item(
+    r: &ImageReceipt,
+    catalogue: &[(ReleaseEntry, CompatibilityAssessment)],
+) -> LibraryItem {
     let lower = r.release_id.to_ascii_lowercase();
     let (mark_text, mark_kind) = if lower.contains("mint") {
         distro_mark("linuxmint")
@@ -1823,10 +2118,11 @@ fn receipt_to_library_item(r: &ImageReceipt) -> LibraryItem {
         TrustTier::IntegrityChecked | TrustTier::Unverified => "warn",
         TrustTier::Rejected => "bad",
     };
+    let (name, version) = receipt_display_name_and_version(r, catalogue);
     LibraryItem {
         id: r.image_id.clone().into(),
-        name: r.generated_name.clone().into(),
-        version: r.release_id.clone().into(),
+        name: name.into(),
+        version: version.into(),
         size_label: format!("{:.1} GB", size_gib(Some(r.size_bytes))).into(),
         mark_text: mark_text.into(),
         mark_kind: mark_kind.into(),
@@ -2000,7 +2296,7 @@ fn spawn_unprivileged_terminal(language: &str) -> String {
 
 // A persisted checkpoint says how much survived a restart. It is not
 // evidence of an active connection or a successful verification.
-fn saved_jobs(snapshot: &SystemSnapshot) -> Vec<slint::SharedString> {
+fn saved_jobs(snapshot: &SystemSnapshot) -> Vec<SavedJobItem> {
     if !snapshot.helper_connected || snapshot.doctor.status.verified_usb.is_none() {
         return Vec::new();
     }
@@ -2013,15 +2309,20 @@ fn saved_jobs(snapshot: &SystemSnapshot) -> Vec<slint::SharedString> {
     jobs.into_iter()
         .take(8)
         .map(|j| {
-            let label = find_release(&snapshot.catalogue, &j.release_id)
-                .map_or("Other image", |(r, _)| r.display_name.as_str());
+            let release = find_release(&snapshot.catalogue, &j.release_id);
+            let label = release.map_or("Custom image", |(r, _)| r.display_name.as_str());
+            let has_error =
+                j.error_code.is_some() || matches!(j.state, JobState::Failed | JobState::Rejected);
             let stage = match j.state {
+                JobState::Paused if j.error_code.is_some() => "failed",
                 JobState::Paused => "paused",
                 JobState::Failed => "failed",
                 JobState::Rejected => "rejected",
                 JobState::Publishing | JobState::Recovering => "recovery needed",
                 _ => "unfinished",
             };
+            let invalid_offset =
+                matches!(j.expected_size, Some(size) if size == 0 || j.durable_offset > size);
             let amount = match j.expected_size {
                 Some(size) if size > 0 && j.durable_offset <= size => format!(
                     "{}% saved",
@@ -2030,7 +2331,32 @@ fn saved_jobs(snapshot: &SystemSnapshot) -> Vec<slint::SharedString> {
                 None => format!("{} bytes saved", j.durable_offset),
                 _ => "invalid checkpoint".into(),
             };
-            format!("USB checkpoint · {label} · {stage} · {amount}").into()
+            let tone = if has_error || invalid_offset {
+                "bad"
+            } else {
+                "warn"
+            };
+            let detail = if let Some(code) = j.error_code {
+                format!("{}: {}", code.label(), code.user_summary())
+            } else if matches!(j.state, JobState::Publishing | JobState::Recovering) {
+                "Interrupted while publishing ISO to Ventoy; retry or discard to free space."
+                    .to_string()
+            } else if invalid_offset {
+                "Checkpoint metadata is inconsistent; discard to clean staging storage.".to_string()
+            } else {
+                String::new()
+            };
+            let is_custom = j.release_id == "custom" || release.is_none();
+            let can_retry = !is_custom && !invalid_offset && !matches!(j.state, JobState::Rejected);
+            SavedJobItem {
+                job_id: j.job_id.clone().into(),
+                release_id: j.release_id.clone().into(),
+                summary: format!("USB checkpoint · {label} · {stage} · {amount}").into(),
+                detail: detail.into(),
+                tone: tone.into(),
+                can_retry,
+                is_custom,
+            }
         })
         .collect()
 }
@@ -2047,6 +2373,7 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
     data.set_setup_step(s.setup_step);
     data.set_mode(s.mode.clone().into());
     data.set_network_state(s.network.clone().into());
+    data.set_network_busy(s.network_rx.is_some());
     data.set_active_wifi_ssid(s.active_wifi_ssid.clone().unwrap_or_default().into());
     let wifi_models: Vec<WifiItem> = s
         .wifi_networks
@@ -2087,6 +2414,16 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
         data.set_usb_free_label(format!("{avail:.1} GB").into());
         data.set_usb_capacity_label("Verified USB data partition free capacity".into());
         data.set_usb_used_ratio(((32.0 - avail).clamp(0.0, 32.0) / 32.0) as f32);
+    } else if let Some(usb) = &s.snapshot.doctor.status.verified_usb {
+        data.set_usb_free_label("USB verified".into());
+        data.set_usb_capacity_label(
+            format!(
+                "Verified USB {} ({}) — refresh diagnostics or library to query free space",
+                usb.disk_kname, usb.fstype
+            )
+            .into(),
+        );
+        data.set_usb_used_ratio(0.0);
     } else {
         data.set_usb_free_label("No verified USB".into());
         data.set_usb_capacity_label("USB storage unavailable outside verified Velru media".into());
@@ -2275,7 +2612,7 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
         .snapshot
         .library
         .iter()
-        .map(receipt_to_library_item)
+        .map(|r| receipt_to_library_item(r, &s.snapshot.catalogue))
         .collect();
     for e in &s.demo_library {
         let trust_tone = match e.trust_tier {
@@ -2308,13 +2645,14 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
                     .library
                     .iter()
                     .find(|r| &r.image_id == id)
-                    .map(saved_from_receipt)
+                    .map(|r| saved_from_receipt(r, &s.snapshot.catalogue))
             })
     });
     if let Some(entry) = verify_target {
         let (elig, reason) = handoff_eligible(effective_boot, entry.is_supported);
         data.set_verify_name(entry.name.clone().into());
         data.set_verify_version(entry.version.clone().into());
+        data.set_verify_filename(entry.filename.clone().into());
         data.set_verify_mark_text(entry.mark_text.clone().into());
         data.set_verify_mark_kind(entry.mark_kind.clone().into());
         data.set_verify_passed(true);
@@ -2344,6 +2682,7 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
         let (elig, reason) = handoff_eligible(effective_boot, job.is_supported);
         data.set_verify_name(job.name.clone().into());
         data.set_verify_version(job.version.clone().into());
+        data.set_verify_filename(job.filename.clone().into());
         data.set_verify_mark_text(job.mark_text.clone().into());
         data.set_verify_mark_kind(job.mark_kind.clone().into());
         data.set_verify_passed(passed);

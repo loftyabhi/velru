@@ -35,7 +35,77 @@ export component LibraryView inherits VerticalLayout {
         }
     }
 
-    for summary in AppData.saved-jobs: NoticeBanner { body: summary; }
+    for job in AppData.saved-jobs: Rectangle {
+        background: job.tone == "bad" ? Theme.bad-bg
+            : job.tone == "warn" ? Theme.warn-bg
+            : Theme.soft;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        HorizontalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            Rectangle {
+                width: 4px;
+                border-top-left-radius: 6px;
+                border-bottom-left-radius: 6px;
+                background: job.tone == "bad" ? Theme.bad
+                    : job.tone == "warn" ? Theme.warn
+                    : Theme.accent;
+            }
+
+            HorizontalLayout {
+                padding: 12px;
+                spacing: 12px;
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 4px;
+
+                    Text {
+                        text: job.summary;
+                        font-size: 13px;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                        color: job.tone == "bad" ? Theme.bad
+                            : job.tone == "warn" ? Theme.warn
+                            : Theme.ink;
+                    }
+                    if job.detail != "": Text {
+                        text: job.detail;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        color: Theme.muted;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        VelruButton {
+                            label: "Discard";
+                            clicked => { AppLogic.discard-saved-job(job.job-id); }
+                        }
+                    }
+                    if job.can-retry: VerticalLayout {
+                        alignment: center;
+                        VelruButton {
+                            label: "Retry";
+                            primary: true;
+                            clicked => { AppLogic.retry-saved-job(job.job-id, job.release-id, job.is-custom); }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if AppData.has-job: PanelCard {
         VerticalLayout {
@@ -200,7 +270,7 @@ export component LibraryView inherits VerticalLayout {
                 alignment: center;
                 spacing: 3px;
                 Text {
-                    text: entry.name + " " + entry.version;
+                    text: entry.name + (entry.version != "" ? " " + entry.version : "");
                     font-size: 15px;
                     font-weight: 700;
                     color: Theme.ink;
@@ -285,10 +355,11 @@ export component VerificationView inherits VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 4px;
                         Text {
-                            text: AppData.verify-name + " " + AppData.verify-version;
+                            text: AppData.verify-name + (AppData.verify-version != "" ? " " + AppData.verify-version : "");
                             font-size: 17px;
                             font-weight: 700;
                             color: Theme.ink;
+                            wrap: word-wrap;
                         }
                         HorizontalLayout {
                             alignment: start;
@@ -300,7 +371,45 @@ export component VerificationView inherits VerticalLayout {
                     }
                 }
 
-                StatRow { label: "SHA-256"; value: AppData.verify-sha256; }
+                VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 8px;
+                        Text {
+                            text: "SHA-256";
+                            font-size: 13px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+                        VelruButton {
+                            label: "Copy SHA-256";
+                            quiet: true;
+                            clicked => { AppLogic.copy-sha256(); }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 5px;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        background: Theme.console-bg;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            TextInput {
+                                text: AppData.verify-sha256;
+                                read-only: true;
+                                font-family: "monospace";
+                                font-size: 12px;
+                                color: Theme.ink;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                }
+                if AppData.verify-filename != "": StatRow { label: "Ventoy ISO file"; value: AppData.verify-filename; }
                 StatRow { label: "Publisher signature"; value: AppData.verify-signature; }
                 StatRow { label: "Evidence source"; value: AppData.verify-source; }
                 StatRow { label: "Boot eligibility"; value: AppData.verify-eligibility; show-divider: false; }

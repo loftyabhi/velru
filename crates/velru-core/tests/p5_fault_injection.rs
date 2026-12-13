@@ -667,7 +667,9 @@ fn p5_01_http_range_interrupt_and_resume_recovery_matrix() {
     assert_eq!(jobs[0].state, JobState::Paused);
     assert_eq!(jobs[0].durable_offset, 16);
     assert_eq!(jobs[0].attempts, 2);
-    assert!(jobs[0].source_url_fetch.contains("/debian-cd/"));
+    assert!(jobs[0]
+        .source_url_fetch
+        .contains("chuangtzu.ftp.acc.umu.se"));
 
     let id = &jobs[0].job_id;
     let record = format!("state/jobs/{id}.json");

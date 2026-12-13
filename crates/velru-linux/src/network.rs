@@ -133,6 +133,87 @@ impl LinuxNetworkAdapter {
         })
     }
 
+    /// Explicitly ensure Wi-Fi radio is enabled, request an active scan, and surface
+    /// missing adapters or disabled hardware switches as clear errors.
+    pub fn scan_wifi(&self) -> Result<NetworkStatusSummary, VelruError> {
+        if !self.is_available() {
+            return Err(VelruError::new(
+                ErrorCode::NetworkOffline,
+                "NetworkManager (nmcli) is unavailable in this session",
+            ));
+        }
+        let dev_out = Command::new("nmcli")
+            .args(["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"])
+            .output()
+            .map_err(|e| {
+                VelruError::new(
+                    ErrorCode::CommandFailed,
+                    format!("nmcli device query failed: {e}"),
+                )
+            })?;
+        if !dev_out.status.success() {
+            return Err(VelruError::new(
+                ErrorCode::CommandFailed,
+                "nmcli device status returned error",
+            ));
+        }
+        let dev_stdout = String::from_utf8_lossy(&dev_out.stdout);
+        if !parse_nmcli_has_wifi_device(&dev_stdout) {
+            return Err(VelruError::new(
+                ErrorCode::NetworkOffline,
+                "No Wi-Fi adapter detected on this PC (check hardware switch or USB Wi-Fi firmware)",
+            ));
+        }
+
+        let _ = Command::new("nmcli").args(["networking", "on"]).output();
+        let _ = Command::new("nmcli").args(["radio", "wifi", "on"]).output();
+        if let Ok(radio_out) = Command::new("nmcli").args(["radio", "wifi"]).output() {
+            if String::from_utf8_lossy(&radio_out.stdout).trim() == "disabled" {
+                return Err(VelruError::new(
+                    ErrorCode::NetworkOffline,
+                    "Wi-Fi radio is disabled by hardware switch or airplane mode (rfkill)",
+                ));
+            }
+        }
+
+        // Trigger fresh AP scan; ignore errors if NM already has a scan in progress.
+        let _ = Command::new("nmcli")
+            .args(["device", "wifi", "rescan"])
+            .output();
+
+        let (kind, active_wifi_ssid) = parse_nmcli_device_status(&dev_stdout);
+        let wifi_out = Command::new("nmcli")
+            .args([
+                "-t",
+                "-f",
+                "IN-USE,SSID,SIGNAL,SECURITY",
+                "device",
+                "wifi",
+                "list",
+            ])
+            .output()
+            .map_err(|e| {
+                VelruError::new(
+                    ErrorCode::CommandFailed,
+                    format!("nmcli Wi-Fi scan query failed: {e}"),
+                )
+            })?;
+        if !wifi_out.status.success() {
+            return Err(VelruError::new(
+                ErrorCode::CommandFailed,
+                "NetworkManager Wi-Fi scan failed",
+            ));
+        }
+        let wifi_networks = parse_nmcli_wifi_list(&String::from_utf8_lossy(&wifi_out.stdout));
+
+        Ok(NetworkStatusSummary {
+            nm_available: true,
+            kind,
+            active_wifi_ssid,
+            wifi_networks,
+        })
+    }
+
     pub fn connect_wifi(&self, ssid: &str, mut passphrase: String) -> Result<(), VelruError> {
         let valid_ssid = validate_wifi_ssid(ssid);
         let res = match valid_ssid {
@@ -247,9 +328,6 @@ impl LinuxNetworkAdapter {
         let _ = Command::new("nmcli")
             .args(["connection", "delete", EPHEMERAL_WIFI_CON])
             .output();
-        let _ = Command::new("nmcli")
-            .args(["radio", "wifi", "off"])
-            .output();
         Ok(())
     }
 }
@@ -271,6 +349,18 @@ fn split_nmcli_terse_fields(line: &str) -> Vec<String> {
     }
     fields.push(cur);
     fields
+}
+
+/// Return true if NetworkManager reports at least one Wi-Fi device.
+pub fn parse_nmcli_has_wifi_device(output: &str) -> bool {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .any(|raw| {
+            let cols = split_nmcli_terse_fields(raw);
+            cols.len() >= 2 && cols[1] == "wifi"
+        })
 }
 
 /// Parse `nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device` output cleanly.

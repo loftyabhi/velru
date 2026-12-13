@@ -187,6 +187,10 @@ impl RebootPort for StubReboot {
     fn trigger_reboot(&self) -> Result<(), VelruError> {
         Ok(())
     }
+
+    fn trigger_poweroff(&self) -> Result<(), VelruError> {
+        Ok(())
+    }
 }
 
 #[test]

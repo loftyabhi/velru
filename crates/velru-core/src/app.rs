@@ -218,20 +218,14 @@ fn with_ephemeral_ro_mount<T>(
     res
 }
 
-/// Verify internal safety and USB provenance, ensure a verified mount if requested,
-/// and scan recovery state (`velru recovery status`).
-pub fn inspect_recovery(
-    probe: &dyn DeviceProbe,
+fn build_recovery_report(
+    active_session: &VerifiedUsbSession,
+    verified_mount: &VerifiedMount,
     mounter: &dyn UsbMountPort,
     scanner: &dyn RecoveryStore,
-    mount_if_unmounted: bool,
-    read_write_mount: bool,
-) -> Result<(RecoveryReport, VerifiedUsbSession, VerifiedMount), VelruError> {
-    let (active_session, verified_mount) =
-        ensure_verified_usb_mount(probe, mounter, mount_if_unmounted, read_write_mount)?;
-
+) -> Result<RecoveryReport, VelruError> {
     let free_bytes = mounter.free_bytes(verified_mount.mountpoint()).ok();
-    let scan = scanner.scan_recovery(&active_session)?;
+    let scan = scanner.scan_recovery(active_session)?;
 
     let needs_attention = !scan.launcher_iso_present
         || scan.entries.iter().any(|e| {
@@ -245,7 +239,7 @@ pub fn inspect_recovery(
             )
         });
 
-    let report = RecoveryReport {
+    Ok(RecoveryReport {
         schema_version: REPORT_SCHEMA_VERSION,
         usb_disk: active_session.identity().disk_kname.clone(),
         data_partition: active_session.identity().data_part_kname.clone(),
@@ -256,8 +250,33 @@ pub fn inspect_recovery(
         baseline_backup_present: scan.baseline_backup_present,
         needs_attention,
         entries: scan.entries,
-    };
+    })
+}
 
+/// Non-mutating recovery & USB capacity probe for live status snapshots: mounts the verified USB
+/// read-only only if currently unmounted, then unmounts on exit so writable mounts are never blocked.
+pub fn inspect_recovery_ephemeral(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    scanner: &dyn RecoveryStore,
+) -> Result<RecoveryReport, VelruError> {
+    with_ephemeral_ro_mount(probe, mounter, |active_session, verified_mount| {
+        build_recovery_report(active_session, verified_mount, mounter, scanner)
+    })
+}
+
+/// Verify internal safety and USB provenance, ensure a verified mount if requested,
+/// and scan recovery state (`velru recovery status`).
+pub fn inspect_recovery(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    scanner: &dyn RecoveryStore,
+    mount_if_unmounted: bool,
+    read_write_mount: bool,
+) -> Result<(RecoveryReport, VerifiedUsbSession, VerifiedMount), VelruError> {
+    let (active_session, verified_mount) =
+        ensure_verified_usb_mount(probe, mounter, mount_if_unmounted, read_write_mount)?;
+    let report = build_recovery_report(&active_session, &verified_mount, mounter, scanner)?;
     Ok((report, active_session, verified_mount))
 }
 
@@ -1552,5 +1571,32 @@ pub fn execute_reboot_plan(
         mounter.unmount_data_partition(mount.mountpoint())?;
         rebooter.trigger_reboot()?;
         Ok(plan)
+    }
+}
+
+/// Safely unmount the managed USB data partition (if mounted) and trigger OS reboot or poweroff.
+pub fn execute_system_power(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    rebooter: &dyn RebootPort,
+    reboot: bool,
+    confirm: bool,
+) -> Result<(), VelruError> {
+    if !confirm {
+        return Err(VelruError::new(
+            ErrorCode::AcknowledgmentRequired,
+            "System power action requires explicit confirmation",
+        ));
+    }
+    if let Ok(inv) = probe.inventory() {
+        let managed = std::path::Path::new(crate::policy::EXPECTED_DATA_MOUNTPOINT);
+        if inv.mounts.iter().any(|m| m.mountpoint == managed) {
+            let _ = mounter.unmount_data_partition(managed);
+        }
+    }
+    if reboot {
+        rebooter.trigger_reboot()
+    } else {
+        rebooter.trigger_poweroff()
     }
 }

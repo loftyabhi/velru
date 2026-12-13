@@ -293,6 +293,50 @@ fn linux_http_adapter_streams_resumes_206_handles_200_override_and_416() {
 }
 
 #[test]
+fn curated_redirect_policy_allows_public_https_cdn_and_blocks_unsafe_hops() {
+    use velru_core::policy::validate_redirect_url;
+
+    let policy = UrlPolicy::CuratedMirrors {
+        allowed_hosts: vec!["cdimage.debian.org".to_string()],
+    };
+
+    // Valid CDN geo-mirror HTTPS redirect must succeed.
+    assert!(validate_redirect_url(
+        "https://chuangtzu.ftp.acc.umu.se/debian-cd/13.6.0-live/amd64/iso-hybrid/debian-live-13.6.0-amd64-standard.iso",
+        &policy
+    )
+    .is_ok());
+
+    // Downgrade to plain HTTP must fail with TlsInvalid.
+    assert_eq!(
+        validate_redirect_url("http://chuangtzu.ftp.acc.umu.se/debian.iso", &policy)
+            .unwrap_err()
+            .code,
+        ErrorCode::TlsInvalid
+    );
+
+    // Redirect to private/loopback IP or forbidden hostname or /latest must fail with PolicyRejected.
+    assert_eq!(
+        validate_redirect_url("https://127.0.0.1/evil.iso", &policy)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyRejected
+    );
+    assert_eq!(
+        validate_redirect_url("https://192.168.1.10/evil.iso", &policy)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyRejected
+    );
+    assert_eq!(
+        validate_redirect_url("https://mirror.example.org/latest/debian.iso", &policy)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyRejected
+    );
+}
+
+#[test]
 fn real_gpgv_verifier_accepts_pinned_mint_fixture_and_rejects_tamper_or_wrong_key() {
     let dir = unique_dir("gpgv");
     let home1 = dir.join("home1");

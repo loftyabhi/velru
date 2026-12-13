@@ -78,6 +78,7 @@ Before=display-manager.service getty@tty1.service
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/velrud --socket /run/velru/helper.sock --allow-uid 1000 --socket-gid 1000 --mode 660
+ExecStopPost=-/bin/umount /run/velru/data
 Restart=on-failure
 RestartSec=2
 
@@ -86,9 +87,35 @@ WantedBy=multi-user.target
 EOF
 ln -sf ../velrud.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/velrud.service
 
+mkdir -p config/includes.chroot/etc/X11
+cat > config/includes.chroot/etc/X11/Xwrapper.config << 'EOF'
+allowed_users=anybody
+needs_root_rights=yes
+EOF
+
+# Keep Debian Live SquashFS root layers mounted until final systemd-shutdown halt/reboot.
+for unit in run-live-rootfs-filesystem.squashfs.mount run-live-medium.mount; do
+    mkdir -p "config/includes.chroot/etc/systemd/system/${unit}.d"
+    cat > "config/includes.chroot/etc/systemd/system/${unit}.d/keep-mounted.conf" << 'EOF'
+[Unit]
+DefaultDependencies=no
+Conflicts=
+Before=
+EOF
+done
+
 cat > config/includes.chroot/etc/skel/.xinitrc << 'EOF'
 #!/bin/sh
-openbox --sm-disable &
+xset s off -dpms >/dev/null 2>&1 || true
+openbox --sm-disable >>/tmp/openbox.log 2>&1 &
+i=0
+while [ "$i" -lt 50 ]; do
+    if xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1; then
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+done
 while true; do
     /usr/local/bin/velru-ui --helper-socket /run/velru/helper.sock >>/tmp/velru-ui.log 2>&1
     sleep 1
@@ -97,8 +124,15 @@ EOF
 chmod 0755 config/includes.chroot/etc/skel/.xinitrc
 
 cat > config/includes.chroot/etc/skel/.bash_profile << 'EOF'
-if [ -z "${DISPLAY:-}" ] && [ "$(tty)" = "/dev/tty1" ]; then
-    exec startx -- -nolisten tcp
+if [ -z "${DISPLAY:-}" ] && [ "$(tty)" = "/dev/tty1" ] && [ ! -f /tmp/velru-xorg-failed ]; then
+    if ! startx -- -nolisten tcp vt1 >>/tmp/velru-startx.log 2>&1; then
+        touch /tmp/velru-xorg-failed
+        echo ""
+        echo "Velru graphical session failed to start. Recent Xorg/startx diagnostics:"
+        tail -n 30 /tmp/velru-startx.log 2>/dev/null || true
+        tail -n 30 "${HOME}/.local/share/xorg/Xorg.0.log" /var/log/Xorg.0.log 2>/dev/null || true
+        echo "Inspect /tmp/velru-startx.log or run 'sudo poweroff' / 'sudo reboot'."
+    fi
 fi
 EOF
 chmod 0644 config/includes.chroot/etc/skel/.bash_profile

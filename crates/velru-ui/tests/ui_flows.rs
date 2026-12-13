@@ -521,6 +521,13 @@ fn persisted_checkpoints_exclude_secrets_and_cannot_simulate_live_success() {
             ..job.clone()
         },
         JobRecord {
+            job_id: "job-2".into(),
+            durable_offset: 0,
+            error_code: Some(velru_core::error::ErrorCode::PolicyRejected),
+            ..job.clone()
+        },
+        JobRecord {
+            job_id: "job-3".into(),
             durable_offset: u64::MAX,
             ..job
         },
@@ -530,11 +537,20 @@ fn persisted_checkpoints_exclude_secrets_and_cannot_simulate_live_success() {
     let data = window.global::<AppData>();
     let logic = window.global::<AppLogic>();
     let jobs = data.get_saved_jobs();
-    assert_eq!(jobs.row_count(), 2);
+    assert_eq!(jobs.row_count(), 3);
     let first = jobs.row_data(0).unwrap();
-    assert!(first.contains("paused") && first.contains("20% saved"));
-    assert!(!first.contains("SECRET"));
-    assert!(jobs.row_data(1).unwrap().contains("invalid checkpoint"));
+    assert!(first.summary.contains("paused") && first.summary.contains("20% saved"));
+    assert_eq!(first.tone, "warn");
+    assert!(!first.summary.contains("SECRET") && !first.detail.contains("SECRET"));
+    let second = jobs.row_data(1).unwrap();
+    assert!(second.summary.contains("failed"));
+    assert_eq!(second.tone, "bad");
+    assert!(second.detail.contains("POLICY_REJECTED"));
+    assert!(second.can_retry);
+    let third = jobs.row_data(2).unwrap();
+    assert!(third.summary.contains("invalid checkpoint"));
+    assert_eq!(third.tone, "bad");
+    assert!(!third.can_retry);
     logic.invoke_trigger_scenario("mismatch".into());
     logic.invoke_finish_demo_verification();
     assert!(!data.get_has_job());
@@ -891,6 +907,17 @@ fn wait_for_transfer(ctrl: &AppController) {
     panic!("timed out waiting for background transfer completion");
 }
 
+fn wait_for_network(ctrl: &AppController) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if ctrl.poll_network() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for background network completion");
+}
+
 #[test]
 fn live_helper_embedded_download_resume_and_cancel_work_nonblocking() {
     init_testing();
@@ -1037,17 +1064,20 @@ fn live_helper_wifi_keyboard_and_local_iso_import_work_and_clear_secrets() {
 
     // P9-03 Wi-Fi scan, connect, secret wiping, and offline toggle.
     logic.invoke_refresh_network();
+    wait_for_network(&ctrl);
     assert_eq!(data.get_wifi_networks().row_count(), 1);
     logic.invoke_connect_wifi_ssid("LabNet".into());
     assert_eq!(data.get_active_modal().as_str(), "wifi");
     data.set_modal_input("super-secret-passphrase".into());
     logic.invoke_confirm_wifi_modal();
+    wait_for_network(&ctrl);
     assert_eq!(data.get_active_modal().as_str(), "none");
     assert!(data.get_modal_input().is_empty());
     assert!(backend.calls().iter().any(|c| c == "wifi-connect:LabNet"));
 
     // P9-02 local USB ISO import discovers USB candidate and verifies without network.
     logic.invoke_set_network("Offline".into());
+    wait_for_network(&ctrl);
     assert!(backend.calls().iter().any(|c| c == "wifi-offline"));
     logic.invoke_open_local_import_modal();
     assert_eq!(data.get_active_modal().as_str(), "local-import");

@@ -10,6 +10,8 @@ export component VelruButton inherits Rectangle {
 
     border-radius: 6px;
     min-height: 36px;
+    max-height: 44px;
+    vertical-stretch: 0;
     border-width: (primary && enabled) || pressed-state || fs.has-focus ? 2px : 1px;
     border-color: fs.has-focus ? Theme.focus
         : !enabled ? Theme.line
@@ -206,11 +208,20 @@ export component VelruTextInput inherits Rectangle {
     in property <bool> password: false;
     callback edited(string);
 
+    public function focus-input() {
+        ti.focus();
+    }
+
     height: 38px;
+    vertical-stretch: 0;
     border-radius: 6px;
     border-width: ti.has-focus ? 2px : 1px;
     border-color: ti.has-focus ? Theme.focus : Theme.line;
     background: Theme.panel;
+
+    TouchArea {
+        clicked => { ti.focus(); }
+    }
 
     HorizontalLayout {
         padding-left: 11px;

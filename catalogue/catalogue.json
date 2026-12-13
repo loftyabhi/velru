@@ -13,7 +13,7 @@
         "format": "iso",
         "mirrors": [
           "https://cdimage.debian.org/cdimage/archive/13.6.0-live/amd64/iso-hybrid/debian-live-13.6.0-amd64-standard.iso",
-          "https://cdimage.debian.org/debian-cd/13.6.0-live/amd64/iso-hybrid/debian-live-13.6.0-amd64-standard.iso"
+          "https://chuangtzu.ftp.acc.umu.se/cdimage/archive/13.6.0-live/amd64/iso-hybrid/debian-live-13.6.0-amd64-standard.iso"
         ],
         "sha256": "00aaed9a8c77c42a6469a1a11f33765ebe3066b0331dcea6895d41d5fc591344",
         "size_bytes": 2018148352

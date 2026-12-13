@@ -188,7 +188,8 @@ pub trait DurableUsbStore {
     ) -> Result<Box<dyn DownloadSink>, VelruError>;
 }
 
-/// Normal OS/firmware reboot port (`P4-02`, §9.2). Never writes EFI BootOrder variables.
+/// Normal OS/firmware reboot and poweroff port (`P4-02`, §9.2). Never writes EFI BootOrder variables.
 pub trait RebootPort {
     fn trigger_reboot(&self) -> Result<(), VelruError>;
+    fn trigger_poweroff(&self) -> Result<(), VelruError>;
 }

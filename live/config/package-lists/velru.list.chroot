@@ -22,3 +22,7 @@ dmsetup
 exfatprogs
 mokutil
 gpgv
+firmware-amd-graphics
+firmware-mediatek
+firmware-misc-nonfree
+live-tools

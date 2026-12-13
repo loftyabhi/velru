@@ -1,3 +1,4 @@
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { AppData, AppLogic } from "../state.slint";
 import { VelruButton, PanelCard, VelruTextInput } from "../components/common.slint";
@@ -10,7 +11,8 @@ export component ModalOverlay inherits Rectangle {
         clicked => { AppLogic.close-modal(); }
     }
 
-    FocusScope {
+    modal-fs := FocusScope {
+        init => { self.focus(); }
         key-pressed(e) => {
             if (e.text == "\u{001b}") {
                 AppLogic.close-modal();
@@ -22,15 +24,18 @@ export component ModalOverlay inherits Rectangle {
 
     PanelCard {
         width: Math.min(540px, parent.width - 32px);
+        height: Math.min(dialog-content.preferred-height, parent.height - 32px);
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
+        clip: true;
 
         // Absorb clicks on the card itself
         TouchArea {}
 
-        VerticalLayout {
+        dialog-content := VerticalLayout {
             padding: 22px;
             spacing: 14px;
+            alignment: start;
 
             Text {
                 text: AppData.modal-title;
@@ -41,18 +46,21 @@ export component ModalOverlay inherits Rectangle {
             }
 
             if AppData.active-modal == "report": Rectangle {
+                height: Math.min(340px, root.height - 200px);
                 border-radius: 6px;
                 border-width: 1px;
                 border-color: Theme.line;
                 background: Theme.console-bg;
-                VerticalLayout {
-                    padding: 12px;
-                    Text {
-                        text: AppData.modal-body;
-                        font-family: "monospace";
-                        font-size: 12px;
-                        color: Theme.console-ink;
-                        wrap: word-wrap;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 12px;
+                        Text {
+                            text: AppData.modal-body;
+                            font-family: "monospace";
+                            font-size: 12px;
+                            color: Theme.console-ink;
+                            wrap: word-wrap;
+                        }
                     }
                 }
             }
@@ -108,6 +116,7 @@ export component ModalOverlay inherits Rectangle {
 
             HorizontalLayout {
                 alignment: end;
+                vertical-stretch: 0;
                 spacing: 9px;
 
                 if AppData.active-modal == "wifi": HorizontalLayout {
@@ -137,6 +146,16 @@ export component ModalOverlay inherits Rectangle {
                     spacing: 9px;
                     VelruButton { label: AppData.localized("Cancel", "Abbrechen", "Annuler", "रद्द करें"); clicked => { AppLogic.close-modal(); } }
                     VelruButton { label: "Confirm hand-off"; primary: true; clicked => { AppLogic.confirm-restart(); } }
+                }
+
+                if AppData.active-modal == "power": HorizontalLayout {
+                    spacing: 9px;
+                    VelruButton { label: AppData.localized("Cancel", "Abbrechen", "Annuler", "रद्द करें"); clicked => { AppLogic.close-modal(); } }
+                    VelruButton {
+                        label: AppData.modal-item-id == "reboot" ? "Restart" : "Power off";
+                        primary: true;
+                        clicked => { AppLogic.confirm-power(); }
+                    }
                 }
 
                 if AppData.active-modal == "local-import": HorizontalLayout {

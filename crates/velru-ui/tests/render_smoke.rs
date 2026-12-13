@@ -250,6 +250,24 @@ fn software_renderer_light_dark_1024x768_and_1366x768() {
         }
     }
 
+    // Verify cancel-job modal stays compact vertically (does not stretch to top/bottom margins).
+    logic.invoke_navigate("library".into());
+    logic.invoke_open_cancel_modal();
+    sw_window.set_size(PhysicalSize::new(1024, 768));
+    slint::platform::update_timers_and_animations();
+    let mut modal_buf = vec![PremultipliedRgbaColor::default(); 1024 * 768];
+    sw_window.draw_if_needed(|renderer| {
+        renderer.render(&mut modal_buf, 1024);
+    });
+    let top_center = modal_buf[4 * 1024 + 512];
+    let center_px = modal_buf[384 * 1024 + 512];
+    assert!(
+        (top_center.red, top_center.green, top_center.blue)
+            != (center_px.red, center_px.green, center_px.blue),
+        "modal card should remain compact vertically rather than stretching into top backdrop margin"
+    );
+    logic.invoke_close_modal();
+
     // Also render Diagnostics & Library & Setup for optional screenshot inspection
     if let Some(ref d) = out_dir {
         if theme.get_dark() {

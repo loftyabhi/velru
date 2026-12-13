@@ -35,7 +35,7 @@ pub fn embedded_fixture_catalogue() -> Vec<ReleaseEntry> {
                 ),
                 mirrors: vec![
                     "https://cdimage.debian.org/cdimage/archive/13.6.0-live/amd64/iso-hybrid/debian-live-13.6.0-amd64-standard.iso".to_string(),
-                    "https://cdimage.debian.org/debian-cd/13.6.0-live/amd64/iso-hybrid/debian-live-13.6.0-amd64-standard.iso".to_string(),
+                    "https://chuangtzu.ftp.acc.umu.se/cdimage/archive/13.6.0-live/amd64/iso-hybrid/debian-live-13.6.0-amd64-standard.iso".to_string(),
                 ],
             },
             publisher_verification: PublisherVerificationSpec {
