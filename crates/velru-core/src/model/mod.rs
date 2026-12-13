@@ -10,8 +10,8 @@ pub use recovery::{
 };
 pub use system::{
     Architecture, BlockDeviceSnapshot, BootMode, FirmwareMode, Inventory, LiveMediaBacking,
-    MdArraySnapshot, MemoryInfo, MountEntry, SecureBootState, SwapEntry, TransportKind,
-    REPORT_SCHEMA_VERSION,
+    MdArraySnapshot, MemoryInfo, MountEntry, NetworkConnectionKind, NetworkStatusSummary,
+    SecureBootState, SwapEntry, TransportKind, WifiAccessPoint, REPORT_SCHEMA_VERSION,
 };
 pub use usb::{
     DevNo, RawMountObservation, UsbIdentity, UsbIdentityMarker, VerifiedMount, VerifiedUsbSession,

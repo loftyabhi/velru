@@ -14,6 +14,7 @@ const MAX_REL_PATH_LEN: usize = 200;
 const ALLOWED_TOP_DIRS: &[&str] = &[
     "bootable",
     "downloads",
+    "imports",
     "state",
     "catalogue",
     "logs",
@@ -44,6 +45,20 @@ pub fn validate_managed_rel_path(rel: &str) -> Result<String, VelruError> {
 /// allowing baseline `/bootable/velru-launcher.iso` reads while still forbidding writes outside `bootable/images/`.
 pub fn validate_readable_managed_rel_path(rel: &str) -> Result<String, VelruError> {
     validate_managed_rel_path_inner(rel, false)
+}
+
+/// Validate a user-staged local USB ISO path strictly under `imports/` or `downloads/` (`P9-02`).
+pub fn validate_local_import_rel_path(rel: &str) -> Result<String, VelruError> {
+    let clean = validate_managed_rel_path(rel)?;
+    if !(clean.starts_with("imports/") || clean.starts_with("downloads/"))
+        || !clean.to_ascii_lowercase().ends_with(".iso")
+    {
+        return Err(VelruError::new(
+            ErrorCode::InvalidManagedPath,
+            "Local ISO import path must end with `.iso` inside `imports/` or `downloads/`",
+        ));
+    }
+    Ok(clean)
 }
 
 fn validate_managed_rel_path_inner(rel: &str, writable: bool) -> Result<String, VelruError> {

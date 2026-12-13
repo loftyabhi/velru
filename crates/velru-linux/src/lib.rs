@@ -10,7 +10,9 @@ pub mod fs_stat;
 pub mod gpgv;
 pub mod http;
 pub mod ipc;
+pub mod locale;
 pub mod mount;
+pub mod network;
 pub mod peer_cred;
 pub mod reboot;
 pub mod recovery;
@@ -21,9 +23,11 @@ pub use gpgv::LinuxGpgvVerifier;
 pub use http::LinuxHttpAdapter;
 pub use ipc::{
     is_helper_socket_ready, HelperServerConfig, LinuxHelperClient, LinuxHelperServer,
-    DEFAULT_HELPER_SOCKET,
+    TransferRuntimeControls, DEFAULT_HELPER_SOCKET,
 };
+pub use locale::{apply_live_keyboard_layout, locale_for_language_label, xkb_layout_for_label};
 pub use mount::{safe_open_read_path, safe_open_target_path, LinuxMountAdapter};
+pub use network::{parse_nmcli_device_status, parse_nmcli_wifi_list, LinuxNetworkAdapter};
 pub use peer_cred::{current_effective_uid, peer_credentials, PeerCredentials};
 pub use reboot::LinuxRebootAdapter;
 pub use recovery::LinuxRecoveryScanner;

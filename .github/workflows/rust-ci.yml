@@ -2,13 +2,19 @@ name: Rust CI
 
 on:
   push:
-    branches: ['main', 'p2/**', 'p3/**', 'p4/**', 'p5/**', 'p6/**', 'p7/**', 'p8/**']
+    branches: ['main', 'p2/**', 'p3/**', 'p4/**', 'p5/**', 'p6/**', 'p7/**', 'p8/**', 'p9/**', 'p10/**', 'p11/**', 'p13/**']
     paths:
       - Cargo.toml
       - Cargo.lock
+      - LICENSE
       - rust-toolchain.toml
       - catalogue/**
       - crates/**
+      - site/**
+      - telemetry/**
+      - tools/p8/**
+      - tools/p11/**
+      - tools/p12/**
       - .github/workflows/rust-ci.yml
   pull_request:
     paths:
@@ -40,8 +46,17 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Unit and adapter tests
         run: cargo test --workspace --locked
+      - name: P11 offline key ceremony self-test
+        run: bash tools/p11/ceremony-selftest.sh
       - name: License and SBOM compliance check
-        run: python3 tools/p8/audit-and-sbom.py --sbom-out /tmp/velru-sbom.cdx.json
+        run: |
+          test -f LICENSE
+          python3 tools/p8/audit-and-sbom.py --sbom-out /tmp/velru-sbom.cdx.json
+      - name: P12 telemetry worker and static site tests
+        run: |
+          node --test telemetry/worker.test.mjs
+          python3 tools/p12/test_build.py
+          python3 tools/p12/check_site.py
       - name: CLI smoke check (fail-closed outside live ISO)
         run: |
           cargo build --workspace --locked

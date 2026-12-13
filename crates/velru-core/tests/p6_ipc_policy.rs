@@ -730,4 +730,59 @@ fn p6_02_ipc_transfer_import_and_cancel_redact_secrets_and_enforce_ports() {
         .lock()
         .unwrap()
         .contains_key("downloads/job-cancel-1.part"));
+
+    // Local USB ISO import: rejects path traversal or bootable/ overwrite, lists candidates,
+    // and publishes verified local ISO under bootable/images/ cleanly.
+    store.0.lock().unwrap().insert(
+        "imports/local-test.iso".into(),
+        b"velru-local-iso-content".to_vec(),
+    );
+    assert_eq!(
+        decode_helper_request(
+            br#"{"schema_version":1,"request":{"op":"import_local_iso","managed_rel_path":"bootable/velru-launcher.iso","acknowledge_unverified":true}}"#
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidManagedPath
+    );
+    let list_resp = dispatch_helper_request(
+        &HelperRequestEnvelope {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            request: HelperRequest::ListLocalIsos,
+        },
+        &probe,
+        &mounter,
+        &scanner,
+        &store,
+        &rebooter,
+    );
+    match list_resp {
+        HelperResponseEnvelope::Ok {
+            payload: HelperPayload::LocalIsos(isos),
+            ..
+        } => assert_eq!(isos, vec!["imports/local-test.iso".to_string()]),
+        other => panic!("unexpected list_local_isos response: {other:?}"),
+    }
+    let local_resp = dispatch_helper_request(
+        &HelperRequestEnvelope {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            request: HelperRequest::ImportLocalIso {
+                managed_rel_path: "imports/local-test.iso".into(),
+                expected_sha256: None,
+                acknowledge_unverified: true,
+            },
+        },
+        &probe,
+        &mounter,
+        &scanner,
+        &store,
+        &rebooter,
+    );
+    match local_resp {
+        HelperResponseEnvelope::Ok {
+            payload: HelperPayload::TransferResult { receipt, .. },
+            ..
+        } => assert_eq!(receipt.trust_tier, TrustTier::Unverified),
+        other => panic!("unexpected import_local_iso response: {other:?}"),
+    }
 }

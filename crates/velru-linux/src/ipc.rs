@@ -7,7 +7,8 @@ use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use velru_core::error::{ErrorCode, VelruError};
@@ -33,6 +34,13 @@ pub struct HelperServerConfig {
     pub socket_mode: u32,
     pub io_timeout: Duration,
     pub max_requests: Option<u64>,
+}
+
+/// Shared cooperative pause & progress controls between `LinuxHelperServer` and `LinuxDurableStore`.
+#[derive(Debug, Clone, Default)]
+pub struct TransferRuntimeControls {
+    pub cancel_flag: Arc<AtomicBool>,
+    pub progress_bytes: Arc<AtomicU64>,
 }
 
 impl Default for HelperServerConfig {
@@ -124,94 +132,156 @@ impl LinuxHelperServer {
         Ok(listener)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn serve_listener(
         listener: UnixListener,
         config: &HelperServerConfig,
-        probe: &dyn DeviceProbe,
-        mounter: &dyn UsbMountPort,
-        scanner: &dyn RecoveryStore,
-        store: &dyn DurableUsbStore,
-        rebooter: &dyn RebootPort,
+        probe: &(dyn DeviceProbe + Sync),
+        mounter: &(dyn UsbMountPort + Sync),
+        scanner: &(dyn RecoveryStore + Sync),
+        store: &(dyn DurableUsbStore + Sync),
+        rebooter: &(dyn RebootPort + Sync),
+    ) -> Result<(), VelruError> {
+        Self::serve_listener_with_controls(
+            listener,
+            config,
+            probe,
+            mounter,
+            scanner,
+            store,
+            rebooter,
+            &TransferRuntimeControls::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn serve_listener_with_controls(
+        listener: UnixListener,
+        config: &HelperServerConfig,
+        probe: &(dyn DeviceProbe + Sync),
+        mounter: &(dyn UsbMountPort + Sync),
+        scanner: &(dyn RecoveryStore + Sync),
+        store: &(dyn DurableUsbStore + Sync),
+        rebooter: &(dyn RebootPort + Sync),
+        controls: &TransferRuntimeControls,
     ) -> Result<(), VelruError> {
         let single_flight = Mutex::new(());
         let mut handled: u64 = 0;
 
-        for conn in listener.incoming() {
-            let mut stream = match conn {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("velrud: accept error: {e}");
-                    continue;
-                }
-            };
-
-            let _ = stream.set_read_timeout(Some(config.io_timeout));
-            let _ = stream.set_write_timeout(Some(config.io_timeout));
-
-            let cred = match peer_credentials(&stream) {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = write_framed_json(
-                        &mut stream,
-                        &HelperResponseEnvelope::Err {
-                            schema_version: HELPER_IPC_SCHEMA_VERSION,
-                            error: err,
-                        },
-                    );
-                    continue;
-                }
-            };
-
-            if cred.uid != 0 && !config.allowed_uids.contains(&cred.uid) {
-                let err = VelruError::new(
-                    ErrorCode::PolicyRejected,
-                    format!("Peer uid {} is not authorized for velrud helper", cred.uid),
-                );
-                let _ = write_framed_json(
-                    &mut stream,
-                    &HelperResponseEnvelope::Err {
-                        schema_version: HELPER_IPC_SCHEMA_VERSION,
-                        error: err,
-                    },
-                );
-                handled = handled.saturating_add(1);
-                if config.max_requests.is_some_and(|m| handled >= m) {
-                    break;
-                }
-                continue;
-            }
-
-            let response =
-                match read_framed_bytes(&mut stream).and_then(|raw| decode_helper_request(&raw)) {
-                    Ok(env) => {
-                        let _guard = single_flight.lock().map_err(|_| {
-                            VelruError::new(ErrorCode::Io, "Helper serialization lock poisoned")
-                        })?;
-                        let http = LinuxHttpAdapter::default();
-                        let verifier = LinuxGpgvVerifier;
-                        dispatch_helper_request_with_ports(
-                            &env,
-                            probe,
-                            mounter,
-                            scanner,
-                            store,
-                            rebooter,
-                            Some(&http),
-                            Some(&verifier),
-                        )
+        std::thread::scope(|scope| {
+            for conn in listener.incoming() {
+                let mut stream = match conn {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("velrud: accept error: {e}");
+                        continue;
                     }
-                    Err(error) => HelperResponseEnvelope::Err {
-                        schema_version: HELPER_IPC_SCHEMA_VERSION,
-                        error,
-                    },
                 };
 
-            let _ = write_framed_json(&mut stream, &response);
-            handled = handled.saturating_add(1);
-            if config.max_requests.is_some_and(|m| handled >= m) {
-                break;
+                handled = handled.saturating_add(1);
+                let is_last = config.max_requests.is_some_and(|m| handled >= m);
+
+                let single_flight_ref = &single_flight;
+                scope.spawn(move || {
+                    let _ = stream.set_read_timeout(Some(config.io_timeout));
+                    let _ = stream.set_write_timeout(Some(config.io_timeout));
+
+                    let cred = match peer_credentials(&stream) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = write_framed_json(
+                                &mut stream,
+                                &HelperResponseEnvelope::Err {
+                                    schema_version: HELPER_IPC_SCHEMA_VERSION,
+                                    error: err,
+                                },
+                            );
+                            return;
+                        }
+                    };
+
+                    if cred.uid != 0 && !config.allowed_uids.contains(&cred.uid) {
+                        let err = VelruError::new(
+                            ErrorCode::PolicyRejected,
+                            format!("Peer uid {} is not authorized for velrud helper", cred.uid),
+                        );
+                        let _ = write_framed_json(
+                            &mut stream,
+                            &HelperResponseEnvelope::Err {
+                                schema_version: HELPER_IPC_SCHEMA_VERSION,
+                                error: err,
+                            },
+                        );
+                        return;
+                    }
+
+                    let response = match read_framed_bytes(&mut stream)
+                        .and_then(|raw| decode_helper_request(&raw))
+                    {
+                        Ok(env) => match &env.request {
+                            HelperRequest::TransferProgress => HelperResponseEnvelope::Ok {
+                                schema_version: HELPER_IPC_SCHEMA_VERSION,
+                                payload: HelperPayload::Progress {
+                                    written_bytes: controls.progress_bytes.load(Ordering::Relaxed),
+                                },
+                            },
+                            HelperRequest::PauseActiveTransfer => {
+                                controls.cancel_flag.store(true, Ordering::SeqCst);
+                                HelperResponseEnvelope::Ok {
+                                    schema_version: HELPER_IPC_SCHEMA_VERSION,
+                                    payload: HelperPayload::Ack,
+                                }
+                            }
+                            _ => {
+                                let Ok(_guard) = single_flight_ref.lock() else {
+                                    let _ = write_framed_json(
+                                        &mut stream,
+                                        &HelperResponseEnvelope::Err {
+                                            schema_version: HELPER_IPC_SCHEMA_VERSION,
+                                            error: VelruError::new(
+                                                ErrorCode::Io,
+                                                "Helper serialization lock poisoned",
+                                            ),
+                                        },
+                                    );
+                                    return;
+                                };
+                                if matches!(
+                                    env.request,
+                                    HelperRequest::TransferEmbeddedRelease { .. }
+                                        | HelperRequest::ImportCustomUrl { .. }
+                                ) {
+                                    controls.cancel_flag.store(false, Ordering::SeqCst);
+                                    controls.progress_bytes.store(0, Ordering::Relaxed);
+                                }
+                                let http = LinuxHttpAdapter::default();
+                                let verifier = LinuxGpgvVerifier;
+                                dispatch_helper_request_with_ports(
+                                    &env,
+                                    probe,
+                                    mounter,
+                                    scanner,
+                                    store,
+                                    rebooter,
+                                    Some(&http),
+                                    Some(&verifier),
+                                )
+                            }
+                        },
+                        Err(error) => HelperResponseEnvelope::Err {
+                            schema_version: HELPER_IPC_SCHEMA_VERSION,
+                            error,
+                        },
+                    };
+
+                    let _ = write_framed_json(&mut stream, &response);
+                });
+
+                if is_last {
+                    break;
+                }
             }
-        }
+        });
         Ok(())
     }
 }

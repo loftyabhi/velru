@@ -65,16 +65,43 @@ export component ModalOverlay inherits Rectangle {
             }
 
             if AppData.active-modal == "wifi": VerticalLayout {
-                spacing: 5px;
+                spacing: 8px;
+                if AppData.live-helper: VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "Network SSID";
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: Theme.muted;
+                    }
+                    VelruTextInput {
+                        placeholder-text: "Wi-Fi SSID";
+                        text <=> AppData.selected-wifi-ssid;
+                    }
+                }
                 Text {
-                    text: "Sample passphrase";
+                    text: AppData.live-helper ? "Passphrase (never stored on USB)" : "Sample passphrase";
                     font-size: 12px;
                     font-weight: 700;
                     color: Theme.muted;
                 }
                 VelruTextInput {
                     password: true;
-                    placeholder-text: "Preview passphrase (not saved)";
+                    placeholder-text: AppData.live-helper ? "Enter Wi-Fi passphrase (optional if open)" : "Preview passphrase (not saved)";
+                    text <=> AppData.modal-input;
+                }
+            }
+
+            if AppData.active-modal == "local-import" && AppData.live-helper: VerticalLayout {
+                spacing: 5px;
+                Text {
+                    text: "USB managed ISO path (`imports/...` or `downloads/...`)";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: Theme.muted;
+                }
+                VelruTextInput {
+                    placeholder-text: "e.g. imports/custom.iso";
                     text <=> AppData.modal-input;
                 }
             }
@@ -86,7 +113,11 @@ export component ModalOverlay inherits Rectangle {
                 if AppData.active-modal == "wifi": HorizontalLayout {
                     spacing: 9px;
                     VelruButton { label: "Cancel"; clicked => { AppLogic.close-modal(); } }
-                    VelruButton { label: "Connect (preview)"; primary: true; clicked => { AppLogic.confirm-wifi-modal(); } }
+                    VelruButton {
+                        label: AppData.live-helper ? "Connect" : "Connect (preview)";
+                        primary: true;
+                        clicked => { AppLogic.confirm-wifi-modal(); }
+                    }
                 }
 
                 if AppData.active-modal == "cancel-job": HorizontalLayout {

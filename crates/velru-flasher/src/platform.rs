@@ -3,7 +3,10 @@ use std::process::Command;
 
 use velru_core::error::{ErrorCode, VelruError};
 
-use crate::engine::{filter_safe_usb_targets, UsbDrive};
+use crate::engine::{
+    filter_safe_usb_targets, is_safe_usb_target, validate_ventoy_and_iso_artifacts,
+    verify_stable_target, UsbDrive,
+};
 
 /// Enumerate safe removable USB target drives >= 4 GiB without listing internal disks.
 pub fn discover_usb_drives() -> Result<Vec<UsbDrive>, VelruError> {
@@ -12,7 +15,7 @@ pub fn discover_usb_drives() -> Result<Vec<UsbDrive>, VelruError> {
 }
 
 #[cfg(target_os = "linux")]
-fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
+pub fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
     let output = Command::new("lsblk")
         .args([
             "-J",
@@ -117,7 +120,7 @@ fn collect_lsblk_mounts(node: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 #[cfg(target_os = "windows")]
-fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
+pub fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
     let ps = "Get-Disk | Where-Object { $_.BusType -eq 'USB' } | Select-Object Number,FriendlyName,Manufacturer,Size,BusType,IsSystem,IsBoot | ConvertTo-Json";
     let output = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", ps])
@@ -180,47 +183,50 @@ fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
+pub fn discover_raw_drives() -> Result<Vec<UsbDrive>, VelruError> {
     Ok(Vec::new())
 }
 
-/// Provisions a confirmed target USB disk using pinned Ventoy and verified launcher ISO.
+/// Provisions a confirmed target USB disk after re-verifying target stability and artifact digests (`P10-01`).
 pub fn execute_usb_provision(
     drive: &UsbDrive,
     ventoy_archive: &Path,
+    expected_ventoy_sha: &str,
     iso_path: &Path,
     expected_iso_sha: &str,
 ) -> Result<(), VelruError> {
-    crate::engine::is_safe_usb_target(drive)?;
-    let _ = crate::engine::verify_file_sha256(iso_path, expected_iso_sha)?;
+    is_safe_usb_target(drive)?;
+    validate_ventoy_and_iso_artifacts(
+        ventoy_archive,
+        expected_ventoy_sha,
+        iso_path,
+        expected_iso_sha,
+    )?;
+    let live = discover_raw_drives()?;
+    let verified_drive = verify_stable_target(drive, &live)?;
 
     #[cfg(target_os = "linux")]
     {
-        if !ventoy_archive.exists() {
-            return Err(VelruError::new(
-                ErrorCode::Io,
-                "Ventoy archive missing for provisioning",
-            ));
-        }
-        // Full privileged provisioning delegates to elevated Ventoy2Disk.sh -I -g -s
+        // Re-verify Ventoy archive digest inside the privileged pkexec script before unpacking/formatting.
         let status = Command::new("pkexec")
             .args([
                 "bash",
                 "-c",
-                "set -euo pipefail; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; tar -xzf \"$1\" -C \"$tmp\"; vdir=$(find \"$tmp\" -maxdepth 1 -type d -name 'ventoy-*' | head -n1); \"$vdir/Ventoy2Disk.sh\" -I -g -s \"$2\"",
+                "set -euo pipefail; printf '%s  %s\\n' \"$3\" \"$1\" | sha256sum -c - >/dev/null; [ -b \"$2\" ]; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; tar -xzf \"$1\" -C \"$tmp\"; vdir=$(find \"$tmp\" -maxdepth 1 -type d -name 'ventoy-*' | head -n1); [ -n \"$vdir\" ]; \"$vdir/Ventoy2Disk.sh\" -I -g -s \"$2\"",
                 "_",
                 &ventoy_archive.to_string_lossy(),
-                &drive.device_path,
+                &verified_drive.device_path,
+                expected_ventoy_sha,
             ])
             .status()
             .map_err(|e| VelruError::new(ErrorCode::CommandFailed, format!("pkexec launch failed: {e}")))?;
         if !status.success() {
             return Err(VelruError::new(
                 ErrorCode::CommandFailed,
-                "Privileged Ventoy USB installation cancelled or failed",
+                "Privileged Ventoy USB installation cancelled or failed verification",
             ));
         }
-        let part1 = format!("{}1", drive.device_path);
+        let part1 = format!("{}1", verified_drive.device_path);
         let mnt_out = Command::new("udisksctl")
             .args(["mount", "-b", &part1])
             .output()
@@ -230,6 +236,12 @@ pub fn execute_usb_provision(
                     format!("udisksctl mount failed: {e}"),
                 )
             })?;
+        if !mnt_out.status.success() {
+            return Err(VelruError::new(
+                ErrorCode::MountMismatch,
+                "Failed mounting newly created Ventoy data partition",
+            ));
+        }
         let stdout = String::from_utf8_lossy(&mnt_out.stdout);
         let mount_path = stdout
             .split(" at ")
@@ -242,36 +254,46 @@ pub fn execute_usb_provision(
                     "Could not resolve mounted USB data partition path",
                 )
             })?;
-        crate::engine::write_managed_usb_payload(
+        let write_res = crate::engine::write_managed_usb_payload(
             Path::new(mount_path),
             iso_path,
             expected_iso_sha,
             crate::engine::EMBEDDED_VENTOY_JSON,
             "velru-oneclick-usb-v1",
             None,
-        )?;
-        let _ = Command::new("udisksctl")
+        );
+        let umount = Command::new("udisksctl")
             .args(["unmount", "-b", &part1])
-            .status();
+            .status()
+            .map_err(|e| {
+                VelruError::new(
+                    ErrorCode::CommandFailed,
+                    format!("udisksctl unmount failed: {e}"),
+                )
+            })?;
+        write_res?;
+        if !umount.success() {
+            return Err(VelruError::new(
+                ErrorCode::Io,
+                "USB partition remained busy during post-write unmount; do not remove until flushed",
+            ));
+        }
         Ok(())
     }
 
     #[cfg(target_os = "windows")]
     {
-        if !ventoy_archive.exists() {
-            return Err(VelruError::new(
-                ErrorCode::Io,
-                "Ventoy Windows archive missing for provisioning",
-            ));
-        }
-        let disk_num: u64 = drive
+        let disk_num: u64 = verified_drive
             .kname
             .strip_prefix("PhysicalDrive")
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| {
                 VelruError::new(
                     ErrorCode::InvalidManagedPath,
-                    format!("Invalid Windows physical drive identifier {}", drive.kname),
+                    format!(
+                        "Invalid Windows physical drive identifier {}",
+                        verified_drive.kname
+                    ),
                 )
             })?;
 
@@ -375,7 +397,7 @@ pub fn execute_usb_provision(
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = (ventoy_archive, iso_path, expected_iso_sha);
+        let _ = verified_drive;
         Err(VelruError::new(
             ErrorCode::PolicyRejected,
             "USB provisioning on this OS is not supported yet",

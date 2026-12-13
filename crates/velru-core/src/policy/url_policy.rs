@@ -194,6 +194,18 @@ pub fn validate_resolved_ips(ips: &[IpAddr], policy: &UrlPolicy) -> Result<(), V
     Ok(())
 }
 
+/// Validate a Wi-Fi SSID before invoking NetworkManager (`P9-03`).
+pub fn validate_wifi_ssid(raw: &str) -> Result<String, VelruError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Wi-Fi SSID must be 1..=32 bytes without control characters",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Strip credentials, query strings, and fragments before writing a URL to state or logs (`S-11`).
 pub fn redact_url_for_log(raw: &str) -> String {
     let Ok(mut u) = Url::parse(raw) else {

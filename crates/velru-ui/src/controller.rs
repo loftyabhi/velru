@@ -10,14 +10,16 @@ use velru_core::catalogue::{
     CatalogueFreshness, CompatibilityAssessment, CompatibilitySupport, ReleaseEntry,
 };
 use velru_core::download::{JobRecord, JobState};
-use velru_core::error::VelruError;
-use velru_core::model::{BootMode, FirmwareMode, SecureBootState};
+use velru_core::error::{ErrorCode, VelruError};
+use velru_core::model::{
+    BootMode, FirmwareMode, NetworkConnectionKind, SecureBootState, WifiAccessPoint,
+};
 use velru_core::policy::{validate_url, UrlPolicy};
 use velru_core::verification::{is_valid_sha256_hex, ImageReceipt, TrustTier};
 
 use crate::backend::{SystemSnapshot, VelruBackend};
 use crate::reports::Reports;
-use crate::{AppData, AppLogic, AppWindow, LibraryItem, OsCardItem};
+use crate::{AppData, AppLogic, AppWindow, LibraryItem, OsCardItem, WifiItem};
 
 #[derive(Debug, Clone, Copy)]
 enum DemoJobState {
@@ -75,6 +77,11 @@ enum LiveTransferTask {
         expected_sha256: Option<String>,
         acknowledge: bool,
     },
+    LocalIso {
+        managed_rel_path: String,
+        expected_sha256: Option<String>,
+        acknowledge: bool,
+    },
 }
 
 struct LiveTransferOutcome {
@@ -90,6 +97,9 @@ struct ControllerState {
     setup_step: i32,
     mode: String,
     network: String,
+    active_wifi_ssid: Option<String>,
+    selected_wifi_ssid: String,
+    wifi_networks: Vec<WifiAccessPoint>,
     language: String,
     keyboard: String,
     search: String,
@@ -104,6 +114,8 @@ struct ControllerState {
     job: Option<ActiveJob>,
     active_job_id: Option<String>,
     transfer_rx: Option<mpsc::Receiver<LiveTransferOutcome>>,
+    transfer_expected_bytes: Option<u64>,
+    progress_poll_ticks: u8,
     poll_timer: Timer,
     demo_library: Vec<SavedLibraryEntry>,
     selected_verify_id: Option<String>,
@@ -120,6 +132,20 @@ impl AppController {
     pub fn attach(window: &AppWindow, backend: Arc<dyn VelruBackend>) -> Result<Self, VelruError> {
         let snapshot = backend.snapshot()?;
         let default_selected = pick_default_selected(&snapshot.catalogue, "Smart");
+        let (initial_net, active_wifi_ssid, wifi_networks) = if let Some(net) = &snapshot.network {
+            let kind_str = match net.kind {
+                NetworkConnectionKind::Ethernet => "Ethernet",
+                NetworkConnectionKind::Wifi => "Wi-Fi",
+                NetworkConnectionKind::Offline => "Offline",
+            };
+            (
+                kind_str.to_string(),
+                net.active_wifi_ssid.clone(),
+                net.wifi_networks.clone(),
+            )
+        } else {
+            ("Ethernet".to_string(), None, Vec::new())
+        };
 
         let state = Rc::new(RefCell::new(ControllerState {
             reports: Reports::new(),
@@ -128,7 +154,10 @@ impl AppController {
             page: "setup".to_string(),
             setup_step: 0,
             mode: "Smart".to_string(),
-            network: "Ethernet".to_string(),
+            network: initial_net,
+            active_wifi_ssid,
+            selected_wifi_ssid: String::new(),
+            wifi_networks,
             language: "English".to_string(),
             keyboard: "English (US)".to_string(),
             search: String::new(),
@@ -143,6 +172,8 @@ impl AppController {
             job: None,
             active_job_id: None,
             transfer_rx: None,
+            transfer_expected_bytes: None,
+            progress_poll_ticks: 0,
             poll_timer: Timer::default(),
             demo_library: Vec::new(),
             selected_verify_id: None,
@@ -303,15 +334,40 @@ impl AppController {
 
         {
             let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
             logic.on_select_language(move |lang| {
-                st.borrow_mut().language = lang.to_string();
+                let mut s = st.borrow_mut();
+                s.language = lang.to_string();
+                if s.snapshot.helper_connected {
+                    if let Ok(code) = velru_linux::locale_for_language_label(&s.language) {
+                        s.toast = format!("Language preference recorded ({code}).");
+                    }
+                    if let Some(ui) = weak.upgrade() {
+                        sync_window(&ui, &s);
+                    }
+                }
             });
         }
 
         {
             let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
             logic.on_select_keyboard(move |kb| {
-                st.borrow_mut().keyboard = kb.to_string();
+                let mut s = st.borrow_mut();
+                s.keyboard = kb.to_string();
+                if s.snapshot.helper_connected {
+                    match s.backend.apply_keyboard_layout(&s.keyboard) {
+                        Ok(code) => {
+                            s.toast = format!("Applied keyboard layout ({code}).");
+                        }
+                        Err(err) => {
+                            s.toast = err.message;
+                        }
+                    }
+                    if let Some(ui) = weak.upgrade() {
+                        sync_window(&ui, &s);
+                    }
+                }
             });
         }
 
@@ -341,6 +397,10 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_set_network(move |net| {
                 let mut s = st.borrow_mut();
+                if is_live_helper_session(&s) && net == "Offline" {
+                    let _ = s.backend.disconnect_wifi_or_offline();
+                    s.active_wifi_ssid = None;
+                }
                 s.network = net.to_string();
                 s.toast.clear();
                 if let Some(ui) = weak.upgrade() {
@@ -398,7 +458,22 @@ impl AppController {
             logic.on_toggle_pause(move || {
                 let mut s = st.borrow_mut();
                 if s.snapshot.helper_connected {
-                    s.toast = "Live transfers run to completion in the helper.".to_string();
+                    if s.transfer_rx.is_some() {
+                        match s.backend.pause_active_transfer() {
+                            Ok(()) => {
+                                s.toast = "Pausing transfer at clean USB boundary...".to_string();
+                            }
+                            Err(err) => {
+                                s.toast = format!("Pause failed: {}", err.message);
+                            }
+                        }
+                    } else if s
+                        .job
+                        .as_ref()
+                        .is_some_and(|j| !j.is_demo && matches!(j.state, DemoJobState::Paused))
+                    {
+                        start_live_selected_download(&st, &weak, &mut s);
+                    }
                 } else if let Some(job) = s.job.as_mut() {
                     job.state = match job.state {
                         DemoJobState::Paused => DemoJobState::Downloading,
@@ -464,11 +539,14 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_keep_partial(move || {
                 let mut s = st.borrow_mut();
-                if !s.snapshot.helper_connected {
-                    if let Some(job) = s.job.as_mut() {
-                        if job.is_demo {
-                            job.state = DemoJobState::Paused;
-                        }
+                if s.snapshot.helper_connected {
+                    if s.transfer_rx.is_some() {
+                        let _ = s.backend.pause_active_transfer();
+                        s.toast = "Pausing transfer and keeping partial USB file...".to_string();
+                    }
+                } else if let Some(job) = s.job.as_mut() {
+                    if job.is_demo {
+                        job.state = DemoJobState::Paused;
                     }
                 }
                 if let Some(ui) = weak.upgrade() {
@@ -678,15 +756,69 @@ impl AppController {
         }
 
         {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_refresh_network(move || {
+                let mut s = st.borrow_mut();
+                if is_live_helper_session(&s) {
+                    match s.backend.network_status() {
+                        Ok(net) => apply_network_summary(&mut s, net),
+                        Err(err) => s.toast = format!("Network scan failed: {}", err.message),
+                    }
+                    if let Some(ui) = weak.upgrade() {
+                        sync_window(&ui, &s);
+                    }
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_connect_wifi_ssid(move |ssid| {
+                let mut s = st.borrow_mut();
+                s.selected_wifi_ssid = ssid.to_string();
+                if let Some(ui) = weak.upgrade() {
+                    let data = ui.global::<AppData>();
+                    data.set_selected_wifi_ssid(ssid);
+                    data.set_active_modal("wifi".into());
+                    data.set_modal_title("Connect to Wi-Fi".into());
+                    data.set_modal_body(
+                        "Passphrases are used ephemerally with autoconnect disabled and never written to the Velru USB."
+                            .into(),
+                    );
+                    data.set_modal_input("".into());
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(&self.state);
             let weak = self.ui.clone();
             logic.on_open_wifi_modal(move || {
+                let mut s = st.borrow_mut();
+                let live = s.snapshot.helper_connected;
+                if !live {
+                    s.selected_wifi_ssid.clear();
+                }
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
                     data.set_active_modal("wifi".into());
-                    data.set_modal_title("Connect to Wi-Fi (preview)".into());
+                    data.set_modal_title(
+                        if live {
+                            "Connect to Wi-Fi"
+                        } else {
+                            "Connect to Wi-Fi (preview)"
+                        }
+                        .into(),
+                    );
                     data.set_modal_body(
-                        "Test keyboard input only. Do not enter a real network passphrase; desktop preview does not configure system Wi-Fi."
-                            .into(),
+                        if live {
+                            "Enter the network SSID and optional passphrase. Velru never persists Wi-Fi credentials."
+                        } else {
+                            "Test keyboard input only. Do not enter a real network passphrase; desktop preview does not configure system Wi-Fi."
+                        }
+                        .into(),
                     );
                     data.set_modal_input("".into());
                 }
@@ -698,11 +830,38 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_confirm_wifi_modal(move || {
                 let mut s = st.borrow_mut();
-                s.network = "Wi-Fi".to_string();
+                let mut passphrase = String::new();
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
-                    data.set_active_modal("none".into());
+                    passphrase = data.get_modal_input().to_string();
+                    let typed_ssid = data.get_selected_wifi_ssid().to_string();
+                    if !typed_ssid.trim().is_empty() {
+                        s.selected_wifi_ssid = typed_ssid;
+                    }
                     data.set_modal_input("".into());
+                    data.set_active_modal("none".into());
+                }
+                if is_live_helper_session(&s) {
+                    let ssid = s.selected_wifi_ssid.trim().to_string();
+                    match s.backend.connect_wifi(&ssid, passphrase) {
+                        Ok(()) => {
+                            if let Ok(net) = s.backend.network_status() {
+                                apply_network_summary(&mut s, net);
+                            } else {
+                                s.network = "Wi-Fi".to_string();
+                                s.active_wifi_ssid = Some(ssid.clone());
+                            }
+                            s.toast = format!("Connected to Wi-Fi `{ssid}` (non-persistent).");
+                        }
+                        Err(err) => {
+                            s.toast = format!("Wi-Fi connect failed: {}", err.message);
+                        }
+                    }
+                } else {
+                    drop(passphrase);
+                    s.network = "Wi-Fi".to_string();
+                }
+                if let Some(ui) = weak.upgrade() {
                     sync_window(&ui, &s);
                 }
             });
@@ -712,7 +871,9 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_close_modal(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.global::<AppData>().set_active_modal("none".into());
+                    let data = ui.global::<AppData>();
+                    data.set_modal_input("".into());
+                    data.set_active_modal("none".into());
                 }
             });
         }
@@ -830,15 +991,39 @@ impl AppController {
             let st = Rc::clone(&self.state);
             let weak = self.ui.clone();
             logic.on_open_local_import_modal(move || {
-                st.borrow_mut().import_ack = false;
+                let mut s = st.borrow_mut();
+                s.import_ack = false;
+                let live = is_live_helper_session(&s);
+                let (body, prefill) = if live {
+                    let list = s.backend.list_local_isos().unwrap_or_default();
+                    let first = list.first().cloned().unwrap_or_else(|| "imports/".into());
+                    let hint = if list.is_empty() {
+                        "Place a `.iso` file under `/imports/` or `/downloads/` on the verified USB and confirm its path. Publisher is not independently verified."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Detected staged ISO(s): {}. Publisher is not independently verified.",
+                            list.join(", ")
+                        )
+                    };
+                    (hint, first)
+                } else {
+                    (
+                        "Publisher is not independently verified. Acknowledging this does not override Secure Boot or integrity failures."
+                            .to_string(),
+                        String::new(),
+                    )
+                };
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
                     data.set_active_modal("local-import".into());
-                    data.set_modal_title("Sample local image".into());
-                    data.set_modal_body(
-                        "Publisher is not independently verified. Acknowledging this does not override Secure Boot or integrity failures."
-                            .into(),
-                    );
+                    data.set_modal_title(if live {
+                        "Import USB ISO".into()
+                    } else {
+                        "Sample local image".into()
+                    });
+                    data.set_modal_body(body.into());
+                    data.set_modal_input(prefill.into());
                 }
             });
         }
@@ -848,29 +1033,43 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_confirm_local_import(move || {
                 let mut s = st.borrow_mut();
-                s.import_hash.clear();
-                s.import_ack = true;
-                let custom = ActiveJob {
-                    id: "custom-local".to_string(),
-                    name: "Custom ISO".to_string(),
-                    edition: String::new(),
-                    version: "Local USB image".to_string(),
-                    size_gib: 4.0,
-                    mark_text: "ISO".to_string(),
-                    mark_kind: "custom".to_string(),
-                    filename: "custom-local.iso".to_string(),
-                    percent: 18,
-                    state: DemoJobState::Downloading,
-                    trust_tier: TrustTier::Unverified,
-                    sha256_note: "Not supplied".to_string(),
-                    signature_note: "Not independently established".to_string(),
-                    source_note: "Local USB partition".to_string(),
-                    is_supported: false,
-                    is_demo: true,
-                };
-                start_job(&mut s, custom);
+                let modal_path = weak
+                    .upgrade()
+                    .map(|ui| {
+                        let data = ui.global::<AppData>();
+                        let val = data.get_modal_input().to_string();
+                        data.set_modal_input("".into());
+                        data.set_active_modal("none".into());
+                        val
+                    })
+                    .unwrap_or_default();
+                if is_live_helper_session(&s) {
+                    s.import_ack = true;
+                    start_live_local_import(&st, &weak, &mut s, &modal_path);
+                } else {
+                    s.import_hash.clear();
+                    s.import_ack = true;
+                    let custom = ActiveJob {
+                        id: "custom-local".to_string(),
+                        name: "Custom ISO".to_string(),
+                        edition: String::new(),
+                        version: "Local USB image".to_string(),
+                        size_gib: 4.0,
+                        mark_text: "ISO".to_string(),
+                        mark_kind: "custom".to_string(),
+                        filename: "custom-local.iso".to_string(),
+                        percent: 18,
+                        state: DemoJobState::Downloading,
+                        trust_tier: TrustTier::Unverified,
+                        sha256_note: "Not supplied".to_string(),
+                        signature_note: "Not independently established".to_string(),
+                        source_note: "Local USB partition".to_string(),
+                        is_supported: false,
+                        is_demo: true,
+                    };
+                    start_job(&mut s, custom);
+                }
                 if let Some(ui) = weak.upgrade() {
-                    ui.global::<AppData>().set_active_modal("none".into());
                     sync_window(&ui, &s);
                 }
             });
@@ -1107,6 +1306,18 @@ fn custom_import_job(hash_present: bool, percent: i32, is_demo: bool) -> ActiveJ
     }
 }
 
+fn apply_network_summary(s: &mut ControllerState, net: velru_core::model::NetworkStatusSummary) {
+    s.network = match net.kind {
+        NetworkConnectionKind::Ethernet => "Ethernet",
+        NetworkConnectionKind::Wifi => "Wi-Fi",
+        NetworkConnectionKind::Offline => "Offline",
+    }
+    .to_string();
+    s.active_wifi_ssid = net.active_wifi_ssid.clone();
+    s.wifi_networks = net.wifi_networks.clone();
+    s.snapshot.network = Some(net);
+}
+
 fn start_live_selected_download(
     st: &Rc<RefCell<ControllerState>>,
     weak: &Weak<AppWindow>,
@@ -1147,6 +1358,7 @@ fn start_live_selected_download(
     }
     let resume_job_id = resumable.as_ref().map(|j| j.job_id.clone());
     s.active_job_id = resume_job_id.clone();
+    s.transfer_expected_bytes = pair.0.image.size_bytes;
     let label = pair.0.display_name.clone();
     spawn_live_transfer(
         st,
@@ -1154,6 +1366,7 @@ fn start_live_selected_download(
         s,
         job,
         label,
+        true,
         LiveTransferTask::Embedded {
             release_id: pair.0.release_id,
             resume_job_id,
@@ -1175,14 +1388,50 @@ fn start_live_custom_import(
     };
     let job = custom_import_job(expected_sha256.is_some(), 0, false);
     s.active_job_id = None;
+    s.transfer_expected_bytes = None;
     spawn_live_transfer(
         st,
         weak,
         s,
         job,
         "Custom ISO".to_string(),
+        true,
         LiveTransferTask::CustomUrl {
             url,
+            expected_sha256,
+            acknowledge: s.import_ack,
+        },
+    );
+}
+
+fn start_live_local_import(
+    st: &Rc<RefCell<ControllerState>>,
+    weak: &Weak<AppWindow>,
+    s: &mut ControllerState,
+    rel_path: &str,
+) {
+    let clean = rel_path.trim().to_string();
+    let hash_trimmed = s.import_hash.trim().to_ascii_lowercase();
+    let expected_sha256 = if !hash_trimmed.is_empty() && is_valid_sha256_hex(&hash_trimmed) {
+        Some(hash_trimmed)
+    } else {
+        None
+    };
+    let mut job = custom_import_job(expected_sha256.is_some(), 0, false);
+    job.id = "custom-local".to_string();
+    job.version = "Local USB image".to_string();
+    job.source_note = "Local USB partition".to_string();
+    s.active_job_id = None;
+    s.transfer_expected_bytes = None;
+    spawn_live_transfer(
+        st,
+        weak,
+        s,
+        job,
+        "Local USB ISO".to_string(),
+        false,
+        LiveTransferTask::LocalIso {
+            managed_rel_path: clean,
             expected_sha256,
             acknowledge: s.import_ack,
         },
@@ -1195,6 +1444,7 @@ fn spawn_live_transfer(
     s: &mut ControllerState,
     job: ActiveJob,
     label: String,
+    requires_network: bool,
     task: LiveTransferTask,
 ) {
     if s.transfer_rx.is_some() {
@@ -1202,7 +1452,7 @@ fn spawn_live_transfer(
         s.page = "library".to_string();
         return;
     }
-    if s.network == "Offline" {
+    if requires_network && s.network == "Offline" {
         s.toast = "Connect to a network first.".to_string();
         return;
     }
@@ -1216,6 +1466,7 @@ fn spawn_live_transfer(
 
     let (tx, rx) = mpsc::channel::<LiveTransferOutcome>();
     s.transfer_rx = Some(rx);
+    s.progress_poll_ticks = 0;
     s.job = Some(job);
     s.selected_verify_id = None;
     s.page = "library".to_string();
@@ -1233,6 +1484,13 @@ fn spawn_live_transfer(
                 expected_sha256,
                 acknowledge,
             } => backend.import_custom_url(&url, expected_sha256.as_deref(), acknowledge),
+            LiveTransferTask::LocalIso {
+                managed_rel_path,
+                expected_sha256,
+                acknowledge,
+            } => {
+                backend.import_local_iso(&managed_rel_path, expected_sha256.as_deref(), acknowledge)
+            }
         };
         let _ = tx.send(LiveTransferOutcome { label, result });
     });
@@ -1242,8 +1500,11 @@ fn spawn_live_transfer(
     s.poll_timer
         .start(TimerMode::Repeated, Duration::from_millis(100), move || {
             let mut st_mut = st_poll.borrow_mut();
-            if poll_live_transfer(&mut st_mut) {
+            let done = poll_live_transfer(&mut st_mut);
+            if done {
                 st_mut.poll_timer.stop();
+            }
+            if done || st_mut.progress_poll_ticks == 0 {
                 if let Some(ui) = weak_poll.upgrade() {
                     sync_window(&ui, &st_mut);
                 }
@@ -1257,9 +1518,23 @@ fn poll_live_transfer(s: &mut ControllerState) -> bool {
     };
     let outcome = match rx.try_recv() {
         Ok(outcome) => outcome,
-        Err(mpsc::TryRecvError::Empty) => return false,
+        Err(mpsc::TryRecvError::Empty) => {
+            s.progress_poll_ticks = s.progress_poll_ticks.wrapping_add(1) % 4;
+            if s.progress_poll_ticks == 0 {
+                if let Ok(written) = s.backend.transfer_progress() {
+                    if let (Some(job), Some(total)) =
+                        (s.job.as_mut(), s.transfer_expected_bytes.filter(|&t| t > 0))
+                    {
+                        job.percent =
+                            ((u128::from(written) * 100) / u128::from(total)).min(99) as i32;
+                    }
+                }
+            }
+            return false;
+        }
         Err(mpsc::TryRecvError::Disconnected) => {
             s.transfer_rx = None;
+            s.transfer_expected_bytes = None;
             if let Some(job) = s.job.as_mut() {
                 job.state = DemoJobState::Failed;
             }
@@ -1268,6 +1543,7 @@ fn poll_live_transfer(s: &mut ControllerState) -> bool {
         }
     };
     s.transfer_rx = None;
+    let total_expected = s.transfer_expected_bytes.take();
     match outcome.result {
         Ok((_job, receipt)) => {
             match s.backend.snapshot() {
@@ -1301,14 +1577,29 @@ fn poll_live_transfer(s: &mut ControllerState) -> bool {
                 s.reports.refresh(&snap);
                 if let Some(saved) = find_resumable_job_for_release(&snap.jobs, &s.selected_id) {
                     s.active_job_id = Some(saved.job_id.clone());
+                    if let (Some(job), Some(exp)) =
+                        (s.job.as_mut(), total_expected.filter(|&t| t > 0))
+                    {
+                        job.percent = ((u128::from(saved.durable_offset) * 100) / u128::from(exp))
+                            .min(99) as i32;
+                    }
                 }
                 s.snapshot = snap;
             }
+            let paused = err.code == ErrorCode::CommitInterrupted;
             if let Some(job) = s.job.as_mut() {
-                job.state = DemoJobState::Failed;
+                job.state = if paused {
+                    DemoJobState::Paused
+                } else {
+                    DemoJobState::Failed
+                };
                 job.sha256_note = err.message.clone();
             }
-            s.toast = format!("Transfer failed: {}", err.message);
+            s.toast = if paused {
+                "Transfer paused cleanly at durable USB checkpoint.".to_string()
+            } else {
+                format!("Transfer failed: {}", err.message)
+            };
         }
     }
     true
@@ -1731,6 +2022,26 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
     data.set_setup_step(s.setup_step);
     data.set_mode(s.mode.clone().into());
     data.set_network_state(s.network.clone().into());
+    data.set_active_wifi_ssid(s.active_wifi_ssid.clone().unwrap_or_default().into());
+    let wifi_models: Vec<WifiItem> = s
+        .wifi_networks
+        .iter()
+        .map(|ap| WifiItem {
+            ssid: ap.ssid.clone().into(),
+            detail: format!(
+                "{}% · {}",
+                ap.signal,
+                if ap.security.is_empty() {
+                    "Open"
+                } else {
+                    ap.security.as_str()
+                }
+            )
+            .into(),
+            active: ap.active,
+        })
+        .collect();
+    data.set_wifi_networks(ModelRc::new(VecModel::from(wifi_models)));
     data.set_language(s.language.clone().into());
     data.set_keyboard(s.keyboard.clone().into());
     data.set_search_query(s.search.clone().into());

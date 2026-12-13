@@ -14,8 +14,8 @@ use velru_core::error::VelruError;
 use velru_core::handoff::BootPlan;
 use velru_core::library::ReconcileOutcome;
 use velru_core::model::{
-    Architecture, BootMode, DoctorReport, FirmwareMode, Inventory, MemoryInfo, PreflightReport,
-    SecureBootState, StatusReport,
+    Architecture, BootMode, DoctorReport, FirmwareMode, Inventory, MemoryInfo,
+    NetworkStatusSummary, PreflightReport, SecureBootState, StatusReport,
 };
 use velru_core::verification::ImageReceipt;
 use velru_ui::backend::{SystemSnapshot, VelruBackend};
@@ -84,6 +84,7 @@ impl VelruBackend for RenderStubBackend {
             jobs: Vec::new(),
             library: Vec::new(),
             ventoy_status: None,
+            network: None,
             notice: None,
         })
     }
@@ -114,7 +115,36 @@ impl VelruBackend for RenderStubBackend {
     ) -> Result<(JobRecord, ImageReceipt), VelruError> {
         unreachable!()
     }
+    fn list_local_isos(&self) -> Result<Vec<String>, VelruError> {
+        unreachable!()
+    }
+    fn import_local_iso(
+        &self,
+        _managed_rel_path: &str,
+        _expected_sha256: Option<&str>,
+        _ack: bool,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        unreachable!()
+    }
     fn cancel_job(&self, _job_id: &str) -> Result<JobRecord, VelruError> {
+        unreachable!()
+    }
+    fn transfer_progress(&self) -> Result<u64, VelruError> {
+        unreachable!()
+    }
+    fn pause_active_transfer(&self) -> Result<(), VelruError> {
+        unreachable!()
+    }
+    fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
+        unreachable!()
+    }
+    fn connect_wifi(&self, _ssid: &str, _passphrase: String) -> Result<(), VelruError> {
+        unreachable!()
+    }
+    fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError> {
+        unreachable!()
+    }
+    fn apply_keyboard_layout(&self, _label: &str) -> Result<String, VelruError> {
         unreachable!()
     }
 }

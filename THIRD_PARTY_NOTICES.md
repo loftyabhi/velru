@@ -2,7 +2,7 @@
 
 **Working Project Licence:** `GPL-3.0-only` across `velru-core`, `velru-linux`, `velru-cli`, `velru-ui`, and `velru-flasher` (`0.2.0`). All third-party components retain their respective upstream licences.
 
-## 1. Locked Rust Crate Dependencies (`Cargo.lock`, Linux `x86_64`: `239` external crates / `243` audited packages)
+## 1. Locked Rust Crate Dependencies (`Cargo.lock`, Linux `x86_64`: `239` external crates / `244` total packages)
 Verified via `tools/p8/audit-and-sbom.py` (`cargo metadata --filter-platform x86_64-unknown-linux-gnu --format-version 1 --locked`) against Rust `1.75` MSRV / `1.85.0` CI toolchain:
 
 | SPDX Licence Expression | Count | Representative Packages |
@@ -36,3 +36,10 @@ All audited Rust dependencies use permissive or GPLv3-compatible licences (`slin
   - `linuxmint-signing.gpg`: SHA-256 `a0c7ebc8e2866a16580e92f959939f0c6475863066e96262b00d6b43a3413421` (fingerprint `27DEB15644C6B3CF3BD7D291300F846BA25BAE09`)
   - `ubuntu-cdimage-signing.gpg`: SHA-256 `192b3782ba2e00e05b6521371fbe67847efad3fdd1cfb87621882d833c8703fa` (fingerprint `843938DF228D22F7B3742BC0D94AA3F0EFE21092`)
   - `fedora-44-signing.gpg`: SHA-256 `ee42b9c07cf45061e59446506442fed9a68270e2a65b775d41b2549501fc4dbc` (fingerprint `36F612DCF27F7D1A48A835E4DBFCF71C6D9F90A6`)
+
+## 3. Redistribution, Firmware Blobs & Corresponding Source (`P11-02`)
+- **Velru Source & GPL-3.0-only Compliance:** Full corresponding source code and `Cargo.lock` dependency graph are published at `https://github.com/loftyabhi/velru` under `GPL-3.0-only` (see [`LICENSE`](LICENSE)). Binary distributions (`.deb`, portable tarball, AppDir, Windows ZIP, and live ISO `/usr/share/velru/`) bundle `LICENSE`, `THIRD_PARTY_NOTICES.md`, and generated CycloneDX 1.5 SBOMs (`velru-sbom.cdx.json` / `velru-windows-sbom.cdx.json`).
+- **Debian `13` (`trixie`) & `non-free-firmware`:** Live ISO builds pin `snapshot.debian.org/archive/debian/20261210T000000Z/` (`SOURCE_DATE_EPOCH=1796860800`) and record exact included Debian source/binary package versions in `live-image-amd64.packages`. Wireless/NIC firmware packages (`non-free-firmware`) are unmodified Debian archive packages distributed alongside the live image for hardware network bring-up only; Debian source packages are archived at the same pinned snapshot timestamp.
+- **Ventoy `1.1.19`:** Distributed unmodified from pinned upstream release tag `v1.1.19` (SHA-256 verified before extraction and installation; corresponding source hosted at `https://github.com/ventoy/Ventoy/releases/tag/v1.1.19`).
+- **Windows `velru-flasher.exe`:** Compiled cleanly from `crates/velru-flasher` (`#![forbid(unsafe_code)]`) linking standard Rust/Win32 system libraries and Slint under its `GPL-3.0-only` licence option; Windows ZIP releases bundle `LICENSE`, `THIRD_PARTY_NOTICES.md`, `velru-windows-sbom.cdx.json`, and `SHA256SUMS.txt`.
+- **Trademarks:** Distribution names ("Debian", "Linux Mint", "Ubuntu", "Fedora", "Ventoy") identify upstream operating systems and boot tooling descriptively; Velru application icons in `crates/velru-ui/ui/icons/` and `crates/velru-flasher/ui/icons/` are independent custom geometric badges.

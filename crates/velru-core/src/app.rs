@@ -28,8 +28,9 @@ use crate::model::{
 };
 use crate::policy::{
     build_doctor_report, evaluate_internal_safety, identify_boot_usb, redact_url_for_log,
-    revalidate_usb_session, validate_managed_rel_path, validate_url, UrlPolicy,
-    DEFAULT_USB_RESERVE_BYTES, EXPECTED_DATA_MOUNTPOINT, MAX_CUSTOM_IMAGE_BYTES,
+    revalidate_usb_session, validate_local_import_rel_path, validate_managed_rel_path,
+    validate_url, UrlPolicy, DEFAULT_USB_RESERVE_BYTES, EXPECTED_DATA_MOUNTPOINT,
+    MAX_CUSTOM_IMAGE_BYTES,
 };
 use crate::ports::{
     DeviceProbe, DurableUsbStore, HttpDownloadPort, RebootPort, RecoveryStore,
@@ -1078,6 +1079,114 @@ pub fn list_library(
         }
     }
     Ok(receipts)
+}
+
+/// List candidate user-staged `.iso` files under `/imports/` and `/downloads/` on verified USB (`P9-02`).
+pub fn list_local_import_isos(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+) -> Result<Vec<String>, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, false)?;
+    let mut out = Vec::new();
+    for dir in ["imports", "downloads"] {
+        for p in store.list_managed_rel_paths(&session, &mount, dir)? {
+            if validate_local_import_rel_path(&p).is_ok() {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Verify and publish an already-staged local ISO on the verified USB (`P9-02`).
+pub fn import_local_iso(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    managed_rel_path: &str,
+    expected_sha256: Option<&str>,
+    acknowledge_unverified: bool,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    if !acknowledge_unverified {
+        return Err(VelruError::new(
+            ErrorCode::AcknowledgmentRequired,
+            "Local ISO import requires explicit acknowledgement before publication",
+        ));
+    }
+    let clean_rel = validate_local_import_rel_path(managed_rel_path)?;
+    let normalized_sha = if let Some(sha) = expected_sha256 {
+        let lower = sha.trim().to_ascii_lowercase();
+        if !is_valid_sha256_hex(&lower) {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Expected SHA-256 must be 64 hexadecimal characters",
+            ));
+        }
+        Some(lower)
+    } else {
+        None
+    };
+
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    if !store.file_exists(&session, &mount, &clean_rel)? {
+        return Err(VelruError::new(
+            ErrorCode::Io,
+            format!("Local ISO {clean_rel} does not exist on verified USB"),
+        ));
+    }
+    let len = store.file_len(&session, &mount, &clean_rel)?;
+    if len == 0 || len > MAX_CUSTOM_IMAGE_BYTES {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Local ISO size is empty or exceeds MAX_CUSTOM_IMAGE_BYTES",
+        ));
+    }
+
+    let now = now_unix_secs();
+    let job_id = format!("local-{now}");
+    let (trust_tier, verification_method) = match &normalized_sha {
+        Some(_) => (
+            Some(TrustTier::IntegrityChecked),
+            VerificationMethod::UserSha256,
+        ),
+        None => (Some(TrustTier::Unverified), VerificationMethod::None),
+    };
+    let mut job = JobRecord {
+        schema_version: 1,
+        job_id,
+        release_id: format!("local-iso-{now}"),
+        source_url_redacted: String::new(),
+        source_url_fetch: String::new(),
+        expected_size: Some(len),
+        expected_sha256: normalized_sha,
+        strong_etag: None,
+        durable_offset: len,
+        state: JobState::Verifying,
+        attempts: 1,
+        created_at_unix: now,
+        updated_at_unix: now,
+        error_code: None,
+        error_message: None,
+        staging_rel_path: clean_rel,
+        generated_image_name: None,
+        trust_tier,
+        verification_method,
+        signer_fingerprint: None,
+        trusted_catalogue_version: None,
+        explicit_acknowledgement: true,
+        compatibility_evidence_ids: Vec::new(),
+    };
+    let receipt = publish_verified_image(
+        store,
+        &session,
+        &mount,
+        &mut job,
+        now,
+        CrashInjectionPoint::None,
+    )?;
+    Ok((job, receipt))
 }
 
 /// Rehash and verify a published image on USB (`velru library verify <image-id>`).

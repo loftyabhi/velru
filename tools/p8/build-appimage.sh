@@ -11,9 +11,15 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
 appdir="$stage/VelruUSBCreator.AppDir"
-install -d -m 0755 "$appdir/usr/bin"
+install -d -m 0755 "$appdir/usr/bin" "$appdir/usr/share/doc/velru-flasher"
 install -m 0755 "$BIN_PATH" "$appdir/usr/bin/velru-flasher"
 install -m 0644 "$repo_root/crates/velru-flasher/ui/icons/velru-logo.svg" "$appdir/velru-flasher.svg"
+if [[ -f "$repo_root/LICENSE" ]]; then
+    install -m 0644 "$repo_root/LICENSE" "$appdir/usr/share/doc/velru-flasher/LICENSE"
+fi
+if [[ -f "$repo_root/THIRD_PARTY_NOTICES.md" ]]; then
+    install -m 0644 "$repo_root/THIRD_PARTY_NOTICES.md" "$appdir/usr/share/doc/velru-flasher/THIRD_PARTY_NOTICES.md"
+fi
 
 cat > "$appdir/velru-flasher.desktop" << 'EOF'
 [Desktop Entry]

@@ -22,9 +22,23 @@ install -d -m 0755 \
 install -m 0755 "$BIN_PATH" "$pkg_root/usr/bin/velru-flasher"
 install -m 0644 "$repo_root/crates/velru-flasher/ui/icons/velru-logo.svg" \
     "$pkg_root/usr/share/icons/hicolor/scalable/apps/velru-flasher.svg"
+if [[ -f "$repo_root/LICENSE" ]]; then
+    install -m 0644 "$repo_root/LICENSE" "$pkg_root/usr/share/doc/velru-flasher/LICENSE"
+fi
 if [[ -f "$repo_root/THIRD_PARTY_NOTICES.md" ]]; then
     install -m 0644 "$repo_root/THIRD_PARTY_NOTICES.md" "$pkg_root/usr/share/doc/velru-flasher/THIRD_PARTY_NOTICES.md"
 fi
+cat > "$pkg_root/usr/share/doc/velru-flasher/copyright" << 'EOF'
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: velru
+Source: https://github.com/loftyabhi/velru
+
+Files: *
+Copyright: 2026 Velru Contributors
+License: GPL-3.0-only
+ See /usr/share/doc/velru-flasher/LICENSE or /usr/share/common-licenses/GPL-3.
+EOF
+chmod 0644 "$pkg_root/usr/share/doc/velru-flasher/copyright"
 
 cat > "$pkg_root/usr/share/applications/velru-flasher.desktop" << 'EOF'
 [Desktop Entry]

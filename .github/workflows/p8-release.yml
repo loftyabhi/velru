@@ -13,8 +13,11 @@ on:
       - crates/velru-cli/**
       - crates/velru-ui/**
       - crates/velru-flasher/**
+      - LICENSE
+      - THIRD_PARTY_NOTICES.md
       - live/**
       - tools/p8/**
+      - tools/p11/**
       - .github/workflows/p8-release.yml
 
 permissions:
@@ -40,14 +43,27 @@ jobs:
             cp "target/release/$b" "dist/bin/$b"
             strip "dist/bin/$b"
           done
+      - name: Run P11 offline key ceremony self-test
+        run: bash tools/p11/ceremony-selftest.sh
       - name: Generate SBOM and verify licenses
         run: python3 tools/p8/audit-and-sbom.py --sbom-out dist/linux/velru-sbom.cdx.json
-      - name: Package .deb and AppDir archive
+      - name: Package .deb, AppDir archive, and verify .deb installation
         run: |
           bash tools/p8/build-deb.sh dist/bin/velru-flasher dist/linux 0.2.0
           bash tools/p8/build-appimage.sh dist/bin/velru-flasher dist/linux 0.2.0
-          tar -C dist/bin -czf dist/linux/velru-linux-x86_64-0.2.0.tar.gz velru velrud velru-ui velru-flasher
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/bin/
+          tar --sort=name --mtime="@1796860800" --owner=0 --group=0 --numeric-owner \
+            -C dist/bin -czf dist/linux/velru-linux-x86_64-0.2.0.tar.gz \
+            velru velrud velru-ui velru-flasher LICENSE THIRD_PARTY_NOTICES.md
           (cd dist/linux && sha256sum * > SHA256SUMS)
+          deb_file=$(basename "$(ls dist/linux/*.deb | head -n1)")
+          docker run --rm -v "$PWD/dist/linux:/pkg:ro" debian:trixie-slim bash -ec "
+            apt-get update -qq
+            apt-get install -y --no-install-recommends '/pkg/$deb_file'
+            dpkg -s velru-flasher >/dev/null
+            test -f /usr/share/doc/velru-flasher/LICENSE
+            test -f /usr/share/doc/velru-flasher/copyright
+          "
       - uses: actions/upload-artifact@v4
         with:
           name: velru-linux-packages
@@ -66,6 +82,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.85.0"
+      - name: Generate Windows CycloneDX 1.5 SBOM & license check
+        run: python tools/p8/audit-and-sbom.py --target x86_64-pc-windows-msvc --sbom-out dist/windows/velru-windows-sbom.cdx.json
       - name: Test and build Windows USB creator (locked)
         shell: pwsh
         run: |
@@ -73,8 +91,9 @@ jobs:
           cargo build --release -p velru-flasher --locked
           New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
           Copy-Item target/release/velru-flasher.exe dist/windows/velru-flasher.exe
+          Copy-Item LICENSE dist/windows/LICENSE
           Copy-Item THIRD_PARTY_NOTICES.md dist/windows/THIRD_PARTY_NOTICES.md
-          Compress-Archive -Path dist/windows/velru-flasher.exe, dist/windows/THIRD_PARTY_NOTICES.md -DestinationPath dist/windows/velru-flasher-0.2.0-windows-x86_64.zip
+          Compress-Archive -Path dist/windows/velru-flasher.exe, dist/windows/LICENSE, dist/windows/THIRD_PARTY_NOTICES.md, dist/windows/velru-windows-sbom.cdx.json -DestinationPath dist/windows/velru-flasher-0.2.0-windows-x86_64.zip
           Get-FileHash dist/windows/velru-flasher.exe, dist/windows/velru-flasher-0.2.0-windows-x86_64.zip -Algorithm SHA256 | Format-Table -AutoSize > dist/windows/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
@@ -114,11 +133,34 @@ jobs:
               bash /repo/live/build-p8.sh --bin-dir /velru-bins
               chmod a+rx /build/velru-p8-build.*
             '
+          bdir=$(find "$RUNNER_TEMP/p8-build" -maxdepth 1 -type d -name 'velru-p8-build.*' | head -n1)
+          cp "$bdir/velru-launcher.iso" "$bdir/velru-launcher-0.2.0-amd64.iso"
+          iso_sha=$(sha256sum "$bdir/velru-launcher-0.2.0-amd64.iso" | awk '{print $1}')
+          flasher=$(find downloaded -name "velru-flasher" -type f | head -n1)
+          chmod 0755 "$flasher"
+          cat > "$bdir/velru-release-manifest.json" <<EOF
+          {
+            "schema_version": 1,
+            "version": "0.2.0",
+            "artifact_name": "velru-launcher-0.2.0-amd64.iso",
+            "iso_url": "https://github.com/loftyabhi/velru/releases/download/v0.2.0/velru-launcher-0.2.0-amd64.iso",
+            "iso_sha256": "${iso_sha}",
+            "ventoy_version": "1.1.19",
+            "ventoy_linux_url": "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz",
+            "ventoy_linux_sha256": "7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9",
+            "ventoy_windows_url": "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-windows.zip",
+            "ventoy_windows_sha256": "08c5b2ffabcb81da89eb24fc3607842cb58ada3ee67579f16682208aef685b00"
+          }
+          EOF
+          "$flasher" verify-manifest "$bdir/velru-release-manifest.json" --version 0.2.0
+          (cd "$bdir" && sha256sum velru-launcher.iso velru-launcher-0.2.0-amd64.iso velru-release-manifest.json > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: velru-p8-launcher
           path: |
             ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-launcher.iso
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-launcher-0.2.0-amd64.iso
+            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-release-manifest.json
             ${{ runner.temp }}/p8-build/velru-p8-build.*/SHA256SUMS
             ${{ runner.temp }}/p8-build/velru-p8-build.*/build-tools.txt
             ${{ runner.temp }}/p8-build/velru-p8-build.*/live-image-amd64.packages

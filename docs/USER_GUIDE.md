@@ -17,10 +17,10 @@ sudo apt install ./velru-flasher_0.2.0_amd64.deb
 velru-flasher
 ```
 1. Plug in your empty/disposable USB flash drive (`>= 4 GiB`).
-2. Click **Refresh drives** — internal SATA/NVMe system disks are automatically hidden.
-3. Choose **Official pinned release (HTTPS)** or point to a downloaded `velru-launcher.iso` and its `SHA-256` checksum.
+2. Click **Refresh drives** — internal SATA/NVMe system disks are automatically hidden, and hardware identity + Ventoy SHA-256 are re-verified right before any privileged format.
+3. Choose **Local ISO** (`velru-launcher-0.2.0-amd64.iso` + its `SHA-256` checksum) or **Signed versioned release manifest** (`velru-release-manifest.json`, verified via `velru-flasher verify-manifest --version 0.2.0`).
 4. Check the erase confirmation box (**only your selected USB drive will be formatted**) and click **Create Velru USB**.
-5. Wait for **Ventoy + SHA-256 readback verification** to finish before unplugging.
+5. Wait for **Ventoy + SHA-256 readback verification + clean unmount** before unplugging.
 
 ### Windows (`velru-flasher.exe`)
 1. Run `velru-flasher.exe` from the verified Windows release zip.

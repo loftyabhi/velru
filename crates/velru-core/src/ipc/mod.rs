@@ -10,17 +10,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::app::{
-    cancel_job, execute_reboot_plan, import_custom_url, inspect_doctor, inspect_recovery,
-    inspect_status, inspect_ventoy_status, list_jobs, list_library, prepare_boot_plan,
-    reconcile_usb_state, restore_ventoy_backup_cmd, sync_ventoy_config_cmd,
-    transfer_embedded_release, verify_published_image,
+    cancel_job, execute_reboot_plan, import_custom_url, import_local_iso, inspect_doctor,
+    inspect_recovery, inspect_status, inspect_ventoy_status, list_jobs, list_library,
+    list_local_import_isos, prepare_boot_plan, reconcile_usb_state, restore_ventoy_backup_cmd,
+    sync_ventoy_config_cmd, transfer_embedded_release, verify_published_image,
 };
 use crate::download::JobRecord;
 use crate::error::{ErrorCode, VelruError};
 use crate::handoff::{BootPlan, BootPlanMode, VentoySyncReport};
 use crate::library::ReconcileOutcome;
 use crate::model::{DoctorReport, RecoveryReport, StatusReport};
-use crate::policy::{validate_url, UrlPolicy};
+use crate::policy::{validate_local_import_rel_path, validate_url, UrlPolicy};
 use crate::ports::{
     DeviceProbe, DurableUsbStore, HttpDownloadPort, RebootPort, RecoveryStore,
     SignatureVerifierPort, UsbMountPort,
@@ -86,6 +86,14 @@ pub enum HelperRequest {
     CancelJob {
         job_id: String,
     },
+    ListLocalIsos,
+    ImportLocalIso {
+        managed_rel_path: String,
+        expected_sha256: Option<String>,
+        acknowledge_unverified: bool,
+    },
+    TransferProgress,
+    PauseActiveTransfer,
 }
 
 /// Response payload returned by the privileged helper on success.
@@ -107,6 +115,11 @@ pub enum HelperPayload {
         receipt: Box<ImageReceipt>,
     },
     Job(Box<JobRecord>),
+    LocalIsos(Vec<String>),
+    Progress {
+        written_bytes: u64,
+    },
+    Ack,
 }
 
 /// Envelope returned from privileged helper -> unprivileged frontend.
@@ -200,11 +213,30 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
         HelperRequest::CancelJob { job_id } => {
             validate_opaque_id(job_id, "job_id")?;
         }
+        HelperRequest::ImportLocalIso {
+            managed_rel_path,
+            expected_sha256,
+            ..
+        } => {
+            validate_local_import_rel_path(managed_rel_path)?;
+            if let Some(sha) = expected_sha256 {
+                let lower = sha.trim().to_ascii_lowercase();
+                if !is_valid_sha256_hex(&lower) {
+                    return Err(VelruError::new(
+                        ErrorCode::PolicyRejected,
+                        "Expected SHA-256 must be 64 hexadecimal characters",
+                    ));
+                }
+            }
+        }
         HelperRequest::Status
         | HelperRequest::Doctor
         | HelperRequest::RecoveryReconcile { .. }
         | HelperRequest::JobsList
         | HelperRequest::LibraryList
+        | HelperRequest::ListLocalIsos
+        | HelperRequest::TransferProgress
+        | HelperRequest::PauseActiveTransfer
         | HelperRequest::VentoyStatus
         | HelperRequest::VentoySync
         | HelperRequest::VentoyRestore => {}
@@ -243,7 +275,15 @@ fn reject_unknown_ipc_keys(raw: &[u8]) -> Result<(), VelruError> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "IPC request missing `op`"))?;
     let allowed: &[&str] = match op {
-        "status" | "doctor" | "jobs_list" | "library_list" | "ventoy_status" | "ventoy_sync"
+        "status"
+        | "doctor"
+        | "jobs_list"
+        | "library_list"
+        | "list_local_isos"
+        | "transfer_progress"
+        | "pause_active_transfer"
+        | "ventoy_status"
+        | "ventoy_sync"
         | "ventoy_restore" => &["op"],
         "recovery_status" => &["op", "mount", "read_write"],
         "recovery_reconcile" => &["op", "mount"],
@@ -252,6 +292,12 @@ fn reject_unknown_ipc_keys(raw: &[u8]) -> Result<(), VelruError> {
         "confirm_reboot" => &["op", "plan_id", "confirm", "dry_run"],
         "transfer_embedded_release" => &["op", "release_id", "resume_job_id"],
         "import_custom_url" => &["op", "url", "expected_sha256", "acknowledge_unverified"],
+        "import_local_iso" => &[
+            "op",
+            "managed_rel_path",
+            "expected_sha256",
+            "acknowledge_unverified",
+        ],
         "cancel_job" => &["op", "job_id"],
         other => {
             return Err(VelruError::new(
@@ -471,6 +517,27 @@ pub fn dispatch_helper_request_with_ports(
         },
         HelperRequest::CancelJob { job_id } => cancel_job(probe, mounter, store, job_id)
             .map(|job| HelperPayload::Job(Box::new(redact_job_for_ipc(job)))),
+        HelperRequest::ListLocalIsos => {
+            list_local_import_isos(probe, mounter, store).map(HelperPayload::LocalIsos)
+        }
+        HelperRequest::ImportLocalIso {
+            managed_rel_path,
+            expected_sha256,
+            acknowledge_unverified,
+        } => import_local_iso(
+            probe,
+            mounter,
+            store,
+            managed_rel_path,
+            expected_sha256.as_deref(),
+            *acknowledge_unverified,
+        )
+        .map(|(job, receipt)| HelperPayload::TransferResult {
+            job: Box::new(redact_job_for_ipc(job)),
+            receipt: Box::new(receipt),
+        }),
+        HelperRequest::TransferProgress => Ok(HelperPayload::Progress { written_bytes: 0 }),
+        HelperRequest::PauseActiveTransfer => Ok(HelperPayload::Ack),
     };
 
     match result {

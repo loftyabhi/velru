@@ -9,9 +9,15 @@ use std::rc::Rc;
 
 use clap::{Parser, Subcommand};
 use slint::{ComponentHandle, ModelRc, VecModel};
+#[cfg(not(target_os = "windows"))]
+use velru_flasher::engine::VENTOY_LINUX_URL;
+#[cfg(target_os = "windows")]
+use velru_flasher::engine::VENTOY_WINDOWS_URL;
 use velru_flasher::engine::{
-    is_safe_usb_target, validate_artifact_url_and_sha, verify_file_sha256, ReleaseArtifactSpec,
-    UsbDrive,
+    fetch_versioned_release_manifest, is_safe_usb_target, user_private_cache_dir,
+    validate_artifact_url_and_sha, validate_release_manifest, verify_file_sha256,
+    versioned_manifest_url, ReleaseManifest, UsbDrive, EXPECTED_VENTOY_ARCHIVE_SHA256,
+    VELRU_VERSION,
 };
 use velru_flasher::platform::{discover_usb_drives, execute_usb_provision};
 use velru_flasher::{FlashData, FlashLogic, FlashWindow, UsbDriveItem};
@@ -41,6 +47,12 @@ enum FlashCommand {
         iso: PathBuf,
         #[arg(long)]
         sha256: String,
+    },
+    /// Validate a versioned release manifest JSON file
+    VerifyManifest {
+        manifest: PathBuf,
+        #[arg(long, default_value = VELRU_VERSION)]
+        version: String,
     },
 }
 
@@ -128,6 +140,35 @@ fn run_cli(cmd: FlashCommand) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        FlashCommand::VerifyManifest { manifest, version } => {
+            let bytes = match std::fs::read(&manifest) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Failed reading manifest {}: {e}", manifest.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let parsed: ReleaseManifest = match serde_json::from_slice(&bytes) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("Invalid release manifest JSON: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match validate_release_manifest(&parsed, &version) {
+                Ok(spec) => {
+                    println!(
+                        "Release manifest valid: version={} artifact={} sha256={}",
+                        spec.version, spec.artifact_name, spec.iso_sha256
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 
@@ -179,7 +220,7 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
         selected_device,
         use_local_iso: true,
         iso_path: String::new(),
-        iso_sha256: velru_flasher::engine::DEFAULT_VELRU_ISO_SHA256.to_string(),
+        iso_sha256: String::new(),
         confirm_erase: false,
         busy: false,
         dark_mode: false,
@@ -308,8 +349,66 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
 
-            let spec = ReleaseArtifactSpec::default();
-            if let Err(e) = validate_artifact_url_and_sha(&spec.ventoy_url, &spec.ventoy_sha256) {
+            let cache_dir = match user_private_cache_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    s.status_title = "Cache directory error".to_string();
+                    s.status_detail = e.message;
+                    s.status_tone = "bad".to_string();
+                    if let Some(ui) = weak.upgrade() {
+                        sync_flash_ui(&ui, &s);
+                    }
+                    return;
+                }
+            };
+            #[cfg(target_os = "windows")]
+            let (default_ventoy_url, ventoy_archive) = (
+                VENTOY_WINDOWS_URL,
+                cache_dir.join("ventoy-1.1.19-windows.zip"),
+            );
+            #[cfg(not(target_os = "windows"))]
+            let (default_ventoy_url, ventoy_archive) = (
+                VENTOY_LINUX_URL,
+                cache_dir.join("ventoy-1.1.19-linux.tar.gz"),
+            );
+
+            let (ventoy_url, ventoy_sha, iso_url_opt, iso_sha, iso_path) = if s.use_local_iso {
+                (
+                    default_ventoy_url.to_string(),
+                    EXPECTED_VENTOY_ARCHIVE_SHA256.to_string(),
+                    None,
+                    s.iso_sha256.clone(),
+                    PathBuf::from(s.iso_path.trim()),
+                )
+            } else {
+                let manifest_url = versioned_manifest_url(VELRU_VERSION);
+                match fetch_versioned_release_manifest(&manifest_url, VELRU_VERSION) {
+                    Ok(spec) => {
+                        let dest = cache_dir.join(&spec.artifact_name);
+                        (
+                            spec.ventoy_url,
+                            spec.ventoy_sha256,
+                            Some(spec.iso_url),
+                            spec.iso_sha256,
+                            dest,
+                        )
+                    }
+                    Err(e) => {
+                        s.status_title = "Release manifest unavailable".to_string();
+                        s.status_detail = format!(
+                            "{} (Use local verified ISO path + SHA-256 while release manifest v{} is unpublished.)",
+                            e.message, VELRU_VERSION
+                        );
+                        s.status_tone = "bad".to_string();
+                        if let Some(ui) = weak.upgrade() {
+                            sync_flash_ui(&ui, &s);
+                        }
+                        return;
+                    }
+                }
+            };
+
+            if let Err(e) = validate_artifact_url_and_sha(&ventoy_url, &ventoy_sha) {
                 s.status_title = "Manifest check failed".to_string();
                 s.status_detail = e.message;
                 s.status_tone = "bad".to_string();
@@ -319,21 +418,10 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
 
-            let cache_dir = std::env::temp_dir().join("velru-flasher-cache");
-            #[cfg(target_os = "windows")]
-            let ventoy_archive = cache_dir.join("ventoy-1.1.19-windows.zip");
-            #[cfg(not(target_os = "windows"))]
-            let ventoy_archive = cache_dir.join("ventoy-1.1.19-linux.tar.gz");
-            let iso_path = if s.use_local_iso {
-                PathBuf::from(s.iso_path.trim())
-            } else {
-                cache_dir.join("velru-launcher.iso")
-            };
-
             if !ventoy_archive.exists() {
                 if let Err(e) = velru_flasher::engine::download_and_verify_https(
-                    &spec.ventoy_url,
-                    &spec.ventoy_sha256,
+                    &ventoy_url,
+                    &ventoy_sha,
                     &ventoy_archive,
                     velru_flasher::engine::MAX_ARTIFACT_BYTES,
                 ) {
@@ -347,31 +435,27 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            if !s.use_local_iso && !iso_path.exists() {
-                if let Err(e) = velru_flasher::engine::download_and_verify_https(
-                    &spec.iso_url,
-                    &spec.iso_sha256,
-                    &iso_path,
-                    velru_flasher::engine::MAX_ARTIFACT_BYTES,
-                ) {
-                    s.status_title = "Launcher ISO download failed".to_string();
-                    s.status_detail = e.message;
-                    s.status_tone = "bad".to_string();
-                    if let Some(ui) = weak.upgrade() {
-                        sync_flash_ui(&ui, &s);
+            if let Some(iso_url) = iso_url_opt {
+                if !iso_path.exists() {
+                    if let Err(e) = velru_flasher::engine::download_and_verify_https(
+                        &iso_url,
+                        &iso_sha,
+                        &iso_path,
+                        velru_flasher::engine::MAX_ARTIFACT_BYTES,
+                    ) {
+                        s.status_title = "Launcher ISO download failed".to_string();
+                        s.status_detail = e.message;
+                        s.status_tone = "bad".to_string();
+                        if let Some(ui) = weak.upgrade() {
+                            sync_flash_ui(&ui, &s);
+                        }
+                        return;
                     }
-                    return;
                 }
             }
 
-            let sha = if s.use_local_iso {
-                s.iso_sha256.clone()
-            } else {
-                spec.iso_sha256
-            };
-
             s.progress = 60;
-            match execute_usb_provision(&drive, &ventoy_archive, &iso_path, &sha) {
+            match execute_usb_provision(&drive, &ventoy_archive, &ventoy_sha, &iso_path, &iso_sha) {
                 Ok(()) => {
                     s.progress = 100;
                     s.status_title = "Velru USB ready".to_string();

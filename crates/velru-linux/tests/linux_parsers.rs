@@ -3,8 +3,10 @@ use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use velru_core::model::{BootMode, DevNo, LiveMediaBacking};
+use velru_core::model::{BootMode, DevNo, LiveMediaBacking, NetworkConnectionKind};
 use velru_linux::fs_stat::statvfs_available_bytes;
+use velru_linux::locale::{locale_for_language_label, xkb_layout_for_label};
+use velru_linux::network::{parse_nmcli_device_status, parse_nmcli_wifi_list};
 use velru_linux::sysfs::{
     detect_boot_mode, parse_mdstat, parse_meminfo, parse_mountinfo, parse_swaps, parse_udev_data,
     read_bounded_marker,
@@ -117,4 +119,25 @@ fn parses_udev_hex_escapes_and_enforces_bounded_marker_reads() {
 
     assert!(statvfs_available_bytes(&dir).unwrap() > 0);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parses_nmcli_devices_wifi_and_validates_locale_allowlists() {
+    let dev_out = "eth0:ethernet:disconnected:--\nwlan0:wifi:connected:Office\\:5G\n";
+    let (kind, active) = parse_nmcli_device_status(dev_out);
+    assert_eq!(kind, NetworkConnectionKind::Wifi);
+    assert_eq!(active.as_deref(), Some("Office:5G"));
+
+    let wifi_out = ":Guest:40:\n*:Office\\:5G:88:WPA2\n:Duplicate:20:WPA2\n";
+    let aps = parse_nmcli_wifi_list(wifi_out);
+    assert_eq!(aps[0].ssid, "Office:5G");
+    assert!(aps[0].active);
+    assert_eq!(aps[0].signal, 88);
+    assert_eq!(aps[1].ssid, "Guest");
+    assert_eq!(aps[1].security, "");
+
+    assert_eq!(xkb_layout_for_label("German").unwrap(), "de");
+    assert!(xkb_layout_for_label("us; rm -rf /").is_err());
+    assert_eq!(locale_for_language_label("English").unwrap(), "en_US.UTF-8");
+    assert!(locale_for_language_label("bad").is_err());
 }

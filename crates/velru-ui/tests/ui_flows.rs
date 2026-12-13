@@ -9,8 +9,8 @@ use velru_core::handoff::{BootPlan, BootPlanMode, BootPlanState};
 use velru_core::library::ReconcileOutcome;
 use velru_core::model::{
     Architecture, BootMode, DevNo, DoctorReport, FirmwareMode, Inventory, MemoryInfo,
-    PreflightReport, RecoveryReport, RedactedBlockSummary, SecureBootState, StatusReport,
-    UsbIdentity,
+    NetworkConnectionKind, NetworkStatusSummary, PreflightReport, RecoveryReport,
+    RedactedBlockSummary, SecureBootState, StatusReport, UsbIdentity, WifiAccessPoint,
 };
 use velru_core::verification::{ImageReceipt, TrustTier, VerificationMethod};
 use velru_ui::backend::{SystemSnapshot, VelruBackend};
@@ -102,6 +102,7 @@ impl StubBackend {
                 jobs: Vec::new(),
                 library: Vec::new(),
                 ventoy_status: None,
+                network: None,
                 notice: None,
             },
         }
@@ -222,10 +223,56 @@ impl VelruBackend for StubBackend {
             "Stub custom URL transfer unused",
         ))
     }
+    fn list_local_isos(&self) -> Result<Vec<String>, VelruError> {
+        Ok(Vec::new())
+    }
+    fn import_local_iso(
+        &self,
+        _managed_rel_path: &str,
+        _expected_sha256: Option<&str>,
+        _ack: bool,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Stub local ISO import unused",
+        ))
+    }
     fn cancel_job(&self, _job_id: &str) -> Result<JobRecord, VelruError> {
         Err(VelruError::new(
             ErrorCode::PolicyRejected,
             "Stub cancel unused",
+        ))
+    }
+    fn transfer_progress(&self) -> Result<u64, VelruError> {
+        Ok(0)
+    }
+    fn pause_active_transfer(&self) -> Result<(), VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Stub pause unused",
+        ))
+    }
+    fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
+        Ok(NetworkStatusSummary {
+            nm_available: false,
+            kind: NetworkConnectionKind::Offline,
+            active_wifi_ssid: None,
+            wifi_networks: Vec::new(),
+        })
+    }
+    fn connect_wifi(&self, _ssid: &str, _passphrase: String) -> Result<(), VelruError> {
+        Err(VelruError::new(
+            ErrorCode::NetworkOffline,
+            "Stub Wi-Fi unused",
+        ))
+    }
+    fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError> {
+        Ok(())
+    }
+    fn apply_keyboard_layout(&self, _label: &str) -> Result<String, VelruError> {
+        Err(VelruError::new(
+            ErrorCode::CommandFailed,
+            "Stub keyboard layout unused",
         ))
     }
 }
@@ -708,6 +755,115 @@ impl VelruBackend for RecordingLiveBackend {
             compatibility_evidence_ids: Vec::new(),
         })
     }
+    fn list_local_isos(&self) -> Result<Vec<String>, VelruError> {
+        Ok(vec!["imports/custom-local.iso".into()])
+    }
+    fn import_local_iso(
+        &self,
+        managed_rel_path: &str,
+        expected_sha256: Option<&str>,
+        ack: bool,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        let mut g = self.inner.lock().unwrap();
+        g.calls
+            .push(format!("import-local:{managed_rel_path}:ack={ack}"));
+        let tier = if expected_sha256.is_some() {
+            TrustTier::IntegrityChecked
+        } else {
+            TrustTier::Unverified
+        };
+        let receipt = ImageReceipt {
+            schema_version: 1,
+            image_id: "img-local-1".into(),
+            release_id: "local-iso-1".into(),
+            generated_name: "local-iso.iso".into(),
+            size_bytes: 1_500_000_000,
+            actual_sha256: "d".repeat(64),
+            trust_tier: tier,
+            verification_method: VerificationMethod::None,
+            signer_fingerprint: None,
+            trusted_catalogue_version: None,
+            verified_at_unix: 102,
+            explicit_acknowledgement: ack,
+            compatibility_evidence_ids: Vec::new(),
+        };
+        g.snapshot.as_mut().unwrap().library.push(receipt.clone());
+        let job = JobRecord {
+            schema_version: 1,
+            job_id: "job-local-1".into(),
+            release_id: "local-iso-1".into(),
+            source_url_redacted: String::new(),
+            source_url_fetch: String::new(),
+            expected_size: Some(1_500_000_000),
+            expected_sha256: expected_sha256.map(str::to_string),
+            strong_etag: None,
+            durable_offset: 1_500_000_000,
+            state: JobState::Ready,
+            attempts: 1,
+            created_at_unix: 1,
+            updated_at_unix: 2,
+            error_code: None,
+            error_message: None,
+            staging_rel_path: managed_rel_path.to_string(),
+            generated_image_name: Some("local-iso.iso".into()),
+            trust_tier: Some(tier),
+            verification_method: VerificationMethod::None,
+            signer_fingerprint: None,
+            trusted_catalogue_version: None,
+            explicit_acknowledgement: ack,
+            compatibility_evidence_ids: Vec::new(),
+        };
+        Ok((job, receipt))
+    }
+    fn transfer_progress(&self) -> Result<u64, VelruError> {
+        Ok(0)
+    }
+    fn pause_active_transfer(&self) -> Result<(), VelruError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .calls
+            .push("pause-active".to_string());
+        Ok(())
+    }
+    fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
+        Ok(NetworkStatusSummary {
+            nm_available: true,
+            kind: NetworkConnectionKind::Ethernet,
+            active_wifi_ssid: None,
+            wifi_networks: vec![WifiAccessPoint {
+                ssid: "LabNet".into(),
+                signal: 82,
+                security: "WPA2".into(),
+                active: false,
+            }],
+        })
+    }
+    fn connect_wifi(&self, ssid: &str, passphrase: String) -> Result<(), VelruError> {
+        assert!(!passphrase.is_empty());
+        self.inner
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("wifi-connect:{ssid}"));
+        Ok(())
+    }
+    fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .calls
+            .push("wifi-offline".to_string());
+        Ok(())
+    }
+    fn apply_keyboard_layout(&self, label: &str) -> Result<String, VelruError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("kbd:{label}"));
+        Ok("de".to_string())
+    }
 }
 
 fn wait_for_transfer(ctrl: &AppController) {
@@ -847,4 +1003,45 @@ fn live_helper_custom_url_import_is_nonblocking_and_blocks_secure_boot_handoff()
         .calls()
         .iter()
         .any(|c| c == "import:https://example.org/custom.iso:ack=true"));
+}
+
+#[test]
+fn live_helper_wifi_keyboard_and_local_iso_import_work_and_clear_secrets() {
+    init_testing();
+    let stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
+    let window = AppWindow::new().expect("AppWindow");
+    let ctrl = AppController::attach(&window, backend.clone()).expect("attach");
+    let data = window.global::<AppData>();
+    let logic = window.global::<AppLogic>();
+
+    // P9-04 keyboard layout selection routes to live backend allowlist.
+    logic.invoke_select_keyboard("German".into());
+    assert!(backend.calls().iter().any(|c| c == "kbd:German"));
+
+    // P9-03 Wi-Fi scan, connect, secret wiping, and offline toggle.
+    logic.invoke_refresh_network();
+    assert_eq!(data.get_wifi_networks().row_count(), 1);
+    logic.invoke_connect_wifi_ssid("LabNet".into());
+    assert_eq!(data.get_active_modal().as_str(), "wifi");
+    data.set_modal_input("super-secret-passphrase".into());
+    logic.invoke_confirm_wifi_modal();
+    assert_eq!(data.get_active_modal().as_str(), "none");
+    assert!(data.get_modal_input().is_empty());
+    assert!(backend.calls().iter().any(|c| c == "wifi-connect:LabNet"));
+
+    // P9-02 local USB ISO import discovers USB candidate and verifies without network.
+    logic.invoke_set_network("Offline".into());
+    assert!(backend.calls().iter().any(|c| c == "wifi-offline"));
+    logic.invoke_open_local_import_modal();
+    assert_eq!(data.get_active_modal().as_str(), "local-import");
+    assert_eq!(data.get_modal_input().as_str(), "imports/custom-local.iso");
+    logic.invoke_confirm_local_import();
+    wait_for_transfer(&ctrl);
+    assert_eq!(data.get_page().as_str(), "verification");
+    assert_eq!(data.get_library_items().row_count(), 1);
+    assert!(backend
+        .calls()
+        .iter()
+        .any(|c| c == "import-local:imports/custom-local.iso:ack=true"));
 }

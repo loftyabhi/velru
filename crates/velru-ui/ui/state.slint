@@ -32,6 +32,12 @@ export struct LibraryItem {
     filename: string,
 }
 
+export struct WifiItem {
+    ssid: string,
+    detail: string,
+    active: bool,
+}
+
 export global AppData {
     in-out property <string> report-preview: "";
     in-out property <bool> reporting-available: false;
@@ -43,6 +49,9 @@ export global AppData {
     in-out property <string> session-badge: "HOST PREVIEW · FAIL-CLOSED";
     in-out property <string> footer-note: "Read-only inspection · no verified USB";
     in-out property <string> network-state: "Ethernet";
+    in-out property <string> active-wifi-ssid: "";
+    in-out property <string> selected-wifi-ssid: "";
+    in-out property <[WifiItem]> wifi-networks: [];
     in-out property <string> usb-free-label: "No verified USB";
     in-out property <string> usb-capacity-label: "USB storage unavailable outside verified Velru media";
     in-out property <float> usb-used-ratio: 0.0;
@@ -176,6 +185,8 @@ export global AppLogic {
     callback open-restart-modal();
     callback confirm-restart();
     callback open-wifi-modal();
+    callback refresh-network();
+    callback connect-wifi-ssid(string);
     callback confirm-wifi-modal();
     callback close-modal();
     callback open-report-modal();

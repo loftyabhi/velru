@@ -14,7 +14,7 @@ use clap::Parser;
 use velru_linux::{
     current_effective_uid, HelperServerConfig, LinuxDeviceProbe, LinuxDurableStore,
     LinuxHelperServer, LinuxMountAdapter, LinuxRebootAdapter, LinuxRecoveryScanner,
-    DEFAULT_HELPER_SOCKET,
+    TransferRuntimeControls, DEFAULT_HELPER_SOCKET,
 };
 
 #[derive(Debug, Parser)]
@@ -77,11 +77,15 @@ fn main() -> ExitCode {
     let probe = LinuxDeviceProbe;
     let mounter = LinuxMountAdapter;
     let scanner = LinuxRecoveryScanner;
-    let store = LinuxDurableStore::default();
+    let controls = TransferRuntimeControls::default();
+    let store = LinuxDurableStore::with_controls(
+        controls.cancel_flag.clone(),
+        controls.progress_bytes.clone(),
+    );
     let rebooter = LinuxRebootAdapter;
 
-    if let Err(err) = LinuxHelperServer::serve_listener(
-        listener, &cfg, &probe, &mounter, &scanner, &store, &rebooter,
+    if let Err(err) = LinuxHelperServer::serve_listener_with_controls(
+        listener, &cfg, &probe, &mounter, &scanner, &store, &rebooter, &controls,
     ) {
         eprintln!("velrud exited with error [{:?}]: {}", err.code, err.message);
         return ExitCode::from(1);

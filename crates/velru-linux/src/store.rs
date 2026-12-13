@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,19 +23,31 @@ const MAX_LIST_ENTRIES: usize = 512;
 #[derive(Debug, Clone)]
 pub struct LinuxDurableStore {
     cancel_flag: Arc<AtomicBool>,
+    progress_bytes: Arc<AtomicU64>,
 }
 
 impl Default for LinuxDurableStore {
     fn default() -> Self {
         Self {
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            progress_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 }
 
 impl LinuxDurableStore {
     pub fn with_cancel_flag(cancel_flag: Arc<AtomicBool>) -> Self {
-        Self { cancel_flag }
+        Self {
+            cancel_flag,
+            progress_bytes: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn with_controls(cancel_flag: Arc<AtomicBool>, progress_bytes: Arc<AtomicU64>) -> Self {
+        Self {
+            cancel_flag,
+            progress_bytes,
+        }
     }
 }
 
@@ -127,6 +139,7 @@ struct LinuxPartSink {
     file: Option<File>,
     written_pos: u64,
     cancel_flag: Arc<AtomicBool>,
+    progress_bytes: Arc<AtomicU64>,
 }
 
 impl DownloadSink for LinuxPartSink {
@@ -147,6 +160,7 @@ impl DownloadSink for LinuxPartSink {
         })?;
         self.file = Some(f);
         self.written_pos = 0;
+        self.progress_bytes.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -176,6 +190,7 @@ impl DownloadSink for LinuxPartSink {
         })?;
         self.file = Some(f);
         self.written_pos = offset;
+        self.progress_bytes.store(offset, Ordering::Relaxed);
         Ok(())
     }
 
@@ -187,6 +202,8 @@ impl DownloadSink for LinuxPartSink {
         f.write_all(bytes)
             .map_err(|e| VelruError::new(ErrorCode::Io, format!("USB write error: {e}")))?;
         self.written_pos = self.written_pos.saturating_add(bytes.len() as u64);
+        self.progress_bytes
+            .store(self.written_pos, Ordering::Relaxed);
         Ok(())
     }
 
@@ -471,6 +488,7 @@ impl DurableUsbStore for LinuxDurableStore {
             file: None,
             written_pos: 0,
             cancel_flag: Arc::clone(&self.cancel_flag),
+            progress_bytes: Arc::clone(&self.progress_bytes),
         }))
     }
 }

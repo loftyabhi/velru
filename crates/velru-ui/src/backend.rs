@@ -9,14 +9,15 @@ use velru_core::error::{ErrorCode, VelruError};
 use velru_core::handoff::BootPlan;
 use velru_core::ipc::{HelperPayload, HelperRequest};
 use velru_core::library::ReconcileOutcome;
-use velru_core::model::{DoctorReport, RecoveryReport};
+use velru_core::model::{DoctorReport, NetworkStatusSummary, RecoveryReport};
 use velru_core::verification::ImageReceipt;
 use velru_linux::{
-    is_helper_socket_ready, LinuxDeviceProbe, LinuxDurableStore, LinuxHelperClient,
-    LinuxMountAdapter, DEFAULT_HELPER_SOCKET,
+    apply_live_keyboard_layout, is_helper_socket_ready, LinuxDeviceProbe, LinuxDurableStore,
+    LinuxHelperClient, LinuxMountAdapter, LinuxNetworkAdapter, DEFAULT_HELPER_SOCKET,
 };
 
 const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(3600);
+const FAST_CTRL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct SystemSnapshot {
@@ -28,6 +29,7 @@ pub struct SystemSnapshot {
     pub jobs: Vec<JobRecord>,
     pub library: Vec<ImageReceipt>,
     pub ventoy_status: Option<Map<String, Value>>,
+    pub network: Option<NetworkStatusSummary>,
     pub notice: Option<String>,
 }
 
@@ -52,7 +54,20 @@ pub trait VelruBackend: Send + Sync {
         expected_sha256: Option<&str>,
         acknowledge_unverified: bool,
     ) -> Result<(JobRecord, ImageReceipt), VelruError>;
+    fn list_local_isos(&self) -> Result<Vec<String>, VelruError>;
+    fn import_local_iso(
+        &self,
+        managed_rel_path: &str,
+        expected_sha256: Option<&str>,
+        acknowledge_unverified: bool,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError>;
     fn cancel_job(&self, job_id: &str) -> Result<JobRecord, VelruError>;
+    fn transfer_progress(&self) -> Result<u64, VelruError>;
+    fn pause_active_transfer(&self) -> Result<(), VelruError>;
+    fn network_status(&self) -> Result<NetworkStatusSummary, VelruError>;
+    fn connect_wifi(&self, ssid: &str, passphrase: String) -> Result<(), VelruError>;
+    fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError>;
+    fn apply_keyboard_layout(&self, label: &str) -> Result<String, VelruError>;
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +126,7 @@ impl VelruBackend for LiveBackend {
                     Ok(HelperPayload::VentoyStatus(v)) => Some(v),
                     _ => None,
                 };
+                let network = LinuxNetworkAdapter.status_and_scan().ok();
                 return Ok(SystemSnapshot {
                     doctor: *doctor,
                     catalogue_freshness,
@@ -120,6 +136,7 @@ impl VelruBackend for LiveBackend {
                     jobs,
                     library,
                     ventoy_status,
+                    network,
                     notice: None,
                 });
             }
@@ -135,6 +152,7 @@ impl VelruBackend for LiveBackend {
             jobs: Vec::new(),
             library: Vec::new(),
             ventoy_status: None,
+            network: None,
             notice: Some(
                 "Privileged helper socket is inactive; running read-only host inspection."
                     .to_string(),
@@ -243,6 +261,35 @@ impl VelruBackend for LiveBackend {
         })
     }
 
+    fn list_local_isos(&self) -> Result<Vec<String>, VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        match client.call(HelperRequest::ListLocalIsos)? {
+            HelperPayload::LocalIsos(items) => Ok(items),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected helper payload for list_local_isos",
+            )),
+        }
+    }
+
+    fn import_local_iso(
+        &self,
+        managed_rel_path: &str,
+        expected_sha256: Option<&str>,
+        acknowledge_unverified: bool,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        self.run_transfer(HelperRequest::ImportLocalIso {
+            managed_rel_path: managed_rel_path.to_string(),
+            expected_sha256: expected_sha256.map(str::to_string),
+            acknowledge_unverified,
+        })
+    }
+
     fn cancel_job(&self, job_id: &str) -> Result<JobRecord, VelruError> {
         let client = self.helper_client().ok_or_else(|| {
             VelruError::new(
@@ -259,6 +306,54 @@ impl VelruBackend for LiveBackend {
                 "Unexpected helper payload for cancel job",
             )),
         }
+    }
+
+    fn transfer_progress(&self) -> Result<u64, VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        match client.call_with_timeout(HelperRequest::TransferProgress, FAST_CTRL_TIMEOUT)? {
+            HelperPayload::Progress { written_bytes } => Ok(written_bytes),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected helper payload for transfer progress",
+            )),
+        }
+    }
+
+    fn pause_active_transfer(&self) -> Result<(), VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        match client.call_with_timeout(HelperRequest::PauseActiveTransfer, FAST_CTRL_TIMEOUT)? {
+            HelperPayload::Ack => Ok(()),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected helper payload for pause active transfer",
+            )),
+        }
+    }
+
+    fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
+        LinuxNetworkAdapter.status_and_scan()
+    }
+
+    fn connect_wifi(&self, ssid: &str, passphrase: String) -> Result<(), VelruError> {
+        LinuxNetworkAdapter.connect_wifi(ssid, passphrase)
+    }
+
+    fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError> {
+        LinuxNetworkAdapter.disconnect_wifi_or_offline()
+    }
+
+    fn apply_keyboard_layout(&self, label: &str) -> Result<String, VelruError> {
+        apply_live_keyboard_layout(label).map(str::to_string)
     }
 }
 

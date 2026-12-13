@@ -161,3 +161,30 @@ pub struct Inventory {
     pub live_medium: Option<LiveMediaBacking>,
     pub observed_markers: Vec<ObservedUsbMarker>,
 }
+
+/// Active host network link category (`P9-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkConnectionKind {
+    Ethernet,
+    Wifi,
+    Offline,
+}
+
+/// Redacted nearby Wi-Fi network discovered via NetworkManager (`P9-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiAccessPoint {
+    pub ssid: String,
+    pub signal: u8,
+    pub security: String,
+    pub active: bool,
+}
+
+/// Summary of active host connectivity and nearby wireless networks (`P9-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkStatusSummary {
+    pub nm_available: bool,
+    pub kind: NetworkConnectionKind,
+    pub active_wifi_ssid: Option<String>,
+    pub wifi_networks: Vec<WifiAccessPoint>,
+}
