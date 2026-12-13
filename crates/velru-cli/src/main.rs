@@ -787,7 +787,7 @@ fn main() -> ExitCode {
                 }
             }
             JobsSubcommand::Resume { job_id, json } => {
-                match resume_job(&probe, &mounter, &http, &store, &job_id, None) {
+                match resume_job(&probe, &mounter, &http, &verifier, &store, &job_id, None) {
                     Ok((job, receipt)) => {
                         if json {
                             println!(

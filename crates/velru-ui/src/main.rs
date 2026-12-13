@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use slint::ComponentHandle;
 use velru_linux::DEFAULT_HELPER_SOCKET;
@@ -25,7 +25,7 @@ fn parse_helper_socket_arg() -> PathBuf {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let socket = parse_helper_socket_arg();
-    let backend = Rc::new(LiveBackend::new(socket));
+    let backend = Arc::new(LiveBackend::new(socket));
     let window = AppWindow::new()?;
     let _controller = AppController::attach(&window, backend)?;
     window.run()?;

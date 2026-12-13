@@ -10,7 +10,9 @@ use velru_core::app::{
     restore_ventoy_backup_cmd, resume_job, sync_ventoy_config_cmd,
 };
 use velru_core::catalogue::embedded_fixture_catalogue;
-use velru_core::download::{evaluate_http_response, HttpResponseAction, JobState, ResumePlan};
+use velru_core::download::{
+    evaluate_http_response, HttpResponseAction, JobRecord, JobState, ResumePlan,
+};
 use velru_core::error::{ErrorCode, VelruError};
 use velru_core::handoff::{
     restore_ventoy_backup, sync_ventoy_config, BootPlanMode, VELRU_LAUNCHER_ISO_MENU_PATH,
@@ -658,17 +660,152 @@ fn p5_01_http_range_interrupt_and_resume_recovery_matrix() {
     assert_eq!(jobs[0].state, JobState::Paused);
     assert_eq!(jobs[0].durable_offset, 16);
 
+    let id = &jobs[0].job_id;
+    let record = format!("state/jobs/{id}.json");
+    let saved = store.get(&record).unwrap();
+    let mut forged = jobs[0].clone();
+    forged.staging_rel_path = "bootable/velru-launcher.iso".into();
+    store.put(&record, &serde_json::to_vec(&forged).unwrap());
+    assert_eq!(
+        cancel_job(&probe, &mounter, &store, id).unwrap_err().code,
+        ErrorCode::InvalidManagedPath
+    );
+    let mut forged = jobs[0].clone();
+    forged.expected_sha256 = Some("0".repeat(64));
+    store.put(&record, &serde_json::to_vec(&forged).unwrap());
+    assert_eq!(
+        resume_job(&probe, &mounter, &http, &verifier, &store, id, None)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyRejected
+    );
+    assert_eq!(
+        velru_core::app::transfer_embedded_release(
+            &probe,
+            &mounter,
+            &http,
+            &verifier,
+            &store,
+            &forged.release_id,
+            Some(id)
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::PolicyRejected
+    );
+
+    // Remaining resume cases: forged cross-namespace trust tier, forged terminal state, CRLF ETag, and forged URL.
+    let mut forged_tier = jobs[0].clone();
+    forged_tier.trust_tier = Some(velru_core::verification::TrustTier::Unverified);
+    store.put(&record, &serde_json::to_vec(&forged_tier).unwrap());
+    assert_eq!(
+        resume_job(&probe, &mounter, &http, &verifier, &store, id, None)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyRejected
+    );
+
+    let mut forged_ready = jobs[0].clone();
+    forged_ready.state = JobState::Ready;
+    store.put(&record, &serde_json::to_vec(&forged_ready).unwrap());
+    assert_eq!(
+        resume_job(&probe, &mounter, &http, &verifier, &store, id, None)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyRejected
+    );
+
+    // Control characters inside USB checkpoint ETag are stripped instead of crashing or injecting headers.
+    let mut forged_etag = serde_json::from_slice::<JobRecord>(&saved).unwrap();
+    forged_etag.strong_etag = Some("\"evil\"\r\nX-Injected: 1".to_string());
+    store.put(&record, &serde_json::to_vec(&forged_etag).unwrap());
+    let fresh_resume_err =
+        resume_job(&probe, &mounter, &http, &verifier, &store, id, None).unwrap_err();
+    assert_eq!(fresh_resume_err.code, ErrorCode::ImageHashMismatch);
+
+    // Custom checkpoint validation rejects non-HTTPS URLs, unacknowledged checkpoints, and rejected tier.
+    let custom_id = "custom-1700000100";
+    let custom_record = format!("state/jobs/{custom_id}.json");
+    let custom_job = JobRecord {
+        schema_version: 1,
+        job_id: custom_id.to_string(),
+        release_id: "custom-url-1700000100".to_string(),
+        source_url_redacted: "http://127.0.0.1/evil.iso".to_string(),
+        source_url_fetch: "http://127.0.0.1/evil.iso".to_string(),
+        expected_size: None,
+        expected_sha256: None,
+        strong_etag: None,
+        durable_offset: 0,
+        state: JobState::Paused,
+        attempts: 1,
+        created_at_unix: 1_700_000_100,
+        updated_at_unix: 1_700_000_100,
+        error_code: None,
+        error_message: None,
+        staging_rel_path: format!("downloads/{custom_id}.part"),
+        generated_image_name: None,
+        trust_tier: Some(velru_core::verification::TrustTier::Unverified),
+        verification_method: velru_core::verification::VerificationMethod::None,
+        signer_fingerprint: None,
+        trusted_catalogue_version: None,
+        explicit_acknowledgement: true,
+        compatibility_evidence_ids: vec![],
+    };
+    store.put(&custom_record, &serde_json::to_vec(&custom_job).unwrap());
+    assert_eq!(
+        resume_job(&probe, &mounter, &http, &verifier, &store, custom_id, None)
+            .unwrap_err()
+            .code,
+        ErrorCode::TlsInvalid
+    );
+    let mut forged_custom_ssrf = custom_job.clone();
+    forged_custom_ssrf.source_url_fetch = "https://127.0.0.1/evil.iso".to_string();
+    store.put(
+        &custom_record,
+        &serde_json::to_vec(&forged_custom_ssrf).unwrap(),
+    );
+    assert_eq!(
+        resume_job(&probe, &mounter, &http, &verifier, &store, custom_id, None)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyRejected
+    );
+    let mut forged_custom_rej = custom_job.clone();
+    forged_custom_rej.source_url_fetch = "https://example.org/evil.iso".to_string();
+    forged_custom_rej.trust_tier = Some(velru_core::verification::TrustTier::Rejected);
+    store.put(
+        &custom_record,
+        &serde_json::to_vec(&forged_custom_rej).unwrap(),
+    );
+    assert_eq!(
+        resume_job(&probe, &mounter, &http, &verifier, &store, custom_id, None)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyRejected
+    );
+
+    store.put(&record, &saved);
     // Resuming reaches full bytes, checks official Debian SHA-256 -> rejects mismatch without publishing!
-    let resume_err =
-        resume_job(&probe, &mounter, &http, &store, &jobs[0].job_id, None).unwrap_err();
+    let resume_err = resume_job(
+        &probe,
+        &mounter,
+        &http,
+        &verifier,
+        &store,
+        &jobs[0].job_id,
+        None,
+    )
+    .unwrap_err();
     assert_eq!(resume_err.code, ErrorCode::ImageHashMismatch);
     assert!(velru_core::app::list_library(&probe, &mounter, &store)
         .unwrap()
         .is_empty());
 
-    // Canceling deletes `.part` staging cleanly.
+    // Canceling deletes `.part` staging and clears ETag/offset cleanly.
     let cancelled = cancel_job(&probe, &mounter, &store, &jobs[0].job_id).unwrap();
     assert_eq!(cancelled.state, JobState::Failed);
+    assert!(cancelled.strong_etag.is_none());
+    assert_eq!(cancelled.durable_offset, 0);
     assert!(store.get(&jobs[0].staging_rel_path).is_none());
 }
 

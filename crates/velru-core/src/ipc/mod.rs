@@ -10,17 +10,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::app::{
-    execute_reboot_plan, inspect_doctor, inspect_recovery, inspect_status, inspect_ventoy_status,
-    list_jobs, list_library, prepare_boot_plan, reconcile_usb_state, restore_ventoy_backup_cmd,
-    sync_ventoy_config_cmd, verify_published_image,
+    cancel_job, execute_reboot_plan, import_custom_url, inspect_doctor, inspect_recovery,
+    inspect_status, inspect_ventoy_status, list_jobs, list_library, prepare_boot_plan,
+    reconcile_usb_state, restore_ventoy_backup_cmd, sync_ventoy_config_cmd,
+    transfer_embedded_release, verify_published_image,
 };
 use crate::download::JobRecord;
 use crate::error::{ErrorCode, VelruError};
 use crate::handoff::{BootPlan, BootPlanMode, VentoySyncReport};
 use crate::library::ReconcileOutcome;
 use crate::model::{DoctorReport, RecoveryReport, StatusReport};
-use crate::ports::{DeviceProbe, DurableUsbStore, RebootPort, RecoveryStore, UsbMountPort};
-use crate::verification::ImageReceipt;
+use crate::policy::{validate_url, UrlPolicy};
+use crate::ports::{
+    DeviceProbe, DurableUsbStore, HttpDownloadPort, RebootPort, RecoveryStore,
+    SignatureVerifierPort, UsbMountPort,
+};
+use crate::verification::{is_valid_sha256_hex, ImageReceipt};
 
 /// Wire schema version for privilege-separated helper IPC.
 pub const HELPER_IPC_SCHEMA_VERSION: u32 = 1;
@@ -69,6 +74,18 @@ pub enum HelperRequest {
         confirm: bool,
         dry_run: bool,
     },
+    TransferEmbeddedRelease {
+        release_id: String,
+        resume_job_id: Option<String>,
+    },
+    ImportCustomUrl {
+        url: String,
+        expected_sha256: Option<String>,
+        acknowledge_unverified: bool,
+    },
+    CancelJob {
+        job_id: String,
+    },
 }
 
 /// Response payload returned by the privileged helper on success.
@@ -85,6 +102,11 @@ pub enum HelperPayload {
     VentoyStatus(Map<String, Value>),
     VentoyReport(VentoySyncReport),
     BootPlan(Box<BootPlan>),
+    TransferResult {
+        job: Box<JobRecord>,
+        receipt: Box<ImageReceipt>,
+    },
+    Job(Box<JobRecord>),
 }
 
 /// Envelope returned from privileged helper -> unprivileged frontend.
@@ -144,6 +166,40 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
         HelperRequest::ConfirmReboot { plan_id, .. } => {
             validate_opaque_id(plan_id, "plan_id")?;
         }
+        HelperRequest::TransferEmbeddedRelease {
+            release_id,
+            resume_job_id,
+        } => {
+            validate_opaque_id(release_id, "release_id")?;
+            if let Some(job_id) = resume_job_id {
+                validate_opaque_id(job_id, "resume_job_id")?;
+            }
+        }
+        HelperRequest::ImportCustomUrl {
+            url,
+            expected_sha256,
+            ..
+        } => {
+            if url.len() > 2048 {
+                return Err(VelruError::new(
+                    ErrorCode::PolicyRejected,
+                    "URL exceeds maximum IPC length",
+                ));
+            }
+            validate_url(url, &UrlPolicy::StrictPublicHttps)?;
+            if let Some(sha) = expected_sha256 {
+                let lower = sha.trim().to_ascii_lowercase();
+                if !is_valid_sha256_hex(&lower) {
+                    return Err(VelruError::new(
+                        ErrorCode::PolicyRejected,
+                        "Expected SHA-256 must be 64 hexadecimal characters",
+                    ));
+                }
+            }
+        }
+        HelperRequest::CancelJob { job_id } => {
+            validate_opaque_id(job_id, "job_id")?;
+        }
         HelperRequest::Status
         | HelperRequest::Doctor
         | HelperRequest::RecoveryReconcile { .. }
@@ -194,6 +250,9 @@ fn reject_unknown_ipc_keys(raw: &[u8]) -> Result<(), VelruError> {
         "library_verify" => &["op", "image_id"],
         "prepare_boot_plan" => &["op", "image_id", "experimental_default"],
         "confirm_reboot" => &["op", "plan_id", "confirm", "dry_run"],
+        "transfer_embedded_release" => &["op", "release_id", "resume_job_id"],
+        "import_custom_url" => &["op", "url", "expected_sha256", "acknowledge_unverified"],
+        "cancel_job" => &["op", "job_id"],
         other => {
             return Err(VelruError::new(
                 ErrorCode::PolicyRejected,
@@ -271,6 +330,15 @@ pub fn read_framed_bytes(reader: &mut dyn Read) -> Result<Vec<u8>, VelruError> {
     Ok(buf)
 }
 
+fn redact_job_for_ipc(mut job: JobRecord) -> JobRecord {
+    // Keep private resume material and untrusted raw error text on the USB.
+    job.source_url_fetch.clear();
+    job.source_url_redacted.clear();
+    job.error_message = None;
+    job.strong_etag = None;
+    job
+}
+
 /// Execute a validated [`HelperRequestEnvelope`] inside the privileged helper boundary.
 ///
 /// Re-verifies every hardware, safety, path, digest, and confirmation invariant cleanly without trusting client assertions.
@@ -281,6 +349,21 @@ pub fn dispatch_helper_request(
     scanner: &dyn RecoveryStore,
     store: &dyn DurableUsbStore,
     rebooter: &dyn RebootPort,
+) -> HelperResponseEnvelope {
+    dispatch_helper_request_with_ports(env, probe, mounter, scanner, store, rebooter, None, None)
+}
+
+/// Execute a validated [`HelperRequestEnvelope`] with optional HTTP and signature-verification ports.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_helper_request_with_ports(
+    env: &HelperRequestEnvelope,
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    scanner: &dyn RecoveryStore,
+    store: &dyn DurableUsbStore,
+    rebooter: &dyn RebootPort,
+    http: Option<&dyn HttpDownloadPort>,
+    verifier: Option<&dyn SignatureVerifierPort>,
 ) -> HelperResponseEnvelope {
     if let Err(err) = validate_helper_request(env) {
         return HelperResponseEnvelope::Err {
@@ -302,15 +385,8 @@ pub fn dispatch_helper_request(
             reconcile_usb_state(probe, mounter, store, *mount)
                 .map(|r| HelperPayload::RecoveryReconcile(Box::new(r)))
         }
-        HelperRequest::JobsList => list_jobs(probe, mounter, store).map(|mut jobs| {
-            // Keep private resume material on the USB, even for authorized peers.
-            for job in &mut jobs {
-                job.source_url_fetch.clear();
-                job.source_url_redacted.clear();
-                job.error_message = None;
-                job.strong_etag = None;
-            }
-            HelperPayload::JobsList(jobs)
+        HelperRequest::JobsList => list_jobs(probe, mounter, store).map(|jobs| {
+            HelperPayload::JobsList(jobs.into_iter().map(redact_job_for_ipc).collect())
         }),
         HelperRequest::LibraryList => {
             list_library(probe, mounter, store).map(HelperPayload::LibraryList)
@@ -347,6 +423,54 @@ pub fn dispatch_helper_request(
             dry_run,
         } => execute_reboot_plan(probe, mounter, store, rebooter, plan_id, *confirm, *dry_run)
             .map(|p| HelperPayload::BootPlan(Box::new(p))),
+        HelperRequest::TransferEmbeddedRelease {
+            release_id,
+            resume_job_id,
+        } => match (http, verifier) {
+            (Some(http_port), Some(sig_port)) => transfer_embedded_release(
+                probe,
+                mounter,
+                http_port,
+                sig_port,
+                store,
+                release_id,
+                resume_job_id.as_deref(),
+            )
+            .map(|(job, receipt)| HelperPayload::TransferResult {
+                job: Box::new(redact_job_for_ipc(job)),
+                receipt: Box::new(receipt),
+            }),
+            _ => Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Transfer ports unavailable in this helper context",
+            )),
+        },
+        HelperRequest::ImportCustomUrl {
+            url,
+            expected_sha256,
+            acknowledge_unverified,
+        } => match http {
+            Some(http_port) => import_custom_url(
+                probe,
+                mounter,
+                http_port,
+                store,
+                url,
+                expected_sha256.as_deref(),
+                *acknowledge_unverified,
+                None,
+            )
+            .map(|(job, receipt)| HelperPayload::TransferResult {
+                job: Box::new(redact_job_for_ipc(job)),
+                receipt: Box::new(receipt),
+            }),
+            None => Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "HTTP transfer port unavailable in this helper context",
+            )),
+        },
+        HelperRequest::CancelJob { job_id } => cancel_job(probe, mounter, store, job_id)
+            .map(|job| HelperPayload::Job(Box::new(redact_job_for_ipc(job)))),
     };
 
     match result {

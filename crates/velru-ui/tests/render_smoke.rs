@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
@@ -8,6 +9,7 @@ use slint::platform::software_renderer::{
 use slint::platform::Platform;
 use slint::{ComponentHandle, PhysicalSize};
 use velru_core::catalogue::{assess_compatibility, embedded_fixture_catalogue, CatalogueFreshness};
+use velru_core::download::JobRecord;
 use velru_core::error::VelruError;
 use velru_core::handoff::BootPlan;
 use velru_core::library::ReconcileOutcome;
@@ -97,6 +99,24 @@ impl VelruBackend for RenderStubBackend {
     fn confirm_reboot(&self, _id: &str, _dry: bool) -> Result<BootPlan, VelruError> {
         unreachable!()
     }
+    fn transfer_embedded_release(
+        &self,
+        _release_id: &str,
+        _resume_job_id: Option<&str>,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        unreachable!()
+    }
+    fn import_custom_url(
+        &self,
+        _url: &str,
+        _expected_sha256: Option<&str>,
+        _ack: bool,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        unreachable!()
+    }
+    fn cancel_job(&self, _job_id: &str) -> Result<JobRecord, VelruError> {
+        unreachable!()
+    }
 }
 
 struct OffscreenPlatform {
@@ -132,7 +152,7 @@ fn software_renderer_light_dark_1024x768_and_1366x768() {
     slint::platform::set_platform(platform).expect("set offscreen software platform");
 
     let app = AppWindow::new().expect("AppWindow");
-    let _ctrl = AppController::attach(&app, Rc::new(RenderStubBackend)).expect("attach");
+    let _ctrl = AppController::attach(&app, Arc::new(RenderStubBackend)).expect("attach");
     app.show().expect("show");
 
     let logic = app.global::<AppLogic>();

@@ -1,8 +1,10 @@
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Model};
 use velru_core::catalogue::{assess_compatibility, embedded_fixture_catalogue, CatalogueFreshness};
-use velru_core::error::VelruError;
+use velru_core::download::{JobRecord, JobState};
+use velru_core::error::{ErrorCode, VelruError};
 use velru_core::handoff::{BootPlan, BootPlanMode, BootPlanState};
 use velru_core::library::ReconcileOutcome;
 use velru_core::model::{
@@ -199,6 +201,33 @@ impl VelruBackend for StubBackend {
     fn confirm_reboot(&self, plan_id: &str, _dry_run: bool) -> Result<BootPlan, VelruError> {
         self.prepare_boot_plan(plan_id, false)
     }
+    fn transfer_embedded_release(
+        &self,
+        _release_id: &str,
+        _resume_job_id: Option<&str>,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Stub transfer unused",
+        ))
+    }
+    fn import_custom_url(
+        &self,
+        _url: &str,
+        _expected_sha256: Option<&str>,
+        _ack: bool,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Stub custom URL transfer unused",
+        ))
+    }
+    fn cancel_job(&self, _job_id: &str) -> Result<JobRecord, VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Stub cancel unused",
+        ))
+    }
 }
 
 fn init_testing() {
@@ -210,7 +239,7 @@ fn setup_theme_compatibility_and_fail_closed_host_flows() {
     init_testing();
     let window = AppWindow::new().expect("AppWindow");
     let _ctrl =
-        AppController::attach(&window, Rc::new(StubBackend::host_preview())).expect("attach");
+        AppController::attach(&window, Arc::new(StubBackend::host_preview())).expect("attach");
     let data = window.global::<AppData>();
     let logic = window.global::<AppLogic>();
     let theme = window.global::<Theme>();
@@ -297,7 +326,7 @@ fn expired_catalogue_blocks_smart_download_while_valid_usb_allows() {
     };
     let _ctrl = AppController::attach(
         &window,
-        Rc::new(StubBackend::live_usb(expired, 20_000_000_000)),
+        Arc::new(StubBackend::live_usb(expired, 20_000_000_000)),
     )
     .expect("attach");
     let data = window.global::<AppData>();
@@ -317,7 +346,7 @@ fn expired_catalogue_blocks_smart_download_while_valid_usb_allows() {
     };
     let _ctrl2 = AppController::attach(
         &fresh_window,
-        Rc::new(StubBackend::live_usb(fresh, 20_000_000_000)),
+        Arc::new(StubBackend::live_usb(fresh, 20_000_000_000)),
     )
     .expect("attach fresh");
     let data2 = fresh_window.global::<AppData>();
@@ -329,7 +358,7 @@ fn handoff_blocks_untrusted_image_under_secure_boot_and_scenario_flows_work() {
     init_testing();
     let window = AppWindow::new().expect("AppWindow");
     let _ctrl =
-        AppController::attach(&window, Rc::new(StubBackend::host_preview())).expect("attach");
+        AppController::attach(&window, Arc::new(StubBackend::host_preview())).expect("attach");
     let data = window.global::<AppData>();
     let logic = window.global::<AppLogic>();
 
@@ -363,7 +392,8 @@ fn handoff_blocks_untrusted_image_under_secure_boot_and_scenario_flows_work() {
 fn sharing_is_explicit_live_only_and_never_counts_preview_downloads() {
     init_testing();
     let window = AppWindow::new().unwrap();
-    let _controller = AppController::attach(&window, Rc::new(StubBackend::host_preview())).unwrap();
+    let _controller =
+        AppController::attach(&window, Arc::new(StubBackend::host_preview())).unwrap();
     let data = window.global::<AppData>();
     let logic = window.global::<AppLogic>();
     logic.invoke_navigate("settings".into());
@@ -374,7 +404,7 @@ fn sharing_is_explicit_live_only_and_never_counts_preview_downloads() {
     let live = AppWindow::new().unwrap();
     let _live_controller = AppController::attach(
         &live,
-        Rc::new(StubBackend::live_usb(
+        Arc::new(StubBackend::live_usb(
             CatalogueFreshness::EmbeddedBaseline,
             20_000_000_000,
         )),
@@ -403,7 +433,6 @@ fn sharing_is_explicit_live_only_and_never_counts_preview_downloads() {
 
 #[test]
 fn persisted_checkpoints_exclude_secrets_and_cannot_simulate_live_success() {
-    use velru_core::download::{JobRecord, JobState};
     init_testing();
     let mut stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
     let job = JobRecord {
@@ -443,7 +472,7 @@ fn persisted_checkpoints_exclude_secrets_and_cannot_simulate_live_success() {
         },
     ];
     let window = AppWindow::new().unwrap();
-    let _controller = AppController::attach(&window, Rc::new(stub)).unwrap();
+    let _controller = AppController::attach(&window, Arc::new(stub)).unwrap();
     let data = window.global::<AppData>();
     let logic = window.global::<AppLogic>();
     let jobs = data.get_saved_jobs();
@@ -456,4 +485,366 @@ fn persisted_checkpoints_exclude_secrets_and_cannot_simulate_live_success() {
     logic.invoke_finish_demo_verification();
     assert!(!data.get_has_job());
     assert_eq!(data.get_library_items().row_count(), 0);
+}
+
+#[derive(Default)]
+struct RecordingLiveState {
+    snapshot: Option<SystemSnapshot>,
+    calls: Vec<String>,
+    fail_transfer: bool,
+}
+
+struct RecordingLiveBackend {
+    inner: Mutex<RecordingLiveState>,
+}
+
+impl RecordingLiveBackend {
+    fn new(snap: SystemSnapshot) -> Self {
+        Self {
+            inner: Mutex::new(RecordingLiveState {
+                snapshot: Some(snap),
+                calls: Vec::new(),
+                fail_transfer: false,
+            }),
+        }
+    }
+
+    fn set_fail_transfer(&self, fail: bool) {
+        self.inner.lock().unwrap().fail_transfer = fail;
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.inner.lock().unwrap().calls.clone()
+    }
+}
+
+impl VelruBackend for RecordingLiveBackend {
+    fn snapshot(&self) -> Result<SystemSnapshot, VelruError> {
+        Ok(self.inner.lock().unwrap().snapshot.clone().unwrap())
+    }
+    fn reconcile_usb(&self) -> Result<ReconcileOutcome, VelruError> {
+        Ok(ReconcileOutcome {
+            completed: Vec::new(),
+            quarantined: Vec::new(),
+            pending_resumable: Vec::new(),
+        })
+    }
+    fn verify_image(&self, image_id: &str) -> Result<ImageReceipt, VelruError> {
+        StubBackend {
+            snapshot: self.snapshot()?,
+        }
+        .verify_image(image_id)
+    }
+    fn prepare_boot_plan(
+        &self,
+        image_id: &str,
+        experimental_default: bool,
+    ) -> Result<BootPlan, VelruError> {
+        StubBackend {
+            snapshot: self.snapshot()?,
+        }
+        .prepare_boot_plan(image_id, experimental_default)
+    }
+    fn confirm_reboot(&self, plan_id: &str, dry_run: bool) -> Result<BootPlan, VelruError> {
+        StubBackend {
+            snapshot: self.snapshot()?,
+        }
+        .confirm_reboot(plan_id, dry_run)
+    }
+    fn transfer_embedded_release(
+        &self,
+        release_id: &str,
+        resume_job_id: Option<&str>,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        std::thread::sleep(Duration::from_millis(20));
+        let mut g = self.inner.lock().unwrap();
+        g.calls.push(format!(
+            "transfer:{release_id}:resume={}",
+            resume_job_id.unwrap_or("none")
+        ));
+        if g.fail_transfer {
+            return Err(VelruError::new(
+                ErrorCode::Io,
+                "Simulated helper network drop",
+            ));
+        }
+        let receipt = ImageReceipt {
+            schema_version: 1,
+            image_id: "img-live-1".into(),
+            release_id: release_id.into(),
+            generated_name: "mint-live.iso".into(),
+            size_bytes: 3_000_000_000,
+            actual_sha256: "b".repeat(64),
+            trust_tier: TrustTier::PublisherVerified,
+            verification_method: VerificationMethod::OpenPgpChecksumFile,
+            signer_fingerprint: Some("AABB".into()),
+            trusted_catalogue_version: Some(1),
+            verified_at_unix: 100,
+            explicit_acknowledgement: false,
+            compatibility_evidence_ids: vec!["ev-1".into()],
+        };
+        let snap = g.snapshot.as_mut().unwrap();
+        snap.jobs
+            .retain(|j| Some(j.job_id.as_str()) != resume_job_id);
+        snap.library.push(receipt.clone());
+        let job = JobRecord {
+            schema_version: 1,
+            job_id: resume_job_id.unwrap_or("job-new-1").into(),
+            release_id: release_id.into(),
+            source_url_redacted: String::new(),
+            source_url_fetch: String::new(),
+            expected_size: Some(3_000_000_000),
+            expected_sha256: Some("b".repeat(64)),
+            strong_etag: None,
+            durable_offset: 3_000_000_000,
+            state: JobState::Ready,
+            attempts: 1,
+            created_at_unix: 1,
+            updated_at_unix: 2,
+            error_code: None,
+            error_message: None,
+            staging_rel_path: "downloads/job-1.part".into(),
+            generated_image_name: Some("mint-live.iso".into()),
+            trust_tier: Some(TrustTier::PublisherVerified),
+            verification_method: VerificationMethod::OpenPgpChecksumFile,
+            signer_fingerprint: Some("AABB".into()),
+            trusted_catalogue_version: Some(1),
+            explicit_acknowledgement: false,
+            compatibility_evidence_ids: vec!["ev-1".into()],
+        };
+        Ok((job, receipt))
+    }
+    fn import_custom_url(
+        &self,
+        url: &str,
+        expected_sha256: Option<&str>,
+        ack: bool,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        let mut g = self.inner.lock().unwrap();
+        g.calls.push(format!("import:{url}:ack={ack}"));
+        let tier = if expected_sha256.is_some() {
+            TrustTier::IntegrityChecked
+        } else {
+            TrustTier::Unverified
+        };
+        let receipt = ImageReceipt {
+            schema_version: 1,
+            image_id: "img-custom-1".into(),
+            release_id: "custom-url".into(),
+            generated_name: "custom-url.iso".into(),
+            size_bytes: 2_000_000_000,
+            actual_sha256: "c".repeat(64),
+            trust_tier: tier,
+            verification_method: if expected_sha256.is_some() {
+                VerificationMethod::UserSha256
+            } else {
+                VerificationMethod::None
+            },
+            signer_fingerprint: None,
+            trusted_catalogue_version: None,
+            verified_at_unix: 101,
+            explicit_acknowledgement: ack,
+            compatibility_evidence_ids: Vec::new(),
+        };
+        g.snapshot.as_mut().unwrap().library.push(receipt.clone());
+        let job = JobRecord {
+            schema_version: 1,
+            job_id: "job-custom-1".into(),
+            release_id: "custom-url".into(),
+            source_url_redacted: String::new(),
+            source_url_fetch: String::new(),
+            expected_size: None,
+            expected_sha256: expected_sha256.map(str::to_string),
+            strong_etag: None,
+            durable_offset: 2_000_000_000,
+            state: JobState::Ready,
+            attempts: 1,
+            created_at_unix: 1,
+            updated_at_unix: 2,
+            error_code: None,
+            error_message: None,
+            staging_rel_path: "downloads/job-custom-1.part".into(),
+            generated_image_name: Some("custom-url.iso".into()),
+            trust_tier: Some(tier),
+            verification_method: receipt.verification_method,
+            signer_fingerprint: None,
+            trusted_catalogue_version: None,
+            explicit_acknowledgement: ack,
+            compatibility_evidence_ids: Vec::new(),
+        };
+        Ok((job, receipt))
+    }
+    fn cancel_job(&self, job_id: &str) -> Result<JobRecord, VelruError> {
+        let mut g = self.inner.lock().unwrap();
+        g.calls.push(format!("cancel:{job_id}"));
+        g.snapshot
+            .as_mut()
+            .unwrap()
+            .jobs
+            .retain(|j| j.job_id != job_id);
+        Ok(JobRecord {
+            schema_version: 1,
+            job_id: job_id.into(),
+            release_id: "linuxmint-22.3-cinnamon-x86_64".into(),
+            source_url_redacted: String::new(),
+            source_url_fetch: String::new(),
+            expected_size: Some(3_000_000_000),
+            expected_sha256: None,
+            strong_etag: None,
+            durable_offset: 0,
+            state: JobState::Failed,
+            attempts: 1,
+            created_at_unix: 1,
+            updated_at_unix: 3,
+            error_code: Some(ErrorCode::PolicyRejected),
+            error_message: None,
+            staging_rel_path: "downloads/job-1.part".into(),
+            generated_image_name: None,
+            trust_tier: None,
+            verification_method: VerificationMethod::None,
+            signer_fingerprint: None,
+            trusted_catalogue_version: None,
+            explicit_acknowledgement: false,
+            compatibility_evidence_ids: Vec::new(),
+        })
+    }
+}
+
+fn wait_for_transfer(ctrl: &AppController) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if ctrl.poll_transfer() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for background transfer completion");
+}
+
+#[test]
+fn live_helper_embedded_download_resume_and_cancel_work_nonblocking() {
+    init_testing();
+    let mut stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let release_id = stub.snapshot.catalogue[0].0.release_id.clone();
+    stub.snapshot.jobs = vec![JobRecord {
+        schema_version: 1,
+        job_id: "job-paused-1".into(),
+        release_id: release_id.clone(),
+        source_url_redacted: String::new(),
+        source_url_fetch: String::new(),
+        expected_size: Some(500),
+        expected_sha256: Some("a".repeat(64)),
+        strong_etag: None,
+        durable_offset: 100,
+        state: JobState::Paused,
+        attempts: 1,
+        created_at_unix: 1,
+        updated_at_unix: 10,
+        error_code: None,
+        error_message: None,
+        staging_rel_path: "downloads/job-paused-1.part".into(),
+        generated_image_name: None,
+        trust_tier: None,
+        verification_method: VerificationMethod::None,
+        signer_fingerprint: None,
+        trusted_catalogue_version: None,
+        explicit_acknowledgement: false,
+        compatibility_evidence_ids: Vec::new(),
+    }];
+    let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
+    let window = AppWindow::new().expect("AppWindow");
+    let ctrl = AppController::attach(&window, backend.clone()).expect("attach");
+    let data = window.global::<AppData>();
+    let logic = window.global::<AppLogic>();
+
+    // Start live download returns immediately without blocking UI thread.
+    logic.invoke_start_download();
+    assert!(data.get_has_job());
+    assert!(!data.get_job_is_demo());
+    assert_eq!(data.get_page().as_str(), "library");
+    assert_eq!(data.get_job_state().as_str(), "downloading");
+    assert_eq!(data.get_job_percent(), 20);
+
+    wait_for_transfer(&ctrl);
+    assert_eq!(data.get_page().as_str(), "verification");
+    assert!(data.get_verify_passed());
+    assert!(!data.get_has_job());
+    assert_eq!(data.get_library_items().row_count(), 1);
+    assert!(backend
+        .calls()
+        .iter()
+        .any(|c| c == &format!("transfer:{release_id}:resume=job-paused-1")));
+
+    // Simulated failure updates job_state to failed and allows explicit cancel_job over IPC.
+    backend
+        .inner
+        .lock()
+        .unwrap()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .jobs
+        .push(JobRecord {
+            schema_version: 1,
+            job_id: "job-paused-2".into(),
+            release_id: release_id.clone(),
+            source_url_redacted: String::new(),
+            source_url_fetch: String::new(),
+            expected_size: Some(500),
+            expected_sha256: None,
+            strong_etag: None,
+            durable_offset: 50,
+            state: JobState::Failed,
+            attempts: 1,
+            created_at_unix: 2,
+            updated_at_unix: 20,
+            error_code: None,
+            error_message: None,
+            staging_rel_path: "downloads/job-paused-2.part".into(),
+            generated_image_name: None,
+            trust_tier: None,
+            verification_method: VerificationMethod::None,
+            signer_fingerprint: None,
+            trusted_catalogue_version: None,
+            explicit_acknowledgement: false,
+            compatibility_evidence_ids: Vec::new(),
+        });
+    backend.set_fail_transfer(true);
+    logic.invoke_start_download();
+    wait_for_transfer(&ctrl);
+    assert_eq!(data.get_job_state().as_str(), "failed");
+    assert_eq!(data.get_saved_jobs().row_count(), 1);
+
+    logic.invoke_discard_job();
+    assert!(!data.get_has_job());
+    assert_eq!(data.get_saved_jobs().row_count(), 0);
+    assert!(backend.calls().iter().any(|c| c == "cancel:job-paused-2"));
+}
+
+#[test]
+fn live_helper_custom_url_import_is_nonblocking_and_blocks_secure_boot_handoff() {
+    init_testing();
+    let stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
+    let window = AppWindow::new().expect("AppWindow");
+    let ctrl = AppController::attach(&window, backend.clone()).expect("attach");
+    let data = window.global::<AppData>();
+    let logic = window.global::<AppLogic>();
+
+    logic.invoke_update_import_url("https://example.org/custom.iso".into());
+    logic.invoke_toggle_import_ack(true);
+    logic.invoke_submit_import_url();
+    assert!(data.get_has_job());
+    assert!(!data.get_job_is_demo());
+    assert_eq!(data.get_page().as_str(), "library");
+
+    wait_for_transfer(&ctrl);
+    assert_eq!(data.get_page().as_str(), "verification");
+    assert_eq!(data.get_library_items().row_count(), 1);
+    // Live Secure Boot Enabled blocks unverified custom ISO from Boot Handoff.
+    assert!(!data.get_handoff_eligible());
+    assert!(backend
+        .calls()
+        .iter()
+        .any(|c| c == "import:https://example.org/custom.iso:ack=true"));
 }

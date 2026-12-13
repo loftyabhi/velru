@@ -1,13 +1,15 @@
 use std::cell::RefCell;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
-use slint::{ComponentHandle, ModelRc, VecModel, Weak};
+use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel, Weak};
 use url::Url;
 use velru_core::catalogue::{
     CatalogueFreshness, CompatibilityAssessment, CompatibilitySupport, ReleaseEntry,
 };
-use velru_core::download::JobState;
+use velru_core::download::{JobRecord, JobState};
 use velru_core::error::VelruError;
 use velru_core::model::{BootMode, FirmwareMode, SecureBootState};
 use velru_core::policy::{validate_url, UrlPolicy};
@@ -63,9 +65,26 @@ struct SavedLibraryEntry {
     is_supported: bool,
 }
 
+enum LiveTransferTask {
+    Embedded {
+        release_id: String,
+        resume_job_id: Option<String>,
+    },
+    CustomUrl {
+        url: String,
+        expected_sha256: Option<String>,
+        acknowledge: bool,
+    },
+}
+
+struct LiveTransferOutcome {
+    label: String,
+    result: Result<(JobRecord, ImageReceipt), VelruError>,
+}
+
 struct ControllerState {
     reports: Reports,
-    backend: Rc<dyn VelruBackend>,
+    backend: Arc<dyn VelruBackend>,
     snapshot: SystemSnapshot,
     page: String,
     setup_step: i32,
@@ -83,6 +102,9 @@ struct ControllerState {
     import_ack: bool,
     fault_kind: String,
     job: Option<ActiveJob>,
+    active_job_id: Option<String>,
+    transfer_rx: Option<mpsc::Receiver<LiveTransferOutcome>>,
+    poll_timer: Timer,
     demo_library: Vec<SavedLibraryEntry>,
     selected_verify_id: Option<String>,
     pending_remove_id: Option<String>,
@@ -95,7 +117,7 @@ pub struct AppController {
 }
 
 impl AppController {
-    pub fn attach(window: &AppWindow, backend: Rc<dyn VelruBackend>) -> Result<Self, VelruError> {
+    pub fn attach(window: &AppWindow, backend: Arc<dyn VelruBackend>) -> Result<Self, VelruError> {
         let snapshot = backend.snapshot()?;
         let default_selected = pick_default_selected(&snapshot.catalogue, "Smart");
 
@@ -119,6 +141,9 @@ impl AppController {
             import_ack: false,
             fault_kind: "none".to_string(),
             job: None,
+            active_job_id: None,
+            transfer_rx: None,
+            poll_timer: Timer::default(),
             demo_library: Vec::new(),
             selected_verify_id: None,
             pending_remove_id: None,
@@ -132,6 +157,21 @@ impl AppController {
         controller.bind_callbacks(window);
         controller.sync_ui();
         Ok(controller)
+    }
+
+    pub fn poll_transfer(&self) -> bool {
+        let completed = {
+            let mut s = self.state.borrow_mut();
+            let done = poll_live_transfer(&mut s);
+            if done {
+                s.poll_timer.stop();
+            }
+            done
+        };
+        if completed {
+            self.sync_ui();
+        }
+        completed
     }
 
     pub fn sync_ui(&self) {
@@ -341,7 +381,11 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_start_download(move || {
                 let mut s = st.borrow_mut();
-                start_selected_download(&mut s);
+                if is_live_helper_session(&s) {
+                    start_live_selected_download(&st, &weak, &mut s);
+                } else {
+                    start_selected_download(&mut s);
+                }
                 if let Some(ui) = weak.upgrade() {
                     sync_window(&ui, &s);
                 }
@@ -353,7 +397,9 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_toggle_pause(move || {
                 let mut s = st.borrow_mut();
-                if let Some(job) = s.job.as_mut() {
+                if s.snapshot.helper_connected {
+                    s.toast = "Live transfers run to completion in the helper.".to_string();
+                } else if let Some(job) = s.job.as_mut() {
                     job.state = match job.state {
                         DemoJobState::Paused => DemoJobState::Downloading,
                         DemoJobState::Downloading => DemoJobState::Paused,
@@ -371,11 +417,13 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_advance_demo_download(move || {
                 let mut s = st.borrow_mut();
-                if let Some(job) = s.job.as_mut() {
-                    if matches!(job.state, DemoJobState::Downloading) {
-                        job.percent = (job.percent + 41).min(100);
-                        if job.percent >= 100 {
-                            job.state = DemoJobState::Verify;
+                if !s.snapshot.helper_connected {
+                    if let Some(job) = s.job.as_mut() {
+                        if job.is_demo && matches!(job.state, DemoJobState::Downloading) {
+                            job.percent = (job.percent + 41).min(100);
+                            if job.percent >= 100 {
+                                job.state = DemoJobState::Verify;
+                            }
                         }
                     }
                 }
@@ -416,8 +464,12 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_keep_partial(move || {
                 let mut s = st.borrow_mut();
-                if let Some(job) = s.job.as_mut() {
-                    job.state = DemoJobState::Paused;
+                if !s.snapshot.helper_connected {
+                    if let Some(job) = s.job.as_mut() {
+                        if job.is_demo {
+                            job.state = DemoJobState::Paused;
+                        }
+                    }
                 }
                 if let Some(ui) = weak.upgrade() {
                     ui.global::<AppData>().set_active_modal("none".into());
@@ -431,7 +483,39 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_discard_job(move || {
                 let mut s = st.borrow_mut();
-                s.job = None;
+                if is_live_helper_session(&s) {
+                    if s.transfer_rx.is_some() {
+                        s.toast = "Cannot discard while helper transfer is in progress.".to_string();
+                    } else {
+                        let job_id = s.active_job_id.take().or_else(|| {
+                            find_resumable_job_for_release(&s.snapshot.jobs, &s.selected_id)
+                                .map(|j| j.job_id.clone())
+                        });
+                        if let Some(id) = job_id {
+                            match s.backend.cancel_job(&id) {
+                                Ok(_) => {
+                                    if let Ok(snap) = s.backend.snapshot() {
+                                        s.reports.refresh(&snap);
+                                        s.snapshot = snap;
+                                    } else {
+                                        s.snapshot.jobs.retain(|j| j.job_id != id);
+                                    }
+                                    s.job = None;
+                                    s.toast = "Cancelled saved checkpoint and removed partial staging file."
+                                        .to_string();
+                                }
+                                Err(err) => {
+                                    s.active_job_id = Some(id);
+                                    s.toast = err.message;
+                                }
+                            }
+                        } else {
+                            s.job = None;
+                        }
+                    }
+                } else {
+                    s.job = None;
+                }
                 if let Some(ui) = weak.upgrade() {
                     ui.global::<AppData>().set_active_modal("none".into());
                     sync_window(&ui, &s);
@@ -444,7 +528,17 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_retry_download(move || {
                 let mut s = st.borrow_mut();
-                if let Some(job) = s.job.as_mut() {
+                if is_live_helper_session(&s) {
+                    if s.job
+                        .as_ref()
+                        .is_some_and(|j| j.id == "custom-url" && !j.is_demo)
+                        && !s.import_url.trim().is_empty()
+                    {
+                        start_live_custom_import(&st, &weak, &mut s);
+                    } else {
+                        start_live_selected_download(&st, &weak, &mut s);
+                    }
+                } else if let Some(job) = s.job.as_mut() {
                     if job.percent >= 100 {
                         job.percent = 0;
                     }
@@ -650,14 +744,19 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_refresh_diagnostics(move || {
                 let mut s = st.borrow_mut();
-                match s.backend.snapshot() {
-                    Ok(snap) => {
-                        s.reports.refresh(&snap);
-                        s.snapshot = snap;
-                        s.toast = "Diagnostics refreshed from live host probes.".to_string();
-                    }
-                    Err(err) => {
-                        s.toast = format!("Refresh failed: {}", err.message);
+                let transfer_done = poll_live_transfer(&mut s);
+                if transfer_done {
+                    s.poll_timer.stop();
+                } else {
+                    match s.backend.snapshot() {
+                        Ok(snap) => {
+                            s.reports.refresh(&snap);
+                            s.snapshot = snap;
+                            s.toast = "Diagnostics refreshed from live host probes.".to_string();
+                        }
+                        Err(err) => {
+                            s.toast = format!("Refresh failed: {}", err.message);
+                        }
                     }
                 }
                 if let Some(ui) = weak.upgrade() {
@@ -713,34 +812,13 @@ impl AppController {
                     }
                     return;
                 }
-                let hash_present = !s.import_hash.trim().is_empty();
-                let custom = ActiveJob {
-                    id: "custom-url".to_string(),
-                    name: "Custom ISO".to_string(),
-                    edition: String::new(),
-                    version: "User-provided image".to_string(),
-                    size_gib: 4.0,
-                    mark_text: "ISO".to_string(),
-                    mark_kind: "custom".to_string(),
-                    filename: "custom-image.iso".to_string(),
-                    percent: 18,
-                    state: DemoJobState::Downloading,
-                    trust_tier: if hash_present {
-                        TrustTier::IntegrityChecked
-                    } else {
-                        TrustTier::Unverified
-                    },
-                    sha256_note: if hash_present {
-                        "Supplied digest matched (demo)".to_string()
-                    } else {
-                        "Not supplied".to_string()
-                    },
-                    signature_note: "Not independently established".to_string(),
-                    source_note: "User-supplied HTTPS URL".to_string(),
-                    is_supported: false,
-                    is_demo: true,
-                };
-                start_job(&mut s, custom);
+                if is_live_helper_session(&s) {
+                    start_live_custom_import(&st, &weak, &mut s);
+                } else {
+                    let hash_present = !s.import_hash.trim().is_empty();
+                    let custom = custom_import_job(hash_present, 18, true);
+                    start_job(&mut s, custom);
+                }
                 if let Some(ui) = weak.upgrade() {
                     ui.global::<AppData>().set_import_toast("".into());
                     sync_window(&ui, &s);
@@ -972,6 +1050,268 @@ fn job_from_release(
             is_demo,
         }
     }
+}
+
+fn is_live_helper_session(s: &ControllerState) -> bool {
+    s.snapshot.helper_connected
+        && s.preview_boot_override.is_none()
+        && s.preview_capacity_override.is_none()
+}
+
+fn find_resumable_job_for_release<'a>(
+    jobs: &'a [JobRecord],
+    release_id: &str,
+) -> Option<&'a JobRecord> {
+    jobs.iter()
+        .filter(|j| {
+            j.schema_version == 1
+                && j.release_id == release_id
+                && matches!(j.state, JobState::Paused | JobState::Failed)
+                && !matches!(j.expected_size, Some(exp) if j.durable_offset > exp)
+        })
+        .max_by_key(|j| j.updated_at_unix)
+}
+
+fn custom_import_job(hash_present: bool, percent: i32, is_demo: bool) -> ActiveJob {
+    ActiveJob {
+        id: "custom-url".to_string(),
+        name: "Custom ISO".to_string(),
+        edition: String::new(),
+        version: "User-provided image".to_string(),
+        size_gib: 4.0,
+        mark_text: "ISO".to_string(),
+        mark_kind: "custom".to_string(),
+        filename: "custom-image.iso".to_string(),
+        percent,
+        state: DemoJobState::Downloading,
+        trust_tier: if hash_present {
+            TrustTier::IntegrityChecked
+        } else {
+            TrustTier::Unverified
+        },
+        sha256_note: if is_demo {
+            if hash_present {
+                "Supplied digest matched (demo)".to_string()
+            } else {
+                "Not supplied".to_string()
+            }
+        } else if hash_present {
+            "Pending helper SHA-256 verification".to_string()
+        } else {
+            "Unverified custom URL (helper transfer)".to_string()
+        },
+        signature_note: "Not independently established".to_string(),
+        source_note: "User-supplied HTTPS URL".to_string(),
+        is_supported: false,
+        is_demo,
+    }
+}
+
+fn start_live_selected_download(
+    st: &Rc<RefCell<ControllerState>>,
+    weak: &Weak<AppWindow>,
+    s: &mut ControllerState,
+) {
+    if s.mode == "Smart"
+        && matches!(
+            s.snapshot.catalogue_freshness,
+            CatalogueFreshness::Expired { .. }
+        )
+    {
+        s.toast = "Smart downloads require fresh signed catalogue metadata.".to_string();
+        return;
+    }
+    let Some(pair) = find_release(&s.snapshot.catalogue, &s.selected_id).cloned() else {
+        s.toast = "Select a release from the catalogue first.".to_string();
+        return;
+    };
+    let resumable = find_resumable_job_for_release(&s.snapshot.jobs, &pair.0.release_id).cloned();
+    let initial_percent = resumable
+        .as_ref()
+        .and_then(|j| {
+            j.expected_size
+                .filter(|&sz| sz > 0 && j.durable_offset <= sz)
+                .map(|sz| ((u128::from(j.durable_offset) * 100) / u128::from(sz)) as i32)
+        })
+        .unwrap_or(0);
+    let mut job = job_from_release(
+        Some(&pair),
+        initial_percent,
+        DemoJobState::Downloading,
+        false,
+    );
+    if resumable.is_some() {
+        job.sha256_note = "Resuming partial transfer & verifying via velrud...".to_string();
+    } else {
+        job.sha256_note = "Streaming & verifying via velrud helper...".to_string();
+    }
+    let resume_job_id = resumable.as_ref().map(|j| j.job_id.clone());
+    s.active_job_id = resume_job_id.clone();
+    let label = pair.0.display_name.clone();
+    spawn_live_transfer(
+        st,
+        weak,
+        s,
+        job,
+        label,
+        LiveTransferTask::Embedded {
+            release_id: pair.0.release_id,
+            resume_job_id,
+        },
+    );
+}
+
+fn start_live_custom_import(
+    st: &Rc<RefCell<ControllerState>>,
+    weak: &Weak<AppWindow>,
+    s: &mut ControllerState,
+) {
+    let url = s.import_url.trim().to_string();
+    let hash_trimmed = s.import_hash.trim().to_ascii_lowercase();
+    let expected_sha256 = if hash_trimmed.is_empty() {
+        None
+    } else {
+        Some(hash_trimmed)
+    };
+    let job = custom_import_job(expected_sha256.is_some(), 0, false);
+    s.active_job_id = None;
+    spawn_live_transfer(
+        st,
+        weak,
+        s,
+        job,
+        "Custom ISO".to_string(),
+        LiveTransferTask::CustomUrl {
+            url,
+            expected_sha256,
+            acknowledge: s.import_ack,
+        },
+    );
+}
+
+fn spawn_live_transfer(
+    st: &Rc<RefCell<ControllerState>>,
+    weak: &Weak<AppWindow>,
+    s: &mut ControllerState,
+    job: ActiveJob,
+    label: String,
+    task: LiveTransferTask,
+) {
+    if s.transfer_rx.is_some() {
+        s.toast = "A download is already running in velrud.".to_string();
+        s.page = "library".to_string();
+        return;
+    }
+    if s.network == "Offline" {
+        s.toast = "Connect to a network first.".to_string();
+        return;
+    }
+    if let Some(free_gb) = effective_free_gb(s) {
+        if free_gb < job.size_gib {
+            s.fault_kind = "full".to_string();
+            s.page = "recovery".to_string();
+            return;
+        }
+    }
+
+    let (tx, rx) = mpsc::channel::<LiveTransferOutcome>();
+    s.transfer_rx = Some(rx);
+    s.job = Some(job);
+    s.selected_verify_id = None;
+    s.page = "library".to_string();
+    s.toast.clear();
+
+    let backend = Arc::clone(&s.backend);
+    std::thread::spawn(move || {
+        let result = match task {
+            LiveTransferTask::Embedded {
+                release_id,
+                resume_job_id,
+            } => backend.transfer_embedded_release(&release_id, resume_job_id.as_deref()),
+            LiveTransferTask::CustomUrl {
+                url,
+                expected_sha256,
+                acknowledge,
+            } => backend.import_custom_url(&url, expected_sha256.as_deref(), acknowledge),
+        };
+        let _ = tx.send(LiveTransferOutcome { label, result });
+    });
+
+    let st_poll = Rc::clone(st);
+    let weak_poll = weak.clone();
+    s.poll_timer
+        .start(TimerMode::Repeated, Duration::from_millis(100), move || {
+            let mut st_mut = st_poll.borrow_mut();
+            if poll_live_transfer(&mut st_mut) {
+                st_mut.poll_timer.stop();
+                if let Some(ui) = weak_poll.upgrade() {
+                    sync_window(&ui, &st_mut);
+                }
+            }
+        });
+}
+
+fn poll_live_transfer(s: &mut ControllerState) -> bool {
+    let Some(rx) = s.transfer_rx.as_ref() else {
+        return false;
+    };
+    let outcome = match rx.try_recv() {
+        Ok(outcome) => outcome,
+        Err(mpsc::TryRecvError::Empty) => return false,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            s.transfer_rx = None;
+            if let Some(job) = s.job.as_mut() {
+                job.state = DemoJobState::Failed;
+            }
+            s.toast = "Helper transfer worker disconnected unexpectedly.".to_string();
+            return true;
+        }
+    };
+    s.transfer_rx = None;
+    match outcome.result {
+        Ok((_job, receipt)) => {
+            match s.backend.snapshot() {
+                Ok(snap) => {
+                    s.reports.refresh(&snap);
+                    s.snapshot = snap;
+                }
+                Err(err) => {
+                    s.toast = format!(
+                        "Transfer completed; snapshot refresh failed: {}",
+                        err.message
+                    );
+                }
+            }
+            if !s
+                .snapshot
+                .library
+                .iter()
+                .any(|r| r.image_id == receipt.image_id)
+            {
+                s.snapshot.library.push(receipt.clone());
+            }
+            s.active_job_id = None;
+            s.selected_verify_id = Some(receipt.image_id);
+            s.job = None;
+            s.page = "verification".to_string();
+            s.toast = format!("{} verified and saved to USB library.", outcome.label);
+        }
+        Err(err) => {
+            if let Ok(snap) = s.backend.snapshot() {
+                s.reports.refresh(&snap);
+                if let Some(saved) = find_resumable_job_for_release(&snap.jobs, &s.selected_id) {
+                    s.active_job_id = Some(saved.job_id.clone());
+                }
+                s.snapshot = snap;
+            }
+            if let Some(job) = s.job.as_mut() {
+                job.state = DemoJobState::Failed;
+                job.sha256_note = err.message.clone();
+            }
+            s.toast = format!("Transfer failed: {}", err.message);
+        }
+    }
+    true
 }
 
 fn start_selected_download(s: &mut ControllerState) {
@@ -1555,16 +1895,33 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
         data.set_job_tag_label(tag_str.into());
         data.set_job_tag_tone(tag_tone.into());
         data.set_job_transferred_label(
-            format!(
-                "{:.2} / {:.2} GB",
-                job.size_gib * (job.percent as f64) / 100.0,
-                job.size_gib
-            )
+            if !job.is_demo && matches!(job.state, DemoJobState::Downloading) {
+                if job.percent > 0 {
+                    format!(
+                        "Resuming from {}% · {:.2} GB target",
+                        job.percent, job.size_gib
+                    )
+                } else {
+                    format!("Streaming to verified USB · {:.2} GB", job.size_gib)
+                }
+            } else {
+                format!(
+                    "{:.2} / {:.2} GB",
+                    job.size_gib * (job.percent as f64) / 100.0,
+                    job.size_gib
+                )
+            }
             .into(),
         );
         data.set_job_rate_label(
             match job.state {
-                DemoJobState::Downloading => "Streaming HTTPS (RFC 9110)",
+                DemoJobState::Downloading => {
+                    if job.is_demo {
+                        "Streaming HTTPS (RFC 9110)"
+                    } else {
+                        "Streaming HTTPS & SHA-256 verification via velrud"
+                    }
+                }
                 DemoJobState::Paused => "Paused",
                 DemoJobState::Verify => "Checking SHA-256 and OpenPGP signature",
                 DemoJobState::Failed => "Interrupted / failed",

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 use velru_core::app::{inspect_doctor, list_active_catalogue};
@@ -15,6 +16,8 @@ use velru_linux::{
     LinuxMountAdapter, DEFAULT_HELPER_SOCKET,
 };
 
+const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(3600);
+
 #[derive(Debug, Clone)]
 pub struct SystemSnapshot {
     pub doctor: DoctorReport,
@@ -28,7 +31,7 @@ pub struct SystemSnapshot {
     pub notice: Option<String>,
 }
 
-pub trait VelruBackend {
+pub trait VelruBackend: Send + Sync {
     fn snapshot(&self) -> Result<SystemSnapshot, VelruError>;
     fn reconcile_usb(&self) -> Result<ReconcileOutcome, VelruError>;
     fn verify_image(&self, image_id: &str) -> Result<ImageReceipt, VelruError>;
@@ -38,6 +41,18 @@ pub trait VelruBackend {
         experimental_default: bool,
     ) -> Result<BootPlan, VelruError>;
     fn confirm_reboot(&self, plan_id: &str, dry_run: bool) -> Result<BootPlan, VelruError>;
+    fn transfer_embedded_release(
+        &self,
+        release_id: &str,
+        resume_job_id: Option<&str>,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError>;
+    fn import_custom_url(
+        &self,
+        url: &str,
+        expected_sha256: Option<&str>,
+        acknowledge_unverified: bool,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError>;
+    fn cancel_job(&self, job_id: &str) -> Result<JobRecord, VelruError>;
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +215,69 @@ impl VelruBackend for LiveBackend {
             _ => Err(VelruError::new(
                 ErrorCode::Io,
                 "Unexpected helper payload for confirm reboot",
+            )),
+        }
+    }
+
+    fn transfer_embedded_release(
+        &self,
+        release_id: &str,
+        resume_job_id: Option<&str>,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        self.run_transfer(HelperRequest::TransferEmbeddedRelease {
+            release_id: release_id.to_string(),
+            resume_job_id: resume_job_id.map(str::to_string),
+        })
+    }
+
+    fn import_custom_url(
+        &self,
+        url: &str,
+        expected_sha256: Option<&str>,
+        acknowledge_unverified: bool,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        self.run_transfer(HelperRequest::ImportCustomUrl {
+            url: url.to_string(),
+            expected_sha256: expected_sha256.map(str::to_string),
+            acknowledge_unverified,
+        })
+    }
+
+    fn cancel_job(&self, job_id: &str) -> Result<JobRecord, VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        match client.call(HelperRequest::CancelJob {
+            job_id: job_id.to_string(),
+        })? {
+            HelperPayload::Job(job) => Ok(*job),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected helper payload for cancel job",
+            )),
+        }
+    }
+}
+
+impl LiveBackend {
+    fn run_transfer(
+        &self,
+        request: HelperRequest,
+    ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        match client.call_with_timeout(request, TRANSFER_IO_TIMEOUT)? {
+            HelperPayload::TransferResult { job, receipt } => Ok((*job, *receipt)),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected helper payload for transfer",
             )),
         }
     }

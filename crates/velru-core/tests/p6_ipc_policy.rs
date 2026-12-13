@@ -2,22 +2,25 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use sha2::{Digest, Sha256};
+use velru_core::download::{JobRecord, JobState, ResumePlan};
 use velru_core::error::{ErrorCode, VelruError};
 use velru_core::ipc::{
-    decode_helper_request, dispatch_helper_request, read_framed_bytes, validate_helper_request,
-    write_framed_json, HelperPayload, HelperRequest, HelperRequestEnvelope, HelperResponseEnvelope,
-    HELPER_IPC_SCHEMA_VERSION, MAX_IPC_FRAME_BYTES,
+    decode_helper_request, dispatch_helper_request, dispatch_helper_request_with_ports,
+    read_framed_bytes, validate_helper_request, write_framed_json, HelperPayload, HelperRequest,
+    HelperRequestEnvelope, HelperResponseEnvelope, HELPER_IPC_SCHEMA_VERSION, MAX_IPC_FRAME_BYTES,
 };
 use velru_core::model::{
     Architecture, BlockDeviceSnapshot, BootMode, DevNo, FirmwareMode, Inventory, MemoryInfo,
     MountEntry, RawMountObservation, SecureBootState, SwapEntry, TransportKind, VerifiedMount,
     VerifiedUsbSession,
 };
-use velru_core::policy::EXPECTED_DATA_MOUNTPOINT;
+use velru_core::policy::{UrlPolicy, EXPECTED_DATA_MOUNTPOINT};
 use velru_core::ports::{
-    DeviceProbe, DownloadSink, DurableUsbStore, RebootPort, RecoveryScanSnapshot, RecoveryStore,
-    UsbMountPort,
+    DeviceProbe, DownloadSink, DurableUsbStore, HttpDownloadPort, RebootPort, RecoveryScanSnapshot,
+    RecoveryStore, SignatureVerifierPort, StreamTransferOutcome, UsbMountPort,
 };
+use velru_core::verification::{GpgvOutcome, TrustTier, VerificationMethod};
 
 fn dev(major: u32, minor: u32) -> DevNo {
     DevNo { major, minor }
@@ -285,17 +288,118 @@ impl DurableUsbStore for MemStore {
         &self,
         _: &VerifiedUsbSession,
         _: &VerifiedMount,
-        _: &str,
+        rel: &str,
     ) -> Result<(u64, String), VelruError> {
-        Err(VelruError::new(ErrorCode::Io, "unused"))
+        let g = self.0.lock().unwrap();
+        let bytes = g
+            .get(rel)
+            .ok_or_else(|| VelruError::new(ErrorCode::Io, "missing"))?;
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        Ok((bytes.len() as u64, digest))
     }
     fn open_staging_sink(
         &self,
         _: &VerifiedUsbSession,
         _: &VerifiedMount,
-        _: &str,
+        rel: &str,
     ) -> Result<Box<dyn DownloadSink>, VelruError> {
-        unreachable!()
+        Ok(Box::new(MemSink {
+            store: Arc::clone(&self.0),
+            rel: rel.to_string(),
+        }))
+    }
+}
+
+struct MemSink {
+    store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    rel: String,
+}
+
+impl DownloadSink for MemSink {
+    fn prepare_fresh(&mut self) -> Result<(), VelruError> {
+        self.store
+            .lock()
+            .unwrap()
+            .insert(self.rel.clone(), Vec::new());
+        Ok(())
+    }
+    fn prepare_append(&mut self, offset: u64) -> Result<(), VelruError> {
+        let mut g = self.store.lock().unwrap();
+        let buf = g.entry(self.rel.clone()).or_default();
+        buf.truncate(offset as usize);
+        Ok(())
+    }
+    fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), VelruError> {
+        self.store
+            .lock()
+            .unwrap()
+            .entry(self.rel.clone())
+            .or_default()
+            .extend_from_slice(bytes);
+        Ok(())
+    }
+    fn flush_checkpoint(&mut self) -> Result<u64, VelruError> {
+        Ok(self
+            .store
+            .lock()
+            .unwrap()
+            .get(&self.rel)
+            .map_or(0, |b| b.len() as u64))
+    }
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+struct MockTransferHttp {
+    payload: Vec<u8>,
+    etag: Option<String>,
+}
+
+impl HttpDownloadPort for MockTransferHttp {
+    fn fetch_bounded_bytes(
+        &self,
+        _url: &str,
+        _policy: &UrlPolicy,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, VelruError> {
+        Err(VelruError::new(ErrorCode::Io, "unused"))
+    }
+    fn download_stream(
+        &self,
+        _url: &str,
+        _policy: &UrlPolicy,
+        plan: &ResumePlan,
+        _expected_size: Option<u64>,
+        _max_bytes: u64,
+        _on_disk_bytes: u64,
+        sink: &mut dyn DownloadSink,
+    ) -> Result<StreamTransferOutcome, VelruError> {
+        if matches!(plan, ResumePlan::FreshStart) {
+            sink.prepare_fresh()?;
+        }
+        sink.write_chunk(&self.payload)?;
+        let len = sink.flush_checkpoint()?;
+        Ok(StreamTransferOutcome {
+            total_written_bytes: len,
+            strong_etag: self.etag.clone(),
+            completed: true,
+        })
+    }
+}
+
+struct MockVerifier;
+impl SignatureVerifierPort for MockVerifier {
+    fn verify_detached(
+        &self,
+        _data: &[u8],
+        _signature: &[u8],
+        _keyring_bytes: &[u8],
+        _pinned_fingerprints: &[&str],
+    ) -> Result<GpgvOutcome, VelruError> {
+        Ok(GpgvOutcome {
+            signer_fingerprint: "AABBCCDD".into(),
+        })
     }
 }
 
@@ -446,6 +550,32 @@ fn p6_01_helper_re_enforces_safety_redaction_and_confirm_gates_independently() {
         &store,
         &rebooter,
     );
+    // Reject malformed transfer/import/cancel requests over IPC
+    assert_eq!(
+        decode_helper_request(
+            br#"{"schema_version":1,"request":{"op":"transfer_embedded_release","release_id":"../bad"}}"#
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidManagedPath
+    );
+    assert_eq!(
+        decode_helper_request(
+            br#"{"schema_version":1,"request":{"op":"import_custom_url","url":"https://127.0.0.1/evil.iso","acknowledge_unverified":true}}"#
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::PolicyRejected
+    );
+    assert_eq!(
+        decode_helper_request(
+            br#"{"schema_version":1,"request":{"op":"cancel_job","job_id":"job-1","extra":1}}"#
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::PolicyRejected
+    );
+
     match st {
         HelperResponseEnvelope::Ok {
             payload: HelperPayload::Status(r),
@@ -456,4 +586,148 @@ fn p6_01_helper_re_enforces_safety_redaction_and_confirm_gates_independently() {
         }
         other => panic!("unexpected IPC status response: {other:?}"),
     }
+}
+
+#[test]
+fn p6_02_ipc_transfer_import_and_cancel_redact_secrets_and_enforce_ports() {
+    let probe = MockProbe(Mutex::new(clean_inventory()));
+    let mounter = MockMount;
+    let scanner = MockScanner;
+    let store = MemStore::default();
+    let rebooter = MockRebooter;
+
+    // Without HTTP/verifier ports configured, transfer requests fail closed.
+    let no_ports = dispatch_helper_request(
+        &HelperRequestEnvelope {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            request: HelperRequest::TransferEmbeddedRelease {
+                release_id: "linuxmint-22.3-cinnamon-x86_64".into(),
+                resume_job_id: None,
+            },
+        },
+        &probe,
+        &mounter,
+        &scanner,
+        &store,
+        &rebooter,
+    );
+    match no_ports {
+        HelperResponseEnvelope::Err { error, .. } => {
+            assert_eq!(error.code, ErrorCode::PolicyRejected);
+        }
+        HelperResponseEnvelope::Ok { .. } => panic!("expected PolicyRejected without HTTP port"),
+    }
+
+    // With HTTP + verifier ports configured, ImportCustomUrl streams, verifies SHA-256,
+    // publishes outside downloads/, and redacts raw URL + ETag from the IPC payload.
+    let iso_bytes = b"velru-ipc-custom-iso-bytes".to_vec();
+    let expected_sha = format!("{:x}", Sha256::digest(&iso_bytes));
+    let http = MockTransferHttp {
+        payload: iso_bytes,
+        etag: Some("\"secret-etag-999\"".into()),
+    };
+    let verifier = MockVerifier;
+    let import_resp = dispatch_helper_request_with_ports(
+        &HelperRequestEnvelope {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            request: HelperRequest::ImportCustomUrl {
+                url: "https://example.org/isos/custom.iso?token=secret-token-query".into(),
+                expected_sha256: Some(expected_sha.clone()),
+                acknowledge_unverified: true,
+            },
+        },
+        &probe,
+        &mounter,
+        &scanner,
+        &store,
+        &rebooter,
+        Some(&http),
+        Some(&verifier),
+    );
+    let import_json = serde_json::to_string(&import_resp).unwrap();
+    assert!(!import_json.contains("secret-token-query"));
+    assert!(!import_json.contains("secret-etag-999"));
+    match import_resp {
+        HelperResponseEnvelope::Ok {
+            payload: HelperPayload::TransferResult { job, receipt },
+            ..
+        } => {
+            assert!(job.source_url_fetch.is_empty());
+            assert!(job.strong_etag.is_none());
+            assert_eq!(receipt.actual_sha256, expected_sha);
+            assert_eq!(receipt.trust_tier, TrustTier::IntegrityChecked);
+        }
+        other => panic!("unexpected transfer response: {other:?}"),
+    }
+
+    // CancelJob clears partial staging, resets strong_etag/durable_offset, and redacts IPC payload.
+    let paused_job = JobRecord {
+        schema_version: 1,
+        job_id: "job-cancel-1".into(),
+        release_id: "linuxmint-22.3-cinnamon-x86_64".into(),
+        source_url_redacted: "https://mirror.example.org/SECRET-URL".into(),
+        source_url_fetch: "https://mirror.example.org/SECRET-URL?auth=1".into(),
+        expected_size: Some(4096),
+        expected_sha256: Some("a".repeat(64)),
+        strong_etag: Some("\"secret-etag-777\"".into()),
+        durable_offset: 1024,
+        state: JobState::Paused,
+        attempts: 1,
+        created_at_unix: 1,
+        updated_at_unix: 1,
+        error_code: None,
+        error_message: Some("SECRET-ERR".into()),
+        staging_rel_path: "downloads/job-cancel-1.part".into(),
+        generated_image_name: None,
+        trust_tier: None,
+        verification_method: VerificationMethod::None,
+        signer_fingerprint: None,
+        trusted_catalogue_version: None,
+        explicit_acknowledgement: false,
+        compatibility_evidence_ids: vec![],
+    };
+    {
+        let mut g = store.0.lock().unwrap();
+        g.insert("downloads/job-cancel-1.part".into(), vec![7; 1024]);
+        g.insert(
+            "state/jobs/job-cancel-1.json".into(),
+            serde_json::to_vec(&paused_job).unwrap(),
+        );
+    }
+    let cancel_resp = dispatch_helper_request_with_ports(
+        &HelperRequestEnvelope {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            request: HelperRequest::CancelJob {
+                job_id: "job-cancel-1".into(),
+            },
+        },
+        &probe,
+        &mounter,
+        &scanner,
+        &store,
+        &rebooter,
+        Some(&http),
+        Some(&verifier),
+    );
+    let cancel_json = serde_json::to_string(&cancel_resp).unwrap();
+    assert!(!cancel_json.contains("SECRET-URL"));
+    assert!(!cancel_json.contains("secret-etag-777"));
+    assert!(!cancel_json.contains("SECRET-ERR"));
+    match cancel_resp {
+        HelperResponseEnvelope::Ok {
+            payload: HelperPayload::Job(job),
+            ..
+        } => {
+            assert_eq!(job.state, JobState::Failed);
+            assert_eq!(job.error_code, Some(ErrorCode::PolicyRejected));
+            assert_eq!(job.durable_offset, 0);
+            assert!(job.strong_etag.is_none());
+        }
+        other => panic!("unexpected cancel response: {other:?}"),
+    }
+    assert!(!store
+        .0
+        .lock()
+        .unwrap()
+        .contains_key("downloads/job-cancel-1.part"));
 }

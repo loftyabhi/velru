@@ -473,6 +473,121 @@ pub fn download_curated_release(
                 format!("Unknown release_id {release_id:?} in curated catalogue"),
             )
         })?;
+    download_release(
+        probe,
+        mounter,
+        http,
+        verifier,
+        store,
+        &session,
+        &mount,
+        release,
+        url_policy_override,
+        keyring_override,
+        None,
+    )
+}
+
+/// Helper transfers only accept compiled, reviewed catalogue entries. Never
+/// take network endpoints, staging paths or publisher assertions from USB data.
+pub fn transfer_embedded_release(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    verifier: &dyn SignatureVerifierPort,
+    store: &dyn DurableUsbStore,
+    release_id: &str,
+    resume: Option<&str>,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    let release = embedded_fixture_catalogue()
+        .into_iter()
+        .find(|r| r.release_id == release_id)
+        .ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "Unknown embedded release"))?;
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    if let Some((freshness, releases)) =
+        read_cached_catalogue(store, &session, &mount, now_unix_secs())?
+    {
+        if !matches!(freshness, CatalogueFreshness::Fresh { .. }) || !releases.contains(&release) {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Stale or changed catalogue entry",
+            ));
+        }
+    }
+    let prior = match resume {
+        Some(id) => {
+            let job = load_checkpoint(store, &session, &mount, id)?;
+            if job.release_id != release_id
+                || job.job_id != format!("{}-{}", release_id, job.created_at_unix)
+                || !matches!(
+                    job.state,
+                    JobState::Paused
+                        | JobState::Failed
+                        | JobState::Downloading
+                        | JobState::Preflight
+                )
+            {
+                return Err(VelruError::new(
+                    ErrorCode::PolicyRejected,
+                    "Cannot resume this checkpoint",
+                ));
+            }
+            Some(job)
+        }
+        None => None,
+    };
+    download_release(
+        probe, mounter, http, verifier, store, &session, &mount, release, None, None, prior,
+    )
+}
+
+fn load_checkpoint(
+    store: &dyn DurableUsbStore,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+    id: &str,
+) -> Result<JobRecord, VelruError> {
+    crate::ipc::validate_opaque_id(id, "job_id")?;
+    let path = format!("state/jobs/{id}.json");
+    validate_managed_rel_path(&path)?;
+    let bytes = store.read_bounded_file(session, mount, &path, 64 * 1024)?;
+    let mut job: JobRecord = serde_json::from_slice(&bytes)
+        .map_err(|_| VelruError::new(ErrorCode::RecoveryRequired, "Corrupt checkpoint"))?;
+    if job.schema_version != 1
+        || job.job_id != id
+        || job.staging_rel_path != format!("downloads/{id}.part")
+    {
+        return Err(VelruError::new(
+            ErrorCode::InvalidManagedPath,
+            "Mismatched checkpoint identity or staging path",
+        ));
+    }
+    // Never forward untrusted control characters into an If-Range header.
+    job.strong_etag = job.strong_etag.filter(|e| {
+        (2..=256).contains(&e.len())
+            && e.starts_with('"')
+            && e.ends_with('"')
+            && e.as_bytes()[1..e.len() - 1]
+                .iter()
+                .all(|&b| b.is_ascii_graphic() && b != b'"')
+    });
+    Ok(job)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_release(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    verifier: &dyn SignatureVerifierPort,
+    store: &dyn DurableUsbStore,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+    release: ReleaseEntry,
+    url_policy_override: Option<UrlPolicy>,
+    keyring_override: Option<&[u8]>,
+    prior: Option<JobRecord>,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
     let url = release
         .image
         .mirrors
@@ -570,9 +685,35 @@ pub fn download_curated_release(
     };
 
     let expected_size = release.image.size_bytes;
+    let mut offset = 0;
+    let mut validator = None;
+    if let Some(old) = &prior {
+        if old.source_url_fetch != url
+            || old.expected_sha256 != expected_sha
+            || old.expected_size != expected_size
+        {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Checkpoint source or digest has changed",
+            ));
+        }
+        if store.file_exists(session, mount, &old.staging_rel_path)? {
+            let len = store.file_len(session, mount, &old.staging_rel_path)?;
+            if let crate::download::ResumePlan::ResumeRange {
+                offset: safe,
+                if_range_etag,
+            } = plan_resume(old, len)
+            {
+                offset = safe;
+                validator = Some(if_range_etag);
+            }
+        }
+    }
     if let Some(sz) = expected_size {
         let free = mounter.free_bytes(mount.mountpoint())?;
-        let needed = sz.saturating_add(DEFAULT_USB_RESERVE_BYTES);
+        let needed = sz
+            .saturating_sub(offset.min(sz))
+            .saturating_add(DEFAULT_USB_RESERVE_BYTES);
         if free < needed {
             return Err(VelruError::new(
                 ErrorCode::StorageFull,
@@ -582,7 +723,14 @@ pub fn download_curated_release(
     }
 
     let now = now_unix_secs();
-    let job_id = format!("{}-{}", release.release_id, now);
+    let created = prior.as_ref().map_or(now, |j| j.created_at_unix);
+    let job_id = format!("{}-{}", release.release_id, created);
+    if prior.is_none() && store.file_exists(session, mount, &format!("state/jobs/{job_id}.json"))? {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Job ID already exists",
+        ));
+    }
     let staging_rel = format!("downloads/{job_id}.part");
     validate_managed_rel_path(&staging_rel)?;
 
@@ -594,11 +742,11 @@ pub fn download_curated_release(
         source_url_fetch: url,
         expected_size,
         expected_sha256: expected_sha,
-        strong_etag: None,
-        durable_offset: 0,
+        strong_etag: validator,
+        durable_offset: offset,
         state: JobState::Preflight,
-        attempts: 0,
-        created_at_unix: now,
+        attempts: prior.map_or(0, |j| j.attempts),
+        created_at_unix: created,
         updated_at_unix: now,
         error_code: None,
         error_message: None,
@@ -611,9 +759,9 @@ pub fn download_curated_release(
         explicit_acknowledgement: false,
         compatibility_evidence_ids: release.tested_compatibility.evidence_ids,
     };
-    persist_job(store, &session, &mount, &job)?;
+    persist_job(store, session, mount, &job)?;
 
-    execute_job_transfer_and_publish(probe, store, http, &session, &mount, &mut job, &policy)
+    execute_job_transfer_and_publish(probe, store, http, session, mount, &mut job, &policy)
 }
 
 /// Advanced custom URL import (`P3-06`).
@@ -708,57 +856,70 @@ pub fn resume_job(
     probe: &dyn DeviceProbe,
     mounter: &dyn UsbMountPort,
     http: &dyn HttpDownloadPort,
+    verifier: &dyn SignatureVerifierPort,
     store: &dyn DurableUsbStore,
     job_id: &str,
     url_policy_override: Option<UrlPolicy>,
 ) -> Result<(JobRecord, ImageReceipt), VelruError> {
     let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
-    let job_rel = format!("state/jobs/{job_id}.json");
-    validate_managed_rel_path(&job_rel)?;
-    let raw = store.read_bounded_file(&session, &mount, &job_rel, 64 * 1024)?;
-    let mut job: JobRecord = serde_json::from_slice(&raw).map_err(|e| {
-        VelruError::new(
-            ErrorCode::RecoveryRequired,
-            format!("Corrupt job record {job_rel}: {e}"),
-        )
-    })?;
-
-    if matches!(job.state, JobState::Rejected | JobState::Ready) {
+    let mut job = load_checkpoint(store, &session, &mount, job_id)?;
+    if !matches!(
+        job.state,
+        JobState::Paused | JobState::Failed | JobState::Downloading | JobState::Preflight
+    ) {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
-            format!("Job {job_id} is in terminal state {:?}", job.state),
+            "Cannot resume this job state",
         ));
     }
-
-    let policy = match url_policy_override {
-        Some(p) => p,
-        None if job.trust_tier == Some(TrustTier::PublisherVerified) => {
-            let rel = embedded_fixture_catalogue()
-                .into_iter()
-                .find(|r| r.release_id == job.release_id)
-                .ok_or_else(|| {
-                    VelruError::new(
-                        ErrorCode::PolicyRejected,
-                        format!(
-                            "Cannot resume PublisherVerified job for unknown release {:?}",
-                            job.release_id
-                        ),
-                    )
-                })?;
-            let allowed_hosts = rel
-                .image
-                .mirrors
-                .iter()
-                .filter_map(|m| {
-                    Url::parse(m)
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_string))
-                })
-                .collect();
-            UrlPolicy::CuratedMirrors { allowed_hosts }
+    if job.trust_tier == Some(TrustTier::PublisherVerified) {
+        return transfer_embedded_release(
+            probe,
+            mounter,
+            http,
+            verifier,
+            store,
+            &job.release_id,
+            Some(job_id),
+        );
+    }
+    if job.trust_tier == Some(TrustTier::Rejected) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Cannot resume rejected custom checkpoint",
+        ));
+    }
+    // Custom downloads remain separate from the curated namespace.
+    if job.job_id != format!("custom-{}", job.created_at_unix)
+        || job.release_id != format!("custom-url-{}", job.created_at_unix)
+        || !job.explicit_acknowledgement
+        || job.expected_size.is_some()
+        || job.durable_offset > MAX_CUSTOM_IMAGE_BYTES
+    {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Invalid custom checkpoint",
+        ));
+    }
+    (job.trust_tier, job.verification_method) = match &job.expected_sha256 {
+        Some(sha) if is_valid_sha256_hex(sha) => (
+            Some(TrustTier::IntegrityChecked),
+            VerificationMethod::UserSha256,
+        ),
+        None => (Some(TrustTier::Unverified), VerificationMethod::None),
+        _ => {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Invalid custom digest",
+            ))
         }
-        None => UrlPolicy::StrictPublicHttps,
     };
+    job.signer_fingerprint = None;
+    job.trusted_catalogue_version = None;
+    job.compatibility_evidence_ids.clear();
+    job.generated_image_name = None;
+    job.source_url_redacted = redact_url_for_log(&job.source_url_fetch);
+    let policy = url_policy_override.unwrap_or(UrlPolicy::StrictPublicHttps);
     validate_url(&job.source_url_fetch, &policy)?;
 
     execute_job_transfer_and_publish(probe, store, http, &session, &mount, &mut job, &policy)
@@ -880,23 +1041,16 @@ pub fn cancel_job(
     job_id: &str,
 ) -> Result<JobRecord, VelruError> {
     let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
-    let job_rel = format!("state/jobs/{job_id}.json");
-    validate_managed_rel_path(&job_rel)?;
-    let bytes = store.read_bounded_file(&session, &mount, &job_rel, 64 * 1024)?;
-    let mut job: JobRecord = serde_json::from_slice(&bytes).map_err(|e| {
-        VelruError::new(
-            ErrorCode::RecoveryRequired,
-            format!("Corrupt job record: {e}"),
-        )
-    })?;
+    let mut job = load_checkpoint(store, &session, &mount, job_id)?;
     if matches!(job.state, JobState::Publishing | JobState::Ready) {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
             format!("Cannot cancel job {} in state {:?}", job_id, job.state),
         ));
     }
-    let _ = store.delete_managed_file(&session, &mount, &job.staging_rel_path);
+    store.delete_managed_file(&session, &mount, &job.staging_rel_path)?;
     job.state = JobState::Failed;
+    job.strong_etag = None;
     job.durable_offset = 0;
     job.error_code = Some(ErrorCode::PolicyRejected);
     job.error_message = Some("Cancelled by user".to_string());

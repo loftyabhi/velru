@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use velru_core::error::{ErrorCode, VelruError};
 use velru_core::ipc::{
-    decode_helper_request, dispatch_helper_request, read_framed_bytes, write_framed_json,
-    HelperPayload, HelperRequest, HelperRequestEnvelope, HelperResponseEnvelope,
+    decode_helper_request, dispatch_helper_request_with_ports, read_framed_bytes,
+    write_framed_json, HelperPayload, HelperRequest, HelperRequestEnvelope, HelperResponseEnvelope,
     HELPER_IPC_SCHEMA_VERSION,
 };
 use velru_core::ports::{DeviceProbe, DurableUsbStore, RebootPort, RecoveryStore, UsbMountPort};
 
+use crate::gpgv::LinuxGpgvVerifier;
+use crate::http::LinuxHttpAdapter;
 use crate::peer_cred::peer_credentials;
 
 /// Default privileged helper Unix socket path on live Velru runtime.
@@ -185,7 +187,18 @@ impl LinuxHelperServer {
                         let _guard = single_flight.lock().map_err(|_| {
                             VelruError::new(ErrorCode::Io, "Helper serialization lock poisoned")
                         })?;
-                        dispatch_helper_request(&env, probe, mounter, scanner, store, rebooter)
+                        let http = LinuxHttpAdapter::default();
+                        let verifier = LinuxGpgvVerifier;
+                        dispatch_helper_request_with_ports(
+                            &env,
+                            probe,
+                            mounter,
+                            scanner,
+                            store,
+                            rebooter,
+                            Some(&http),
+                            Some(&verifier),
+                        )
                     }
                     Err(error) => HelperResponseEnvelope::Err {
                         schema_version: HELPER_IPC_SCHEMA_VERSION,
@@ -219,6 +232,14 @@ impl LinuxHelperClient {
     }
 
     pub fn call(&self, request: HelperRequest) -> Result<HelperPayload, VelruError> {
+        self.call_with_timeout(request, self.io_timeout)
+    }
+
+    pub fn call_with_timeout(
+        &self,
+        request: HelperRequest,
+        io_timeout: Duration,
+    ) -> Result<HelperPayload, VelruError> {
         let meta = fs::symlink_metadata(&self.socket_path).map_err(|e| {
             VelruError::new(
                 ErrorCode::Io,
@@ -259,8 +280,8 @@ impl LinuxHelperClient {
                 "Untrusted helper peer",
             ));
         }
-        let _ = stream.set_read_timeout(Some(self.io_timeout));
-        let _ = stream.set_write_timeout(Some(self.io_timeout));
+        let _ = stream.set_read_timeout(Some(io_timeout));
+        let _ = stream.set_write_timeout(Some(io_timeout));
 
         let env = HelperRequestEnvelope {
             schema_version: HELPER_IPC_SCHEMA_VERSION,
