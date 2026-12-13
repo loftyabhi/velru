@@ -7,6 +7,7 @@ use url::Url;
 use velru_core::catalogue::{
     CatalogueFreshness, CompatibilityAssessment, CompatibilitySupport, ReleaseEntry,
 };
+use velru_core::download::JobState;
 use velru_core::error::VelruError;
 use velru_core::model::{BootMode, FirmwareMode, SecureBootState};
 use velru_core::policy::{validate_url, UrlPolicy};
@@ -802,6 +803,9 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_set_preview_boot(move |val| {
                 let mut s = st.borrow_mut();
+                if s.snapshot.helper_connected {
+                    return;
+                }
                 s.preview_boot_override = match val.as_str() {
                     "Enabled" => Some(SecureBootState::Enabled),
                     "Disabled" => Some(SecureBootState::Disabled),
@@ -819,6 +823,9 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_trigger_scenario(move |scenario| {
                 let mut s = st.borrow_mut();
+                if s.snapshot.helper_connected {
+                    return;
+                }
                 match scenario.as_str() {
                     "full" => {
                         s.preview_capacity_override = Some(0.8);
@@ -979,6 +986,10 @@ fn start_selected_download(s: &mut ControllerState) {
 }
 
 fn start_job(s: &mut ControllerState, job: ActiveJob) {
+    if s.snapshot.helper_connected || !job.is_demo {
+        s.toast = "This preview cannot start a live transfer. Use the Velru CLI.".into();
+        return;
+    }
     if let Some(free_gb) = effective_free_gb(s) {
         if free_gb < job.size_gib {
             s.fault_kind = "full".to_string();
@@ -1001,6 +1012,9 @@ fn start_job(s: &mut ControllerState, job: ActiveJob) {
 }
 
 fn finish_job_verification(s: &mut ControllerState) {
+    if s.snapshot.helper_connected || !s.job.as_ref().is_some_and(|job| job.is_demo) {
+        return;
+    }
     if let Some(job) = s.job.as_mut() {
         job.state = DemoJobState::Ready;
         job.percent = 100;
@@ -1045,6 +1059,13 @@ fn effective_free_gb(s: &ControllerState) -> Option<f64> {
 }
 
 fn active_handoff_id(s: &ControllerState) -> Option<String> {
+    if s.snapshot.helper_connected {
+        return s
+            .selected_verify_id
+            .as_ref()
+            .filter(|id| s.snapshot.library.iter().any(|r| r.image_id == **id))
+            .cloned();
+    }
     s.selected_verify_id
         .clone()
         .or_else(|| s.job.as_ref().map(|j| j.id.clone()))
@@ -1321,10 +1342,49 @@ fn spawn_unprivileged_terminal() -> String {
         .to_string()
 }
 
+// A persisted checkpoint says how much survived a restart. It is not
+// evidence of an active connection or a successful verification.
+fn saved_jobs(snapshot: &SystemSnapshot) -> Vec<slint::SharedString> {
+    if !snapshot.helper_connected || snapshot.doctor.status.verified_usb.is_none() {
+        return Vec::new();
+    }
+    let mut jobs = snapshot
+        .jobs
+        .iter()
+        .filter(|j| j.state != JobState::Ready && j.schema_version == 1)
+        .collect::<Vec<_>>();
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.updated_at_unix));
+    jobs.into_iter()
+        .take(8)
+        .map(|j| {
+            let label = find_release(&snapshot.catalogue, &j.release_id)
+                .map_or("Other image", |(r, _)| r.display_name.as_str());
+            let stage = match j.state {
+                JobState::Paused => "paused",
+                JobState::Failed => "failed",
+                JobState::Rejected => "rejected",
+                JobState::Publishing | JobState::Recovering => "recovery needed",
+                _ => "unfinished",
+            };
+            let amount = match j.expected_size {
+                Some(size) if size > 0 && j.durable_offset <= size => format!(
+                    "{}% saved",
+                    u128::from(j.durable_offset) * 100 / u128::from(size)
+                ),
+                None => format!("{} bytes saved", j.durable_offset),
+                _ => "invalid checkpoint".into(),
+            };
+            format!("USB checkpoint · {label} · {stage} · {amount}").into()
+        })
+        .collect()
+}
+
 fn sync_window(ui: &AppWindow, s: &ControllerState) {
     ui.set_dark_mode(s.dark_mode);
     let data = ui.global::<AppData>();
 
+    data.set_live_helper(s.snapshot.helper_connected);
+    data.set_saved_jobs(ModelRc::new(VecModel::from(saved_jobs(&s.snapshot))));
     data.set_report_preview(s.reports.body().into());
     data.set_reporting_available(Reports::live(&s.snapshot));
     data.set_page(s.page.clone().into());

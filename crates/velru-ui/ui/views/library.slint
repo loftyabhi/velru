@@ -35,6 +35,8 @@ export component LibraryView inherits VerticalLayout {
         }
     }
 
+    for summary in AppData.saved-jobs: NoticeBanner { body: summary; }
+
     if AppData.has-job: PanelCard {
         VerticalLayout {
             padding: 18px;
@@ -219,7 +221,7 @@ export component LibraryView inherits VerticalLayout {
                         label: "Evidence";
                         clicked => { AppLogic.view-evidence(entry.id); }
                     }
-                    VelruButton {
+                    if !AppData.live-helper: VelruButton {
                         label: "Remove";
                         clicked => { AppLogic.request-remove-item(entry.id); }
                     }

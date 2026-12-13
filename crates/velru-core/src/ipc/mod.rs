@@ -302,7 +302,16 @@ pub fn dispatch_helper_request(
             reconcile_usb_state(probe, mounter, store, *mount)
                 .map(|r| HelperPayload::RecoveryReconcile(Box::new(r)))
         }
-        HelperRequest::JobsList => list_jobs(probe, mounter, store).map(HelperPayload::JobsList),
+        HelperRequest::JobsList => list_jobs(probe, mounter, store).map(|mut jobs| {
+            // Keep private resume material on the USB, even for authorized peers.
+            for job in &mut jobs {
+                job.source_url_fetch.clear();
+                job.source_url_redacted.clear();
+                job.error_message = None;
+                job.strong_etag = None;
+            }
+            HelperPayload::JobsList(jobs)
+        }),
         HelperRequest::LibraryList => {
             list_library(probe, mounter, store).map(HelperPayload::LibraryList)
         }

@@ -452,7 +452,7 @@ export component SettingsView inherits VerticalLayout {
             }
         }
 
-        PanelCard {
+        if !AppData.live-helper: PanelCard {
             horizontal-stretch: 1;
             VerticalLayout {
                 padding: 18px;

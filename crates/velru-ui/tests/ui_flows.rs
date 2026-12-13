@@ -400,3 +400,60 @@ fn sharing_is_explicit_live_only_and_never_counts_preview_downloads() {
         assert!(data.get_report_preview().is_empty());
     }
 }
+
+#[test]
+fn persisted_checkpoints_exclude_secrets_and_cannot_simulate_live_success() {
+    use velru_core::download::{JobRecord, JobState};
+    init_testing();
+    let mut stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let job = JobRecord {
+        schema_version: 1,
+        job_id: "job-1".into(),
+        release_id: stub.snapshot.catalogue[0].0.release_id.clone(),
+        source_url_redacted: "SECRET".into(),
+        source_url_fetch: "SECRET".into(),
+        expected_size: Some(500),
+        expected_sha256: None,
+        strong_etag: None,
+        durable_offset: 100,
+        state: JobState::Paused,
+        attempts: 1,
+        created_at_unix: 1,
+        updated_at_unix: 1,
+        error_code: None,
+        error_message: Some("SECRET".into()),
+        staging_rel_path: "downloads/job-1.part".into(),
+        generated_image_name: None,
+        trust_tier: None,
+        verification_method: VerificationMethod::None,
+        signer_fingerprint: None,
+        trusted_catalogue_version: None,
+        explicit_acknowledgement: false,
+        compatibility_evidence_ids: vec![],
+    };
+    stub.snapshot.jobs = vec![
+        job.clone(),
+        JobRecord {
+            state: JobState::Ready,
+            ..job.clone()
+        },
+        JobRecord {
+            durable_offset: u64::MAX,
+            ..job
+        },
+    ];
+    let window = AppWindow::new().unwrap();
+    let _controller = AppController::attach(&window, Rc::new(stub)).unwrap();
+    let data = window.global::<AppData>();
+    let logic = window.global::<AppLogic>();
+    let jobs = data.get_saved_jobs();
+    assert_eq!(jobs.row_count(), 2);
+    let first = jobs.row_data(0).unwrap();
+    assert!(first.contains("paused") && first.contains("20% saved"));
+    assert!(!first.contains("SECRET"));
+    assert!(jobs.row_data(1).unwrap().contains("invalid checkpoint"));
+    logic.invoke_trigger_scenario("mismatch".into());
+    logic.invoke_finish_demo_verification();
+    assert!(!data.get_has_job());
+    assert_eq!(data.get_library_items().row_count(), 0);
+}

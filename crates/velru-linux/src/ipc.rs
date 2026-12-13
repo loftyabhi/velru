@@ -247,6 +247,18 @@ impl LinuxHelperClient {
                 ),
             )
         })?;
+        // The live client authenticates the daemon as well as the daemon
+        // authenticating the caller. Custom test sockets may be same-UID.
+        let owner = peer_credentials(&stream)?.uid;
+        if owner != 0
+            && (self.socket_path == Path::new(DEFAULT_HELPER_SOCKET)
+                || owner != crate::current_effective_uid())
+        {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Untrusted helper peer",
+            ));
+        }
         let _ = stream.set_read_timeout(Some(self.io_timeout));
         let _ = stream.set_write_timeout(Some(self.io_timeout));
 
