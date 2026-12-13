@@ -1,6 +1,6 @@
 # Velru — remaining work and development roadmap (P9–P13)
 
-**Status:** Software implementation complete for P9, P10 flasher/VM tooling, P11 compliance/packaging, P12 telemetry/Pages, and P13 software regression checks (`P9`–`P13` test reports in `docs/testing/`). Offline production root key custody (`P11-01`), graphical VM CI dispatch (`p10-graphical-vm.yml`), and physical real-hardware testing remain gated on the human operator.
+**Status:** Software implementation and virtual CI integration complete for P9, P10 graphical ISO & flasher VM verification (`49093119012` UEFI + SeaBIOS), P11 compliance/packaging, P12 telemetry/Pages, and P13 software regression checks (`P9`–`P13` test reports in `docs/testing/`). Offline production root key custody (`P11-01`), Windows VM live provisioning (`P10-04`), multi-GB Mint/Ubuntu/Fedora leakage (`P10-05`), and physical real-hardware testing remain gated on the human operator.
 
 ## P9 — Complete real GUI functionality (highest priority)
 
@@ -14,7 +14,7 @@
 
 - [x] **P10-01 — Critical:** Re-discover target and verify stable identity immediately before and inside privileged formatting; reject disconnect/replacement, ambiguity, system disks and unexpected mounts. Reverify trusted Ventoy archive at privilege boundary; validate resulting partition identity, payload readback, flush and unmount outcomes.
 - [x] **P10-02 — Critical:** Replace the old console ISO digest in [flasher engine](../crates/velru-flasher/src/engine.rs) with versioned, authenticated `ReleaseManifest` metadata bound to the exact graphical artifact version (`velru-flasher verify-manifest`).
-- [ ] **P10-03 — Critical:** Graphical P8 QEMU/OVMF/SeaBIOS harness created ([`p10-graphical-vm.yml`](../.github/workflows/p10-graphical-vm.yml), `tools/p10/`); dispatch workflow on GitHub Actions to capture candidate VM evidence alongside retained `p2-vm-smoke.yml`.
+- [x] **P10-03 — Critical:** Graphical P8 QEMU/OVMF/SeaBIOS harness ([`p10-graphical-vm.yml`](../.github/workflows/p10-graphical-vm.yml), `tools/p10/`) verified on GitHub Actions run `49093119012` (`7bc47be`: UEFI + SeaBIOS VMs + `< 1 GiB` ISO build + flasher loop test all passed) alongside retained `p2-vm-smoke.yml`.
 - [ ] **P10-04 — High:** `.deb` install check in Debian `trixie` and manifest/ISO CLI dry-run checks wired in CI; run Windows VM USB provisioning test when Windows VM runner/hardware test is executed.
 - [ ] **P10-05 — High:** Full multi-GB Mint/Ubuntu/Fedora download-to-install VM workflows remain open (Debian P1-11 leakage passed; Mint/Ubuntu/Fedora retain `Untested` Secure Boot verdicts until installed & verified).
 

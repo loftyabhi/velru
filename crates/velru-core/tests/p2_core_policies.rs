@@ -654,7 +654,7 @@ fn read_only_listing_unmounts_temporary_mount_and_still_rejects_external_ro_remo
         unmounts: RefCell<usize>,
         mounts_rw: RefCell<usize>,
     }
-    impl<'a> UsbMountPort for StateMount<'a> {
+    impl UsbMountPort for StateMount<'_> {
         fn mount_data_partition(
             &self,
             _session: &VerifiedUsbSession,
