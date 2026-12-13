@@ -142,7 +142,7 @@ jobs:
           curl --fail --retry 5 --retry-all-errors -o "$name" "https://loftyabhi.github.io/velru/downloads/$PREVIEW_SHA/$name"
           echo "$expected" | sha256sum -c -
           if [[ "$RUNNER_OS" == Windows ]]; then
-            unzip -q "$name" -d extracted
+            python -m zipfile -e "$name" extracted
             creator=extracted/velru-flasher.exe
           else
             dpkg-deb -x "$name" extracted
