@@ -54,9 +54,9 @@
     <h2>You choose what to share.</h2>
     <p>Telemetry is off by default. This website loads static files from GitHub Pages without visitor analytics, external fonts or tracking cookies. No browser requests go to the collector.</p>
     <details><summary>What can the launcher send?</summary>
-      <p>With consent, a report contains a schema version, an event type (session or verified image download) and a fresh random event ID. No persistent identifiers, hardware details, OS choices, file paths, credentials, terminal text or logs are included. You can decline without losing functionality.</p>
-      <p>Cloudflare handles connection details including IP addresses. Velru keeps a hash of each event ID and the UTC day in private D1 storage for deduplication, with cleanup scheduled within 30 days. Counts are stored separately for up to four months. Provider recovery copies can outlast deletion. Published monthly totals may remain public indefinitely. Counts below 20 are withheld.</p>
-      <p>Turning sharing off discards pending reports. An in-flight request may finish. There is no account or device ID to identify previous reports for removal. GitHub and Cloudflare process requests under their own policies.</p>
+      <p>In launcher Settings, preview one report, then choose Discard or Send once. A report contains a schema version, an event type (session or verified image download) and a fresh random event ID. No persistent identifiers, hardware details, OS choices, file paths, credentials, terminal text or logs are included. You can decline without losing functionality.</p>
+      <p>Cloudflare handles connection details including IP addresses. Velru keeps a hash of each event ID and the UTC day in private D1 storage for deduplication, with cleanup scheduled within 30 days. Counts are stored separately for up to four months. Cloudflare D1 recovery copies can remain available for up to seven additional days. Published monthly totals may remain public indefinitely. Counts below 20 are withheld.</p>
+      <p>Leaving Settings discards any unsent preview. An in-flight request may finish. There is no account or device ID to identify previous reports for removal. GitHub and Cloudflare process requests under their own policies.</p>
       <a href="https://github.com/loftyabhi/velru/tree/main/telemetry">Inspect the collector ↗</a>
     </details>
   </section>
