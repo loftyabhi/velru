@@ -70,6 +70,7 @@ def main() -> int:
             "--locked",
         ],
         text=True,
+        encoding="utf-8",
     )
     meta = json.loads(raw)
     pkgs = meta["packages"]

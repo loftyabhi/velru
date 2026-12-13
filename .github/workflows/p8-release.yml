@@ -57,12 +57,14 @@ jobs:
             velru velrud velru-ui velru-flasher LICENSE THIRD_PARTY_NOTICES.md
           (cd dist/linux && sha256sum * > SHA256SUMS)
           deb_file=$(basename "$(ls dist/linux/*.deb | head -n1)")
+          dpkg-deb -c "dist/linux/$deb_file" | grep -q '/usr/share/doc/velru-flasher/LICENSE'
+          dpkg-deb -c "dist/linux/$deb_file" | grep -q '/usr/share/doc/velru-flasher/copyright'
           docker run --rm -v "$PWD/dist/linux:/pkg:ro" debian:trixie-slim bash -ec "
             apt-get update -qq
             apt-get install -y --no-install-recommends '/pkg/$deb_file'
             dpkg -s velru-flasher >/dev/null
-            test -f /usr/share/doc/velru-flasher/LICENSE
-            test -f /usr/share/doc/velru-flasher/copyright
+            test -x /usr/bin/velru-flasher
+            test -f /usr/share/applications/velru-flasher.desktop
           "
       - uses: actions/upload-artifact@v4
         with:
