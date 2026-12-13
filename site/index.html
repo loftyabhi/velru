@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Velru is an experimental open-source launcher for downloading, verifying and booting operating system images from one reusable USB drive.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Velru — One USB. Every supported OS.</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="status.js" defer></script>
+</head>
+<body>
+<header>
+  <a class="brand" href="./" aria-label="Velru home"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5h5l4 9 4-9h5l-9 15z"/></svg>velru</a>
+  <nav aria-label="Main"><a href="#support">Compatibility</a><a href="#stats">Stats</a><a href="#privacy">Privacy</a><a class="repo" href="https://github.com/loftyabhi/velru">GitHub ↗</a></nav>
+</header>
+<main>
+  <section class="hero">
+    <div>
+      <div class="label"><i></i> Developer preview</div>
+      <h1>One USB.<br>Every <em>supported</em> OS.</h1>
+      <p>Boot Velru, choose an operating system and save its verified image to the same drive. Keep it for the next PC or switch to another installer.</p>
+      <div class="links"><a class="cta" href="https://github.com/loftyabhi/velru/blob/main/docs/USER_GUIDE.md">Read the guide <span>→</span></a><a href="#support">See compatibility ↓</a></div>
+      <small>Experimental software. <a href="https://github.com/loftyabhi/velru/releases">Check release availability ↗</a></small>
+    </div>
+    <img src="drive.svg" width="580" height="500" alt="Illustration of a teal Velru USB drive">
+  </section>
+  <ol>
+    <li><b>01</b><h2>Prepare once</h2>Use a spare USB drive. Back it up first. Preparing it erases its contents.</li>
+    <li><b>02</b><h2>Download &amp; verify</h2>Boot the Debian Live launcher and fetch the selected image over HTTPS. Velru checks its digest.</li>
+    <li><b>03</b><h2>Boot the installer</h2>Restart through Ventoy. The OS installer handles disk selection and installation.</li>
+  </ol>
+  <section id="support">
+    <div class="label">01 / Test matrix</div>
+    <h2>What can I boot?</h2>
+    <p>Results cover specific x86-64 images in virtual machines. Physical hardware testing is still pending. A catalogue listing alone doesn’t establish support.</p>
+    <div class="scroll" tabindex="0" role="region" aria-label="Boot test results"><table>
+      <thead><tr><th scope="col">OS image</th><th scope="col">UEFI</th><th scope="col">Legacy BIOS</th><th scope="col">Strict Secure Boot</th></tr></thead>
+      <tbody><!-- matrix --></tbody>
+    </table></div>
+    <a href="https://github.com/loftyabhi/velru/tree/main/docs/experiments">Review the test evidence ↗</a>
+  </section>
+  <section id="stats">
+    <div class="label">02 / Project data</div>
+    <h2>Velru in numbers</h2>
+    <div id="metrics"><!-- metrics --></div>
+    <p>Release downloads count listed Velru installer assets on GitHub. Sessions and image downloads are approximate opt-in reports for the previous UTC calendar month. They don’t measure unique people or successful installations.</p>
+    <small id="fresh"><!-- freshness --></small>
+    <noscript>Check the snapshot date. Data older than 48 hours is stale.</noscript>
+  </section>
+  <section id="privacy">
+    <div class="label">03 / Privacy</div>
+    <h2>You choose what to share.</h2>
+    <p>Telemetry is off by default. This website loads static files from GitHub Pages without visitor analytics, external fonts or tracking cookies. No browser requests go to the collector.</p>
+    <details><summary>What can the launcher send?</summary>
+      <p>With consent, a report contains a schema version, an event type (session or verified image download) and a fresh random event ID. No persistent identifiers, hardware details, OS choices, file paths, credentials, terminal text or logs are included. You can decline without losing functionality.</p>
+      <p>Cloudflare handles connection details including IP addresses. Velru keeps a hash of each event ID and the UTC day in private D1 storage for deduplication, with cleanup scheduled within 30 days. Counts are stored separately for up to four months. Provider recovery copies can outlast deletion. Published monthly totals may remain public indefinitely. Counts below 20 are withheld.</p>
+      <p>Turning sharing off discards pending reports. An in-flight request may finish. There is no account or device ID to identify previous reports for removal. GitHub and Cloudflare process requests under their own policies.</p>
+      <a href="https://github.com/loftyabhi/velru/tree/main/telemetry">Inspect the collector ↗</a>
+    </details>
+  </section>
+</main>
+<footer><strong>velru</strong><a href="https://github.com/loftyabhi/velru/blob/main/docs/REMAINING_WORK_ROADMAP.md">Roadmap</a><a href="https://github.com/loftyabhi/velru/blob/main/THIRD_PARTY_NOTICES.md">Licences</a><a href="https://github.com/loftyabhi/velru/blob/main/SECURITY.md">Security</a></footer>
+</body>
+</html>

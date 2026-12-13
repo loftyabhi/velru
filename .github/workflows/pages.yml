@@ -1,0 +1,47 @@
+name: Velru Pages
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', 'telemetry/**', 'tools/p12/**', 'catalogue/catalogue.json', '.github/workflows/pages.yml']
+  schedule:
+    - cron: '27 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: velru-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node telemetry/worker.test.mjs
+      - run: python3 -m unittest discover -s tools/p12
+      - run: python3 tools/p12/build.py
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: build/pages
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@v4
