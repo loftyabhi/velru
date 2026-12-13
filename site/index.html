@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Velru is an experimental open-source launcher for downloading, verifying and booting operating system images from one reusable USB drive.">
+  <meta name="description" content="Velru is an open-source launcher for downloading, verifying and booting operating system images from one reusable USB drive.">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Velru — One USB. Every supported OS.</title>
@@ -18,50 +18,45 @@
 <main>
   <section class="hero">
     <div>
-      <div class="label"><i></i> Developer preview</div>
+      <div class="label">Open-source USB installer</div>
       <h1>One USB.<br>Every <em>supported</em> OS.</h1>
-      <p>Boot Velru, choose an operating system and save its verified image to the same drive. Keep it for the next PC or switch to another installer.</p>
-      <div class="links"><a class="cta" href="#download">Download flasher <span>→</span></a><a href="https://github.com/loftyabhi/velru/blob/main/docs/USER_GUIDE.md">Read the guide ↗</a><a href="#support">See compatibility ↓</a></div>
-      <small>Experimental preview. Binaries are built in CI; no public release is tagged yet.</small>
+      <p>Keep multiple Linux installers on one drive. Boot Velru to download and verify a new image, or start an installer you’ve already saved.</p>
+      <div class="links"><a class="cta" href="#download">Get Velru <span>→</span></a><a href="https://github.com/loftyabhi/velru/blob/main/docs/USER_GUIDE.md">Read the guide ↗</a><a href="#support">See compatibility ↓</a></div>
     </div>
     <img src="drive.svg" width="580" height="500" alt="Illustration of a teal Velru USB drive">
   </section>
   <ol>
-    <li><b>01</b><h2>Prepare once</h2>Needs one working Linux or Windows PC and a spare 4 GB+ USB drive. Preparing erases the drive cleanly.</li>
-    <li><b>02</b><h2>Download &amp; verify</h2>Boot the Debian Live launcher and fetch the selected image over HTTPS. Velru checks its digest and signature.</li>
-    <li><b>03</b><h2>Boot the installer</h2>Restart through Ventoy. The OS installer handles disk selection and installation.</li>
+    <li><h2>Prepare once</h2>Use the USB creator on Linux or Windows. Once the drive is ready, you can add installers without formatting it again.</li>
+    <li><h2>Download &amp; verify</h2>Boot the USB and choose a distribution. Velru checks the download against its signed catalogue.</li>
+    <li><h2>Boot the installer</h2>Restart and select a saved image from the Ventoy menu. Choose the destination disk in the installer.</li>
   </ol>
   <section id="download">
-    <div class="label">01 / One-click USB creator</div>
-    <h2>Choose your installer</h2>
-    <p>Requirements: a working <code>x86_64</code> Linux or Windows PC to create the USB once, one spare <code>&gt;= 4 GB</code> drive (plus space for your ISOs), and an <code>x86_64</code> target PC. Velru pre-selects a match for this browser when possible, and lets you switch format anytime.</p>
+    <h2>Get Velru</h2>
+    <p>Use a 64-bit x86 PC and a spare USB drive with at least 4 GiB of space. We recommend 8 GiB or more for multiple images. <strong>Creating the drive erases all data on it.</strong></p>
     <!-- download -->
   </section>
   <section id="support">
-    <div class="label">02 / Test matrix &amp; limits</div>
-    <h2>What can I boot?</h2>
-    <p>Results cover specific x86-64 images in virtual machines. QEMU/OVMF Secure Boot tests used pre-enrolled/Ventoy keys; real PCs may need first-time <code>MokManager</code> enrollment. Physical hardware testing is still pending, so Mint, Ubuntu and Fedora remain marked unvalidated.</p>
+    <h2>Boot compatibility</h2>
+    <p>These results cover x86-64 images tested in virtual machines. A dash means the boot mode hasn’t been verified. Secure Boot may require enrolling the Ventoy key on first use.</p>
     <div class="scroll" tabindex="0" role="region" aria-label="Boot test results"><table>
       <thead><tr><th scope="col">OS image</th><th scope="col">UEFI</th><th scope="col">Legacy BIOS</th><th scope="col">Strict Secure Boot</th></tr></thead>
       <tbody><!-- matrix --></tbody>
     </table></div>
-    <p class="limits"><strong>Known limitations:</strong> Physical motherboard matrix still pending; Windows flasher binary compiles in CI but awaits Windows VM runtime testing; Wi-Fi hardware support depends on the Debian 13 live kernel; installing Windows as a target OS is not supported yet.</p>
-    <a href="https://github.com/loftyabhi/velru/tree/main/docs/experiments">Review the test evidence ↗</a>
+    <p class="limits">You can create the drive on Windows or Linux. The current catalogue covers Linux installers.</p>
+    <a href="https://github.com/loftyabhi/velru/tree/main/docs/experiments">Boot test reports ↗</a>
   </section>
   <section id="stats">
-    <div class="label">03 / Project data</div>
-    <h2>Velru in numbers</h2>
+    <h2>Project activity</h2>
     <div id="metrics"><!-- metrics --></div>
-    <p>Release downloads count listed Velru installer assets on GitHub. Sessions and image downloads are approximate opt-in reports for the previous UTC calendar month. They don’t measure unique people or successful installations.</p>
+    <p>Package downloads come from GitHub. Monthly activity includes voluntary reports only. Counts below 20 stay private.</p>
     <small id="fresh"><!-- freshness --></small>
     <noscript>Check the snapshot date. Data older than 48 hours is stale.</noscript>
   </section>
   <section id="privacy">
-    <div class="label">04 / Privacy</div>
-    <h2>You choose what to share.</h2>
-    <p>Telemetry is off by default. This website loads static files from GitHub Pages without visitor analytics, external fonts or tracking cookies. Platform detection for the download button stays purely local in your browser. No browser requests go to the collector.</p>
+    <h2>Privacy</h2>
+    <p>Velru works without an account. Usage reports are off by default. This site uses no tracking cookies or visitor analytics.</p>
     <details><summary>What can the launcher send?</summary>
-      <p>In launcher Settings, preview one report, then choose Discard or Send once. Automated Rust UI tests verify no event leaves the launcher implicitly or counts simulated previews. A report contains a schema version, an event type (session or verified image download) and a fresh random event ID. No persistent identifiers, hardware details, OS choices, file paths, credentials, terminal text or logs are included. You can decline without losing functionality.</p>
+      <p>In launcher Settings, preview one report, then choose Discard or Send once. A report contains a schema version, an event type (session or verified image download) and a fresh random event ID. No persistent identifiers, hardware details, OS choices, file paths, credentials, terminal text or logs are included. You can decline without losing functionality.</p>
       <p>Cloudflare handles connection details including IP addresses. Velru keeps a hash of each event ID and the UTC day in private D1 storage for deduplication, with cleanup scheduled within 30 days. Counts are stored separately for up to four months. Cloudflare D1 recovery copies can remain available for up to seven additional days. Published monthly totals may remain public indefinitely. Counts below 20 are withheld.</p>
       <p>Leaving Settings discards any unsent preview. An in-flight request may finish. There is no account or device ID to identify previous reports for removal. GitHub and Cloudflare process requests under their own policies.</p>
       <div class="links"><a href="https://github.com/loftyabhi/velru/tree/main/telemetry">Inspect the collector ↗</a><a href="https://github.com/loftyabhi/velru/blob/main/crates/velru-ui/tests/ui_flows.rs">Inspect telemetry-off tests ↗</a></div>

@@ -12,11 +12,12 @@ def check():
     data = fetch(site + "stats.json", 2048)
     if data["schema_version"] != 1:
         raise ValueError("unexpected public schema")
-    aggregate(data["previous_month"], now.date())
+    if data["previous_month"] is not None:
+        aggregate(data["previous_month"], now.date())
     age = now - dt.datetime.fromisoformat(data["as_of"])
     if not dt.timedelta(0) <= age < dt.timedelta(hours=48):
         raise ValueError("stale snapshot")
-    for path, marker in [("", b"One USB. Every supported OS."), ("drive.svg", b"<svg"),
+    for path, marker in [("", b"One USB. Every supported OS."), ("", b"dl-box"), ("drive.svg", b"<svg"),
                          ("status.js", b"Stale snapshot"), ("style.css", b"@media")]:
         with urlopen(Request(site + path, headers={"User-Agent": AGENT}), timeout=10) as r:
             if r.status != 200 or marker not in r.read(32768):

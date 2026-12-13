@@ -11,23 +11,23 @@ GITHUB = "https://api.github.com/repos/loftyabhi/velru/releases?per_page=100&pag
 STATS = "https://velru-telemetry.pdfworker.workers.dev/v1/stats"
 RELEASES_URL = "https://github.com/loftyabhi/velru/releases"
 CI_BUILDS_URL = "https://github.com/loftyabhi/velru/actions/workflows/p8-release.yml"
-ASSET = re.compile(r"velru-flasher(?:_\d+\.\d+\.\d+_amd64\.deb|-\d+\.\d+\.\d+-(?:x86_64\.(?:AppImage|AppDir\.tar\.gz)|windows-x86_64\.zip))")
+ASSET = re.compile(r"velru-flasher(?:_\d+\.\d+\.\d+_amd64\.deb|-\d+\.\d+\.\d+-(?:x86_64(?:\.AppImage|-AppDir\.tar\.gz)|windows-x86_64\.zip))")
 INSTALLER_SPECS = [
-    ("linux-deb", "Debian / Ubuntu (.deb)", "x86_64 .deb package",
+    ("linux-deb", "Debian, Ubuntu & Mint", "DEB package",
      "sudo apt install ./velru-flasher_*.deb",
-     "sha256sum -c SHA256SUMS",
+     "sha256sum --ignore-missing -c SHA256SUMS",
      re.compile(r"^velru-flasher_.*_amd64\.deb$")),
-    ("linux-portable", "Linux Portable (AppDir / tar.gz)", "Any Linux x86_64",
-     "Extract archive and launch ./AppRun (Fedora, Arch, Mint, etc.)",
-     "sha256sum -c SHA256SUMS",
-     re.compile(r"^(?:velru-flasher-.*-x86_64\.(?:AppImage|AppDir\.tar\.gz)|velru-linux-x86_64-.*\.tar\.gz)$")),
-    ("windows", "Windows 10 / 11 (.zip)", "x86_64 USB creator .exe",
-     "Unzip and run velru-flasher.exe (Windows VM runtime test pending)",
+    ("linux-portable", "Other Linux", "Portable archive",
+     "Extract the archive and launch ./AppRun. Requires gpgv, pkexec and udisksctl.",
+     "sha256sum --ignore-missing -c SHA256SUMS",
+     re.compile(r"^velru-flasher-.*-x86_64(?:\.AppImage|-AppDir\.tar\.gz)$")),
+    ("windows", "Windows 10 & 11", "ZIP archive",
+     "Unzip and run velru-flasher.exe. Signed downloads require gpgv on PATH.",
      "Get-FileHash velru-flasher-*.zip -Algorithm SHA256",
      re.compile(r"^velru-flasher-.*-windows-x86_64\.zip$")),
-    ("iso", "Live Launcher (.iso)", "Direct x86_64 Ventoy ISO",
-     "Direct Debian Live launcher ISO (< 1 GiB) for manual Ventoy setup",
-     "sha256sum -c SHA256SUMS",
+    ("iso", "Ventoy", "Launcher ISO",
+     "Copy the launcher ISO to an existing Ventoy drive.",
+     "sha256sum --ignore-missing -c SHA256SUMS",
      re.compile(r"^velru-launcher-.*-amd64\.iso$")),
 ]
 POLICIES = ("uefi", "legacy_bios", "secure_boot_strict")
@@ -84,66 +84,93 @@ def downloads(read):
     return count_downloads(published_releases(read))
 
 
-def render_download(releases):
-    latest = releases[0] if releases else None
-    assets = [a for a in latest.get("assets", []) if a.get("state") == "uploaded"] if latest else []
-    tag = escape(str(latest.get("tag_name") or "latest")) if latest else None
-    rel_page = escape(str(latest.get("html_url") or RELEASES_URL)) if latest else RELEASES_URL
+def preview_links(read):
+    """Link to successful main builds only. Never offer pull request artifacts."""
+    api = "https://api.github.com/repos/loftyabhi/velru/actions"
+    query = f"{api}/workflows/p8-release.yml/runs?branch=main&status=success&per_page=10"
+    links = {}
+    runs = read(query, 2_000_000)["workflow_runs"]
+    for run in runs:
+        if run["event"] not in ("push", "workflow_dispatch"):
+            continue
+        run_id = count(run["id"], 1)
+        artifacts = read(f"{api}/runs/{run_id}/artifacts", 500_000)["artifacts"]
+        for item in artifacts:
+            if not item["expired"]:
+                links.setdefault(item["name"], f"https://github.com/loftyabhi/velru/actions/runs/{run_id}#artifacts")
+        if len(links) >= 3:
+            break
+    return links
 
-    cards = []
-    chosen = None
-    for key, title, subtitle, note, verify, pat in INSTALLER_SPECS:
-        match = next((a for a in assets if pat.fullmatch(str(a.get("name", "")))), None)
+
+def render_download(releases, previews=None):
+    latest = releases[0] if releases else {}
+    assets = [a for a in latest.get("assets", []) if a.get("state") == "uploaded"]
+    tag = latest.get("tag_name", "")
+    checks = "".join(
+        f'<a href="{escape(a["browser_download_url"])}">{escape(a["name"])}</a>'
+        for a in assets if a["name"] in ("SHA256SUMS", "SHA256SUMS.sig")
+    )
+    options = []
+    for key, title, subtitle, note, verify, pattern in INSTALLER_SPECS:
+        match = next((a for a in assets if pattern.fullmatch(a["name"])), None)
         if match:
-            url = escape(str(match["browser_download_url"]))
-            size_mb = f"{count(int(match.get('size', 0))) / (1024 * 1024):.1f} MiB"
-            filename = escape(str(match["name"]))
-            meta = f"{tag} · {filename} · {size_mb}"
-            cta_text = f"Download {title} ({size_mb}) →"
-            badge = f"{tag} · {size_mb}"
-            avail = "1"
+            if match["name"].endswith(".AppImage"):
+                subtitle = "AppImage"
+                note = "Make the AppImage executable and run it. Requires gpgv, pkexec and udisksctl."
+            size = count(match["size"]) / (1024 * 1024)
+            url = match["browser_download_url"]
+            meta = f"{tag} · {size:.1f} MiB"
+            cta = f"Download {subtitle} ↓"
+        elif not latest:
+            artifact = {"windows": "velru-windows-provisioner", "iso": "velru-p8-launcher"}.get(
+                key, "velru-linux-packages")
+            url = (previews or {}).get(artifact)
+            if not url:
+                continue
+            meta = "Developer preview"
+            cta = "View build on GitHub ↗"
+            note = f"Sign in to GitHub and download {artifact} under Artifacts."
+            if key == "linux-deb":
+                note += " Extract the ZIP and install the .deb package."
+            elif key == "linux-portable":
+                note += " Extract the ZIP and unpack the portable archive."
+            verify = ""
         else:
-            url = CI_BUILDS_URL
-            meta = f"{subtitle} · No public release tagged yet — built on P8 CI workflow"
-            cta_text = "Open P8 CI preview builds →"
-            badge = "CI preview"
-            avail = "0"
-        item = (key, title, subtitle, note, verify, url, meta, cta_text, badge, avail)
-        if chosen is None:
-            chosen = item
-        pressed = "true" if key == chosen[0] else "false"
-        cards.append(
-            f'<button type="button" class="dl-opt" data-dl-opt aria-pressed="{pressed}" '
-            f'data-key="{key}" data-title="{escape(title)}" data-url="{url}" '
-            f'data-meta="{escape(meta)}" data-note="{escape(note)}" '
-            f'data-verify="{escape(verify)}" data-cta="{escape(cta_text)}">'
-            f'<strong>{escape(title)}</strong><span>{escape(badge)} · {escape(subtitle)}</span></button>'
+            continue
+        options.append(dict(key=key, title=title, subtitle=subtitle, note=note, verify=verify,
+                            url=url, meta=meta, cta=cta))
+    if not options:
+        return (
+            '<div class="dl-box"><h3>Build Velru from source</h3>'
+            '<p>The source archive includes the USB creator and Debian Live launcher.</p>'
+            '<div class="links"><a class="cta" href="https://github.com/loftyabhi/velru/archive/refs/heads/main.zip">'
+            'Download source ZIP ↓</a><a href="https://github.com/loftyabhi/velru/blob/main/live/README.md">Launcher build guide ↗</a>'
+            f'<a href="{CI_BUILDS_URL}">Preview builds ↗</a></div></div>'
         )
-
-    assert chosen is not None
-    status_pill = (
-        f"Published release {tag}"
-        if latest
-        else "CI preview only · No public GitHub Release tagged yet"
+    first = options[0]
+    cards = []
+    for opt in options:
+        attrs = " ".join(f'data-{k}="{escape(v)}"' for k, v in opt.items())
+        cards.append(
+            f'<button type="button" class="dl-opt" data-dl-opt aria-pressed="{str(opt is first).lower()}" {attrs}>'
+            f'<strong>{escape(opt["title"])}</strong><span>{escape(opt["subtitle"])}</span></button>'
+        )
+    verification = (
+        f'<details><summary>Verify your download</summary><code data-dl-verify>{escape(first["verify"])}</code>'
+        f'<div class="links">{checks}<a href="{RELEASES_URL}">Release notes ↗</a></div></details>'
+        if latest else '<p>Preview builds require a local launcher ISO and its SHA-256 checksum.</p>'
     )
     return (
         '<div class="dl-box" data-dl-box>'
-        '<div class="dl-head"><div>'
-        f'<span class="dl-detect" data-dl-detect>{status_pill}</span>'
-        f'<h3 data-dl-title>{escape(chosen[1])}</h3>'
-        f'<p class="dl-meta" data-dl-meta>{escape(chosen[6])}</p>'
-        f'<p class="dl-verify"><strong>Run:</strong> <span data-dl-note>{escape(chosen[3])}</span> '
-        f'· <strong>Verify:</strong> <code data-dl-verify>{escape(chosen[4])}</code></p>'
-        '</div>'
-        f'<a class="cta" data-dl-cta href="{chosen[5]}">{escape(chosen[7])}</a>'
-        '</div>'
-        f'<div class="dl-tabs" role="group" aria-label="Installer format options">{"".join(cards)}</div>'
-        '<div class="dl-foot">'
-        '<span>Auto-selection runs locally in your browser; pick any format above before downloading.</span>'
-        f'<span class="links"><a href="{rel_page}">All GitHub Releases ↗</a>'
-        f'<a href="{CI_BUILDS_URL}">P8 CI Artifacts ↗</a></span>'
-        '</div>'
-        '</div>'
+        f'<div class="dl-tabs" role="group" aria-label="Package format">{"".join(cards)}</div>'
+        '<div class="dl-head"><div aria-live="polite">'
+        f'<span class="dl-detect" data-dl-meta>{escape(first["meta"])}</span>'
+        f'<h3 data-dl-title>{escape(first["title"])}</h3>'
+        f'<p class="dl-meta" data-dl-note>{escape(first["note"])}</p></div>'
+        f'<a class="cta" data-dl-cta href="{escape(first["url"])}">{escape(first["cta"])}</a></div>'
+        f'<div class="dl-foot">{verification}</div>'
+        f'<noscript><a href="{RELEASES_URL if latest else CI_BUILDS_URL}">All packages on GitHub</a></noscript></div>'
     )
 
 
@@ -163,7 +190,10 @@ def aggregate(data, today):
 def build(out, read=fetch, endpoint=STATS):
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     stamp = now.isoformat()
-    monthly = aggregate(read(endpoint, 512), now.date()) if endpoint else None
+    try:
+        monthly = aggregate(read(endpoint, 512), now.date()) if endpoint else None
+    except (OSError, ValueError, TypeError, KeyError):
+        monthly = None
     release_items = published_releases(read)
     releases = count_downloads(release_items)
     catalogue = json.loads(Path("catalogue/catalogue.json").read_text())
@@ -177,22 +207,29 @@ def build(out, read=fetch, endpoint=STATS):
             validated += 1
         name = escape(entry["display_name"])
         values = "".join('<td><span class="pass">VM tested</span></td>' if yes
-                         else '<td>Unvalidated</td>' for yes in cells)
+                         else '<td>—</td>' for yes in cells)
         rows.append(f'<tr><th scope="row">{name}</th>{values}</tr>')
     snapshot = dict(schema_version=1, as_of=stamp, release_downloads=releases,
                     supported_os_count=len(supported), supported_release_count=validated,
                     previous_month=monthly, coverage="opt-in reports only, minimum 20 per cell")
-    metrics = [("Supported OS families", len(supported)),
-               ("Release downloads", releases if releases is not None else "No assets")]
+    metrics = [("Images in catalogue", len(rows)), ("VM-tested images", validated)]
+    if releases is not None:
+        metrics.append(("Release downloads", releases))
     for label, key in [("Opt-in sessions", "sessions"), ("OS downloads", "downloads")]:
         value = monthly[key] if monthly else None
-        metrics.append((label, value if value is not None else
-                        ("Withheld" if monthly else "Unavailable")))
+        if value is not None:
+            metrics.append((label, value))
     html = Path("site/index.html").read_text().replace("<!-- matrix -->", "".join(rows))
-    html = html.replace("<!-- download -->", render_download(release_items))
+    previews = {}
+    if not release_items:
+        try:
+            previews = preview_links(read)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass  # Source downloads remain available during an Actions API outage.
+    html = html.replace("<!-- download -->", render_download(release_items, previews))
     cards = "".join(f"<div><dt>{label}</dt><dd>{value}</dd></div>" for label, value in metrics)
     html = html.replace("<!-- metrics -->", f"<dl>{cards}</dl>")
-    window = f' · Reporting month {monthly["start"][:7]} UTC' if monthly else " · Telemetry offline"
+    window = f' · Reporting month {monthly["start"][:7]} UTC' if monthly else ""
     html = html.replace("<!-- freshness -->",
                         f'<time datetime="{stamp}">{now:%d %b %Y, %H:%M UTC}</time>{window}')
     out.mkdir(parents=True, exist_ok=True)
