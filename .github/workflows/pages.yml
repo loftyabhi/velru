@@ -74,6 +74,7 @@ jobs:
           gh run download "$RUN_ID" --name velru-windows-provisioner --dir build/preview/windows
       - run: python3 tools/p12/build.py
         env:
+          GH_TOKEN: ${{ github.token }}
           PREVIEW_SHA: ${{ steps.preview.outputs.sha }}
       - name: Bind post-deployment tests to the exact packaged creators
         id: bind

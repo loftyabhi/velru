@@ -41,6 +41,10 @@ AGENT = "Velru-Pages/1.0 (+https://github.com/loftyabhi/velru)"
 
 def fetch(url, limit):
     request = urllib.request.Request(url, headers={"User-Agent": AGENT})
+    token = os.getenv("GH_TOKEN")
+    if token and url.startswith(GITHUB) and url[len(GITHUB):].isdigit():
+        # Only authenticate this repository's release list, never telemetry or redirects.
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(request, timeout=15) as response:
         if response.geturl() != url or response.status != 200:
             raise ValueError("unexpected upstream")
