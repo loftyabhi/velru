@@ -4,10 +4,69 @@ CREATE TABLE IF NOT EXISTS seen (
     day TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS expiry ON seen(day);
+
+-- Legacy v1 daily aggregate counters (preserved cleanly for v1 endpoints).
 CREATE TABLE IF NOT EXISTS totals (
     day TEXT PRIMARY KEY NOT NULL,
     session INTEGER NOT NULL,
     download INTEGER NOT NULL,
     minute INTEGER NOT NULL,
     burst INTEGER NOT NULL
+);
+
+-- P17 v2 rollup counters by source (flasher | launcher) and kind.
+CREATE TABLE IF NOT EXISTS totals_v2 (
+    day TEXT NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    minute INTEGER NOT NULL,
+    burst INTEGER NOT NULL,
+    PRIMARY KEY (day, source, kind)
+);
+
+-- Coarse monthly hardware, OS, boot-mode, and compatibility distribution counts (public >= 20).
+CREATE TABLE IF NOT EXISTS hw_monthly (
+    month TEXT NOT NULL,
+    dim TEXT NOT NULL,
+    key TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    PRIMARY KEY (month, dim, key)
+);
+
+-- Rounded flash-duration histograms (USB speed x host OS family) without individual timing rows.
+CREATE TABLE IF NOT EXISTS flash_hist (
+    month TEXT NOT NULL,
+    usb_speed TEXT NOT NULL,
+    host_os TEXT NOT NULL,
+    bucket_ms INTEGER NOT NULL,
+    total INTEGER NOT NULL,
+    sum_total_ms INTEGER NOT NULL,
+    PRIMARY KEY (month, usb_speed, host_os, bucket_ms)
+);
+
+-- Redacted structured error rollups for maintainer debugging (never exposed on GitHub Pages).
+CREATE TABLE IF NOT EXISTS error_aggregates (
+    day TEXT NOT NULL,
+    source TEXT NOT NULL,
+    app_version TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    error_code TEXT NOT NULL,
+    hw_sig TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    occurrence_count INTEGER NOT NULL,
+    PRIMARY KEY (day, source, app_version, stage, error_code, hw_sig)
+);
+CREATE INDEX IF NOT EXISTS err_day_idx ON error_aggregates(day);
+
+-- Independent diagnostic rollups only. No raw payload, device or per-event join key.
+CREATE TABLE IF NOT EXISTS private_monthly (
+    month TEXT NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    dim TEXT NOT NULL,
+    key TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    sum_ms INTEGER NOT NULL,
+    PRIMARY KEY (month,source,kind,dim,key)
 );
