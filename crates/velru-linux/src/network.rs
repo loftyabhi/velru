@@ -31,9 +31,13 @@ impl EphemeralPasswdFile {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let runtime = PathBuf::from(format!("/run/user/{}", crate::current_effective_uid()));
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .filter(|dir| dir == &runtime)
+            .ok_or_else(|| {
+                VelruError::new(ErrorCode::Io, "No private live session runtime directory")
+            })?;
         let path = dir.join(format!("velru-nm-{}-{nonce}.pw", std::process::id()));
         let mut payload = format!("802-11-wireless-security.psk:{passphrase}\n");
         let mut f = OpenOptions::new()
@@ -63,271 +67,263 @@ impl EphemeralPasswdFile {
 
 impl Drop for EphemeralPasswdFile {
     fn drop(&mut self) {
-        if let Ok(len) = fs::metadata(&self.path).map(|m| m.len() as usize) {
-            if len > 0 {
-                let zeros = vec![0u8; len.min(4096)];
-                let _ = fs::write(&self.path, zeros);
-            }
-        }
+        // Unlink the tmpfs entry without reopening a potentially replaced path.
         let _ = fs::remove_file(&self.path);
     }
 }
 
+/// nmcli's --wait only covers selected operations. Bound D-Bus startup and
+/// queries too, never start a password prompt and never return untrusted stderr.
+fn nm(stage: &str, seconds: u32, args: &[&str]) -> Result<String, VelruError> {
+    let out = Command::new("timeout")
+        .args([
+            "--kill-after=2s",
+            &format!("{}s", seconds + 2),
+            "nmcli",
+            "--wait",
+            &seconds.to_string(),
+        ])
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|_| {
+            VelruError::new(
+                ErrorCode::CommandFailed,
+                "Cannot start the NetworkManager client",
+            )
+        })?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let code = out.status.code().unwrap_or(-1);
+    let detail = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    let reason = if matches!(code, 3 | 124 | 137) {
+        "NetworkManager timed out. Check the adapter and rescan."
+    } else if detail.contains("authoriz")
+        || detail.contains("permission")
+        || detail.contains("not allowed")
+    {
+        "Session permission denied. Check nmcli general permissions."
+    } else if code == 8 || detail.contains("dbus") || detail.contains("d-bus") {
+        "NetworkManager or the system bus is unavailable."
+    } else if detail.contains("secret") || detail.contains("password") {
+        "Authentication failed. Check the password and keyboard layout."
+    } else if detail.contains("device") || code == 10 {
+        "Check the Wi-Fi adapter, radio and driver, then scan again."
+    } else if code == 4 {
+        "Association or address assignment failed. Check the access point and retry."
+    } else {
+        "Check NetworkManager status and retry."
+    };
+    Err(VelruError::new(
+        ErrorCode::NetworkOffline,
+        format!("{stage} (nmcli {code}): {reason}"),
+    ))
+}
+
+fn devices() -> Result<String, VelruError> {
+    nm(
+        "Device status",
+        4,
+        &[
+            "-t",
+            "-f",
+            "DEVICE,TYPE,STATE,CONNECTION",
+            "device",
+            "status",
+        ],
+    )
+}
+
+fn access_points(rescan: bool) -> Result<Vec<WifiAccessPoint>, VelruError> {
+    let out = nm(
+        "Wi-Fi scan",
+        if rescan { 12 } else { 4 },
+        &[
+            "-t",
+            "-f",
+            "IN-USE,SSID,SIGNAL,SECURITY",
+            "device",
+            "wifi",
+            "list",
+            "--rescan",
+            if rescan { "yes" } else { "no" },
+        ],
+    )?;
+    Ok(parse_nmcli_wifi_list(&out))
+}
+
+fn ensure_radio() -> Result<(), VelruError> {
+    if nm("Radio status", 4, &["radio", "wifi"])?.trim() == "disabled" {
+        nm("Enable Wi-Fi", 4, &["radio", "wifi", "on"])?;
+    }
+    if nm("Hardware radio", 4, &["-t", "-f", "WIFI-HW", "radio"])?.trim() == "disabled" {
+        return Err(VelruError::new(
+            ErrorCode::NetworkOffline,
+            "Wi-Fi blocked by hardware. Check rfkill or the wireless switch.",
+        ));
+    }
+    Ok(())
+}
+
+fn summary(raw: &str, wifi_networks: Vec<WifiAccessPoint>) -> NetworkStatusSummary {
+    let (kind, _) = parse_nmcli_device_status(raw);
+    let active_wifi_ssid = wifi_networks
+        .iter()
+        .find(|ap| ap.active)
+        .map(|ap| ap.ssid.clone());
+    NetworkStatusSummary {
+        nm_available: true,
+        kind,
+        active_wifi_ssid,
+        wifi_networks,
+    }
+}
+
+fn wifi_security(security: &str, pass: &str) -> Result<Option<&'static str>, VelruError> {
+    let invalid = |msg| VelruError::new(ErrorCode::NetworkOffline, msg);
+    if security.is_empty() || security == "--" {
+        return if pass.is_empty() {
+            Ok(None)
+        } else {
+            Err(invalid(
+                "This is an open network. Clear the password or rescan.",
+            ))
+        };
+    }
+    if security.contains("802.1X") || security.contains("WEP") || !security.contains("WPA") {
+        return Err(invalid(
+            "Unsupported Wi-Fi security. Use a personal WPA2 or WPA3 network.",
+        ));
+    }
+    let sae = security.contains("WPA3") && !security.contains("WPA2");
+    if pass.is_empty()
+        || pass.contains(['\r', '\n', '\0'])
+        || !(if sae { 1..=63 } else { 8..=63 }).contains(&pass.len())
+            && (sae || pass.len() != 64 || !pass.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(invalid(
+            "Enter a valid Wi-Fi password. WPA2 needs 8–63 bytes or 64 hex digits.",
+        ));
+    }
+    Ok(Some(if sae { "sae" } else { "wpa-psk" }))
+}
+
 impl LinuxNetworkAdapter {
     pub fn is_available(&self) -> bool {
-        Command::new("nmcli")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
+        nm("NetworkManager", 3, &["--version"]).is_ok()
     }
 
     pub fn status_and_scan(&self) -> Result<NetworkStatusSummary, VelruError> {
-        if !self.is_available() {
-            return Ok(NetworkStatusSummary {
-                nm_available: false,
-                kind: NetworkConnectionKind::Offline,
-                active_wifi_ssid: None,
-                wifi_networks: Vec::new(),
-            });
-        }
-        let dev_out = Command::new("nmcli")
-            .args(["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"])
-            .output()
-            .map_err(|e| {
-                VelruError::new(
-                    ErrorCode::CommandFailed,
-                    format!("nmcli device query failed: {e}"),
-                )
-            })?;
-        if !dev_out.status.success() {
-            return Err(VelruError::new(
-                ErrorCode::CommandFailed,
-                "nmcli device status returned error",
-            ));
-        }
-        let (kind, active_wifi_ssid) =
-            parse_nmcli_device_status(&String::from_utf8_lossy(&dev_out.stdout));
-
-        let wifi_out = Command::new("nmcli")
-            .args([
-                "-t",
-                "-f",
-                "IN-USE,SSID,SIGNAL,SECURITY",
-                "device",
-                "wifi",
-                "list",
-            ])
-            .output();
-        let wifi_networks = match wifi_out {
-            Ok(out) if out.status.success() => {
-                parse_nmcli_wifi_list(&String::from_utf8_lossy(&out.stdout))
-            }
-            _ => Vec::new(),
+        let raw = devices()?;
+        let aps = if parse_nmcli_has_wifi_device(&raw) {
+            access_points(false)?
+        } else {
+            vec![]
         };
-
-        Ok(NetworkStatusSummary {
-            nm_available: true,
-            kind,
-            active_wifi_ssid,
-            wifi_networks,
-        })
+        Ok(summary(&raw, aps))
     }
 
-    /// Explicitly ensure Wi-Fi radio is enabled, request an active scan, and surface
-    /// missing adapters or disabled hardware switches as clear errors.
     pub fn scan_wifi(&self) -> Result<NetworkStatusSummary, VelruError> {
-        if !self.is_available() {
-            return Err(VelruError::new(
-                ErrorCode::NetworkOffline,
-                "NetworkManager (nmcli) is unavailable in this session",
-            ));
+        let raw = devices()?;
+        if !parse_nmcli_has_wifi_device(&raw) {
+            return Err(VelruError::new(ErrorCode::NetworkOffline,"NetworkManager reports no Wi-Fi interface. Check USB attachment, driver and firmware."));
         }
-        let dev_out = Command::new("nmcli")
-            .args(["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"])
-            .output()
-            .map_err(|e| {
-                VelruError::new(
-                    ErrorCode::CommandFailed,
-                    format!("nmcli device query failed: {e}"),
-                )
-            })?;
-        if !dev_out.status.success() {
-            return Err(VelruError::new(
-                ErrorCode::CommandFailed,
-                "nmcli device status returned error",
-            ));
-        }
-        let dev_stdout = String::from_utf8_lossy(&dev_out.stdout);
-        if !parse_nmcli_has_wifi_device(&dev_stdout) {
-            return Err(VelruError::new(
-                ErrorCode::NetworkOffline,
-                "No Wi-Fi adapter detected on this PC (check hardware switch or USB Wi-Fi firmware)",
-            ));
-        }
+        ensure_radio()?;
+        let aps = access_points(true)?;
+        Ok(summary(&devices()?, aps))
+    }
 
-        let _ = Command::new("nmcli").args(["networking", "on"]).output();
-        let _ = Command::new("nmcli").args(["radio", "wifi", "on"]).output();
-        if let Ok(radio_out) = Command::new("nmcli").args(["radio", "wifi"]).output() {
-            if String::from_utf8_lossy(&radio_out.stdout).trim() == "disabled" {
+    pub fn connect_wifi(&self, ssid: &str, passphrase: String) -> Result<(), VelruError> {
+        let pass = zeroize::Zeroizing::new(passphrase);
+        let ssid = validate_wifi_ssid(ssid)?;
+        ensure_radio()?;
+        let aps = access_points(false)?;
+        let ap = aps.iter().find(|ap| ap.ssid == ssid);
+        let security = match ap {
+            Some(ap) => wifi_security(&ap.security, &pass)?,
+            None if !pass.is_empty() => wifi_security("WPA2", &pass)?,
+            None => {
                 return Err(VelruError::new(
                     ErrorCode::NetworkOffline,
-                    "Wi-Fi radio is disabled by hardware switch or airplane mode (rfkill)",
-                ));
+                    "Network no longer visible. Rescan before connecting.",
+                ))
             }
-        }
-
-        // Trigger fresh AP scan; ignore errors if NM already has a scan in progress.
-        let _ = Command::new("nmcli")
-            .args(["device", "wifi", "rescan"])
-            .output();
-
-        let (kind, active_wifi_ssid) = parse_nmcli_device_status(&dev_stdout);
-        let wifi_out = Command::new("nmcli")
-            .args([
-                "-t",
-                "-f",
-                "IN-USE,SSID,SIGNAL,SECURITY",
-                "device",
-                "wifi",
-                "list",
-            ])
-            .output()
-            .map_err(|e| {
-                VelruError::new(
-                    ErrorCode::CommandFailed,
-                    format!("nmcli Wi-Fi scan query failed: {e}"),
-                )
-            })?;
-        if !wifi_out.status.success() {
-            return Err(VelruError::new(
-                ErrorCode::CommandFailed,
-                "NetworkManager Wi-Fi scan failed",
-            ));
-        }
-        let wifi_networks = parse_nmcli_wifi_list(&String::from_utf8_lossy(&wifi_out.stdout));
-
-        Ok(NetworkStatusSummary {
-            nm_available: true,
-            kind,
-            active_wifi_ssid,
-            wifi_networks,
-        })
-    }
-
-    pub fn connect_wifi(&self, ssid: &str, mut passphrase: String) -> Result<(), VelruError> {
-        let valid_ssid = validate_wifi_ssid(ssid);
-        let res = match valid_ssid {
-            Ok(clean_ssid) => {
-                if !self.is_available() {
-                    Err(VelruError::new(
-                        ErrorCode::NetworkOffline,
-                        "NetworkManager (nmcli) unavailable",
-                    ))
-                } else if passphrase.is_empty() {
-                    let _ = Command::new("nmcli").args(["networking", "on"]).output();
-                    let _ = Command::new("nmcli").args(["radio", "wifi", "on"]).output();
-                    let out = Command::new("nmcli")
-                        .args(["--wait", "20", "device", "wifi", "connect", &clean_ssid])
-                        .output()
-                        .map_err(|e| {
-                            VelruError::new(
-                                ErrorCode::CommandFailed,
-                                format!("nmcli connect failed: {e}"),
-                            )
-                        })?;
-                    if out.status.success() {
-                        Ok(())
-                    } else {
-                        Err(VelruError::new(
-                            ErrorCode::NetworkOffline,
-                            "NetworkManager refused open Wi-Fi connection",
-                        ))
-                    }
-                } else {
-                    let _ = Command::new("nmcli").args(["networking", "on"]).output();
-                    let _ = Command::new("nmcli").args(["radio", "wifi", "on"]).output();
-                    let _ = Command::new("nmcli")
-                        .args(["connection", "delete", EPHEMERAL_WIFI_CON])
-                        .output();
-
-                    let add = Command::new("nmcli")
-                        .args([
-                            "connection",
-                            "add",
-                            "type",
-                            "wifi",
-                            "ifname",
-                            "*",
-                            "con-name",
-                            EPHEMERAL_WIFI_CON,
-                            "ssid",
-                            &clean_ssid,
-                            "autoconnect",
-                            "no",
-                            "wifi-sec.key-mgmt",
-                            "wpa-psk",
-                            "wifi-sec.psk-flags",
-                            "2",
-                        ])
-                        .output()
-                        .map_err(|e| {
-                            VelruError::new(
-                                ErrorCode::CommandFailed,
-                                format!("nmcli connection add failed: {e}"),
-                            )
-                        })?;
-                    if !add.status.success() {
-                        Err(VelruError::new(
-                            ErrorCode::CommandFailed,
-                            "Failed staging ephemeral non-persistent Wi-Fi profile",
-                        ))
-                    } else {
-                        let pw_file = EphemeralPasswdFile::create(&passphrase)?;
-                        let pw_path = pw_file.path.to_string_lossy().to_string();
-                        let up = Command::new("nmcli")
-                            .args([
-                                "--wait",
-                                "20",
-                                "connection",
-                                "up",
-                                EPHEMERAL_WIFI_CON,
-                                "passwd-file",
-                                &pw_path,
-                            ])
-                            .output()
-                            .map_err(|e| {
-                                VelruError::new(
-                                    ErrorCode::CommandFailed,
-                                    format!("nmcli connection up failed: {e}"),
-                                )
-                            })?;
-                        if up.status.success() {
-                            Ok(())
-                        } else {
-                            let _ = Command::new("nmcli")
-                                .args(["connection", "delete", EPHEMERAL_WIFI_CON])
-                                .output();
-                            Err(VelruError::new(
-                                ErrorCode::NetworkOffline,
-                                "Wi-Fi authentication or association failed",
-                            ))
-                        }
-                    }
-                }
-            }
-            Err(err) => Err(err),
         };
-        passphrase.zeroize();
-        res
+        let secret = security
+            .map(|_| EphemeralPasswdFile::create(&pass))
+            .transpose()?;
+        let user = std::env::var("USER")
+            .ok()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            .ok_or_else(|| {
+                VelruError::new(ErrorCode::PolicyRejected, "No active login user for Wi-Fi")
+            })?;
+        let permissions = format!("user:{user}");
+        let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")
+            .map_err(|_| VelruError::new(ErrorCode::Io, "Cannot allocate Wi-Fi profile ID"))?;
+        let uuid = uuid.trim();
+        let mut add = vec![
+            "connection",
+            "add",
+            "save",
+            "no",
+            "type",
+            "wifi",
+            "ifname",
+            "*",
+            "con-name",
+            EPHEMERAL_WIFI_CON,
+            "ssid",
+            &ssid,
+            "autoconnect",
+            "no",
+            "connection.uuid",
+            uuid,
+            "connection.permissions",
+            &permissions,
+        ];
+        if ap.is_none() {
+            add.extend(["wifi.hidden", "yes"]);
+        }
+        if let Some(mode) = security {
+            add.extend(["wifi-sec.key-mgmt", mode, "wifi-sec.psk-flags", "2"]);
+        }
+        let mut up = vec!["connection", "up", "uuid", uuid];
+        if let Some(ref file) = secret {
+            up.extend([
+                "passwd-file",
+                file.path
+                    .to_str()
+                    .ok_or_else(|| VelruError::new(ErrorCode::Io, "Invalid runtime path"))?,
+            ]);
+        }
+        let result = nm("Create temporary Wi-Fi profile", 5, &add)
+            .and_then(|_| nm("Activate Wi-Fi", 20, &up));
+        drop(secret);
+        if let Err(mut err) = result {
+            let _ = nm(
+                "Remove failed profile",
+                4,
+                &["connection", "delete", "uuid", uuid],
+            );
+            err.message.push_str(match devices() {
+                Ok(raw) if parse_nmcli_has_wifi_device(&raw) => " Wi-Fi interface present.",
+                Ok(_) => " Wi-Fi interface no longer listed.",
+                Err(_) => " Device status unavailable.",
+            });
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError> {
-        if !self.is_available() {
-            return Ok(());
-        }
-        let _ = Command::new("nmcli")
-            .args(["connection", "delete", EPHEMERAL_WIFI_CON])
-            .output();
+        // Offline is a Velru preference. Never disable the radio or Ethernet.
         Ok(())
     }
 }
@@ -392,7 +388,7 @@ pub fn parse_nmcli_device_status(output: &str) -> (NetworkConnectionKind, Option
 
 /// Parse `nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list` output cleanly.
 pub fn parse_nmcli_wifi_list(output: &str) -> Vec<WifiAccessPoint> {
-    let mut aps = Vec::new();
+    let mut aps: Vec<WifiAccessPoint> = Vec::new();
     for raw in output.lines().filter(|l| !l.trim().is_empty()) {
         let cols = split_nmcli_terse_fields(raw);
         if cols.len() < 4 {
@@ -400,11 +396,23 @@ pub fn parse_nmcli_wifi_list(output: &str) -> Vec<WifiAccessPoint> {
         }
         let active = cols[0].trim() == "*";
         let ssid = cols[1].trim().to_string();
-        if ssid.is_empty() || aps.iter().any(|ap: &WifiAccessPoint| ap.ssid == ssid) {
+        if ssid.is_empty() {
             continue;
         }
         let signal = cols[2].trim().parse::<u8>().unwrap_or(0).min(100);
         let security = cols[3].trim().to_string();
+        if let Some(old) = aps.iter_mut().find(|ap| ap.ssid == ssid) {
+            if !active && (old.active || old.signal >= signal) {
+                continue;
+            }
+            *old = WifiAccessPoint {
+                ssid,
+                signal,
+                security,
+                active,
+            };
+            continue;
+        }
         aps.push(WifiAccessPoint {
             ssid,
             signal,
@@ -415,4 +423,35 @@ pub fn parse_nmcli_wifi_list(output: &str) -> Vec<WifiAccessPoint> {
     aps.sort_by(|a, b| b.active.cmp(&a.active).then(b.signal.cmp(&a.signal)));
     aps.truncate(12);
     aps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_networks_never_fall_back_to_open() {
+        assert_eq!(wifi_security("--", "").unwrap(), None);
+        assert_eq!(wifi_security("", "").unwrap(), None);
+        assert!(wifi_security("WPA2", "").is_err());
+        assert!(wifi_security("WPA2", "abc\n12345").is_err());
+        assert!(wifi_security("WPA2 802.1X", "test-only").is_err());
+        assert_eq!(
+            wifi_security("WPA2 WPA3", "test-only").unwrap(),
+            Some("wpa-psk")
+        );
+        assert_eq!(wifi_security("WPA3", "test-only").unwrap(), Some("sae"));
+    }
+
+    #[test]
+    fn active_wifi_survives_ethernet_and_duplicate_bssids() {
+        let aps = parse_nmcli_wifi_list(":Lab:95:WPA2\n*:Lab:78:WPA2\n");
+        let net = summary(
+            "eth0:ethernet:connected:Wired\nwlan0:wifi:connected:velru-live-wifi",
+            aps,
+        );
+        assert_eq!(net.active_wifi_ssid.as_deref(), Some("Lab"));
+        assert_eq!(net.kind, NetworkConnectionKind::Ethernet);
+        assert_eq!(net.wifi_networks.len(), 1);
+    }
 }

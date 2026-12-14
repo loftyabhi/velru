@@ -243,14 +243,20 @@ impl LinuxHelperServer {
                                 }
                             }
                             _ => {
-                                let Ok(_guard) = single_flight_ref.lock() else {
+                                let guard = if matches!(env.request, HelperRequest::SystemPower { .. } | HelperRequest::ConfirmReboot { .. }) {
+                                    // A timed-out power request must not run later behind a transfer.
+                                    single_flight_ref.try_lock().ok()
+                                } else {
+                                    single_flight_ref.lock().ok()
+                                };
+                                let Some(_guard) = guard else {
                                     let _ = write_framed_json(
                                         &mut stream,
                                         &HelperResponseEnvelope::Err {
                                             schema_version: HELPER_IPC_SCHEMA_VERSION,
                                             error: VelruError::new(
                                                 ErrorCode::Io,
-                                                "Helper serialization lock poisoned",
+                                                "Helper busy or unavailable. Wait for USB operations to finish.",
                                             ),
                                         },
                                     );

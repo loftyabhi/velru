@@ -226,13 +226,13 @@ export component VelruTextInput inherits Rectangle {
     HorizontalLayout {
         padding-left: 11px;
         padding-right: 11px;
-        alignment: start;
 
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: center;
 
             ti := TextInput {
+                horizontal-stretch: 1;
                 text <=> root.text;
                 font-size: 14px;
                 color: Theme.ink;

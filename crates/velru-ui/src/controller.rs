@@ -89,13 +89,23 @@ struct LiveTransferOutcome {
     result: Result<(JobRecord, ImageReceipt), VelruError>,
 }
 
-enum LiveNetworkTask {
+enum SessionTask {
+    Status,
+    Power {
+        reboot: bool,
+        target: Option<String>,
+    },
     Scan,
-    ConnectWifi { ssid: String, passphrase: String },
+    ConnectWifi {
+        ssid: String,
+        passphrase: String,
+    },
     SetOffline,
 }
 
-enum LiveNetworkOutcome {
+enum SessionOutcome {
+    Status(Result<velru_core::model::NetworkStatusSummary, VelruError>),
+    Power(Result<(), VelruError>),
     Scan(Result<velru_core::model::NetworkStatusSummary, VelruError>),
     ConnectWifi {
         ssid: String,
@@ -132,7 +142,8 @@ struct ControllerState {
     transfer_expected_bytes: Option<u64>,
     progress_poll_ticks: u8,
     poll_timer: Timer,
-    network_rx: Option<mpsc::Receiver<LiveNetworkOutcome>>,
+    operation: &'static str,
+    network_rx: Option<mpsc::Receiver<SessionOutcome>>,
     network_timer: Timer,
     demo_library: Vec<SavedLibraryEntry>,
     selected_verify_id: Option<String>,
@@ -192,6 +203,7 @@ impl AppController {
             transfer_expected_bytes: None,
             progress_poll_ticks: 0,
             poll_timer: Timer::default(),
+            operation: "",
             network_rx: None,
             network_timer: Timer::default(),
             demo_library: Vec::new(),
@@ -207,6 +219,18 @@ impl AppController {
         controller.bind_callbacks(window);
         controller.sync_ui();
         Ok(controller)
+    }
+
+    /// Read existing link state after the live window is attached. Never
+    /// turn on a radio or rescan just because the application started.
+    pub fn probe_network(&self) {
+        let mut s = self.state.borrow_mut();
+        if is_live_helper_session(&s) {
+            s.network = "Offline".into();
+            spawn_session_task(&self.state, &self.ui, &mut s, SessionTask::Status);
+        }
+        drop(s);
+        self.sync_ui();
     }
 
     pub fn poll_transfer(&self) -> bool {
@@ -429,11 +453,13 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_set_network(move |net| {
                 let mut s = st.borrow_mut();
+                if s.network_rx.is_some() || s.transfer_rx.is_some() {
+                    return;
+                }
                 if is_live_helper_session(&s) && net == "Offline" {
-                    s.active_wifi_ssid = None;
-                    s.network = "Offline".to_string();
-                    s.toast.clear();
-                    spawn_live_network(&st, &weak, &mut s, LiveNetworkTask::SetOffline);
+                    spawn_session_task(&st, &weak, &mut s, SessionTask::SetOffline);
+                } else if is_live_helper_session(&s) && net == "Ethernet" {
+                    spawn_session_task(&st, &weak, &mut s, SessionTask::Status);
                 } else {
                     s.network = net.to_string();
                     s.toast.clear();
@@ -850,15 +876,15 @@ impl AppController {
                 let mut s = st.borrow_mut();
                 if s.snapshot.helper_connected && s.preview_boot_override.is_none() {
                     if let Some(target_id) = active_handoff_id(&s) {
-                        match s.backend.prepare_boot_plan(&target_id, false) {
-                            Ok(plan) => match s.backend.confirm_reboot(&plan.plan_id, false) {
-                                Ok(_) => {
-                                    s.toast = format!("Boot plan {} executed.", plan.plan_id);
-                                }
-                                Err(err) => s.toast = err.message,
+                        spawn_session_task(
+                            &st,
+                            &weak,
+                            &mut s,
+                            SessionTask::Power {
+                                reboot: true,
+                                target: Some(target_id),
                             },
-                            Err(err) => s.toast = err.message,
-                        }
+                        );
                     }
                 } else {
                     s.fault_kind = "return".to_string();
@@ -878,9 +904,9 @@ impl AppController {
                 let s = st.borrow();
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
-                    if s.transfer_rx.is_some() {
+                    if s.transfer_rx.is_some() || s.network_rx.is_some() {
                         data.set_global_toast(
-                            "Pause or cancel the active download before shutting down.".into(),
+                            "Wait for network activity to finish or pause your transfer first.".into(),
                         );
                         return;
                     }
@@ -911,27 +937,28 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_confirm_power(move || {
                 let mut s = st.borrow_mut();
-                let mut reboot = false;
-                if let Some(ui) = weak.upgrade() {
-                    reboot = ui.global::<AppData>().get_modal_item_id().as_str() == "reboot";
-                    ui.global::<AppData>().set_active_modal("none".into());
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let data = ui.global::<AppData>();
+                if data.get_active_modal() != "power" || !is_live_helper_session(&s) {
+                    return;
                 }
-                if s.transfer_rx.is_some() {
-                    s.toast = "Cannot power off or restart while a download is active.".to_string();
-                } else {
-                    match s.backend.system_power(reboot, true) {
-                        Ok(()) => {
-                            s.toast = if reboot {
-                                "Restarting system...".to_string()
-                            } else {
-                                "Powering off system...".to_string()
-                            };
-                        }
-                        Err(err) => {
-                            s.toast = err.message;
-                        }
-                    }
-                }
+                let reboot = match data.get_modal_item_id().as_str() {
+                    "reboot" => true,
+                    "poweroff" => false,
+                    _ => return,
+                };
+                data.set_active_modal("none".into());
+                spawn_session_task(
+                    &st,
+                    &weak,
+                    &mut s,
+                    SessionTask::Power {
+                        reboot,
+                        target: None,
+                    },
+                );
                 if let Some(ui) = weak.upgrade() {
                     sync_window(&ui, &s);
                 }
@@ -945,7 +972,7 @@ impl AppController {
                 let mut s = st.borrow_mut();
                 if is_live_helper_session(&s) {
                     s.toast = "Scanning wireless networks...".to_string();
-                    spawn_live_network(&st, &weak, &mut s, LiveNetworkTask::Scan);
+                    spawn_session_task(&st, &weak, &mut s, SessionTask::Scan);
                     if let Some(ui) = weak.upgrade() {
                         sync_window(&ui, &s);
                     }
@@ -961,6 +988,10 @@ impl AppController {
                 s.selected_wifi_ssid = ssid.to_string();
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
+                    let protected = s.wifi_networks.iter().any(|ap| {
+                        ap.ssid == ssid.as_str() && !ap.security.is_empty() && ap.security != "--"
+                    });
+                    data.set_wifi_security(if protected { "protected" } else { "open" }.into());
                     data.set_selected_wifi_ssid(ssid);
                     data.set_active_modal("wifi".into());
                     data.set_modal_title("Connect to Wi-Fi".into());
@@ -979,11 +1010,11 @@ impl AppController {
             logic.on_open_wifi_modal(move || {
                 let mut s = st.borrow_mut();
                 let live = s.snapshot.helper_connected;
-                if !live {
-                    s.selected_wifi_ssid.clear();
-                }
+                s.selected_wifi_ssid.clear();
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
+                    data.set_selected_wifi_ssid("".into());
+                    data.set_wifi_security("manual".into());
                     data.set_active_modal("wifi".into());
                     data.set_modal_title(
                         if live {
@@ -1014,7 +1045,19 @@ impl AppController {
                 let mut passphrase = String::new();
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
-                    passphrase = data.get_modal_input().to_string();
+                    if data.get_active_modal() != "wifi" || s.network_rx.is_some() {
+                        return;
+                    }
+                    if data.get_wifi_security() == "protected" && data.get_modal_input().is_empty()
+                    {
+                        data.set_modal_body(
+                            "Enter the password for this protected network.".into(),
+                        );
+                        return;
+                    }
+                    if data.get_wifi_security() != "open" {
+                        passphrase = data.get_modal_input().to_string();
+                    }
                     let typed_ssid = data.get_selected_wifi_ssid().to_string();
                     if !typed_ssid.trim().is_empty() {
                         s.selected_wifi_ssid = typed_ssid;
@@ -1025,11 +1068,11 @@ impl AppController {
                 if is_live_helper_session(&s) {
                     let ssid = s.selected_wifi_ssid.trim().to_string();
                     s.toast = format!("Connecting to Wi-Fi `{ssid}`...");
-                    spawn_live_network(
+                    spawn_session_task(
                         &st,
                         &weak,
                         &mut s,
-                        LiveNetworkTask::ConnectWifi { ssid, passphrase },
+                        SessionTask::ConnectWifi { ssid, passphrase },
                     );
                 } else {
                     drop(passphrase);
@@ -1099,6 +1142,9 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_refresh_diagnostics(move || {
                 let mut s = st.borrow_mut();
+                if s.network_rx.is_some() || s.transfer_rx.is_some() {
+                    return;
+                }
                 let transfer_done = poll_live_transfer(&mut s);
                 if transfer_done {
                     s.poll_timer.stop();
@@ -1512,37 +1558,56 @@ fn apply_network_summary(s: &mut ControllerState, net: velru_core::model::Networ
     s.snapshot.network = Some(net);
 }
 
-fn spawn_live_network(
+fn spawn_session_task(
     st: &Rc<RefCell<ControllerState>>,
     weak: &Weak<AppWindow>,
     s: &mut ControllerState,
-    task: LiveNetworkTask,
+    task: SessionTask,
 ) {
     if s.network_rx.is_some() {
         s.toast = "Network operation already in progress.".to_string();
         return;
     }
-    let (tx, rx) = mpsc::channel::<LiveNetworkOutcome>();
+    if s.transfer_rx.is_some() {
+        s.toast = "Pause the active transfer first.".into();
+        return;
+    }
+    s.operation = match &task {
+        SessionTask::Power { reboot, .. } => {
+            if *reboot {
+                "Restarting"
+            } else {
+                "Powering off"
+            }
+        }
+        SessionTask::ConnectWifi { .. } => "Connecting",
+        SessionTask::Status => "Checking network",
+        SessionTask::Scan => "Scanning",
+        SessionTask::SetOffline => "Going offline",
+    };
+    s.toast = format!("{}…", s.operation);
+    let (tx, rx) = mpsc::channel::<SessionOutcome>();
     s.network_rx = Some(rx);
     let backend = Arc::clone(&s.backend);
     std::thread::spawn(move || {
         let outcome = match task {
-            LiveNetworkTask::Scan => LiveNetworkOutcome::Scan(backend.network_status()),
-            LiveNetworkTask::ConnectWifi { ssid, passphrase } => {
-                let res = backend.connect_wifi(&ssid, passphrase).map(|()| {
-                    backend.network_status().unwrap_or_else(|_| {
-                        velru_core::model::NetworkStatusSummary {
-                            nm_available: true,
-                            kind: NetworkConnectionKind::Wifi,
-                            active_wifi_ssid: Some(ssid.clone()),
-                            wifi_networks: Vec::new(),
-                        }
-                    })
-                });
-                LiveNetworkOutcome::ConnectWifi { ssid, result: res }
+            SessionTask::Power { reboot, target } => SessionOutcome::Power(match target {
+                Some(id) => backend
+                    .prepare_boot_plan(&id, false)
+                    .and_then(|plan| backend.confirm_reboot(&plan.plan_id, false))
+                    .map(|_| ()),
+                None => backend.system_power(reboot, true),
+            }),
+            SessionTask::Status => SessionOutcome::Status(backend.link_status()),
+            SessionTask::Scan => SessionOutcome::Scan(backend.network_status()),
+            SessionTask::ConnectWifi { ssid, passphrase } => {
+                let res = backend
+                    .connect_wifi(&ssid, passphrase)
+                    .and_then(|_| backend.link_status());
+                SessionOutcome::ConnectWifi { ssid, result: res }
             }
-            LiveNetworkTask::SetOffline => {
-                LiveNetworkOutcome::SetOffline(backend.disconnect_wifi_or_offline())
+            SessionTask::SetOffline => {
+                SessionOutcome::SetOffline(backend.disconnect_wifi_or_offline())
             }
         };
         let _ = tx.send(outcome);
@@ -1571,14 +1636,33 @@ fn poll_live_network(s: &mut ControllerState) -> bool {
         Ok(outcome) => outcome,
         Err(mpsc::TryRecvError::Empty) => return false,
         Err(mpsc::TryRecvError::Disconnected) => {
+            s.operation = "";
             s.network_rx = None;
             s.toast = "Network worker disconnected unexpectedly.".to_string();
             return true;
         }
     };
     s.network_rx = None;
+    s.operation = "";
     match outcome {
-        LiveNetworkOutcome::Scan(Ok(net)) => {
+        SessionOutcome::Power(result) => {
+            s.toast = match result {
+                Ok(()) => "Power request accepted. Leave the USB connected.".into(),
+                Err(e) => format!(
+                    "Power request failed: {}. Check system status before retrying.",
+                    e.message
+                ),
+            };
+        }
+        SessionOutcome::Status(Ok(net)) => {
+            apply_network_summary(s, net);
+            s.toast.clear();
+        }
+        SessionOutcome::Status(Err(err)) => {
+            s.network = "Offline".into();
+            s.toast = format!("Network check failed: {}", err.message);
+        }
+        SessionOutcome::Scan(Ok(net)) => {
             let empty_wifi = net.wifi_networks.is_empty() && net.active_wifi_ssid.is_none();
             apply_network_summary(s, net);
             s.toast = if empty_wifi {
@@ -1587,10 +1671,11 @@ fn poll_live_network(s: &mut ControllerState) -> bool {
                 "Wi-Fi scan updated.".to_string()
             };
         }
-        LiveNetworkOutcome::Scan(Err(err)) => {
+        SessionOutcome::Scan(Err(err)) => {
+            s.wifi_networks.clear();
             s.toast = format!("Network scan failed: {}", err.message);
         }
-        LiveNetworkOutcome::ConnectWifi { ssid, result } => match result {
+        SessionOutcome::ConnectWifi { ssid, result } => match result {
             Ok(net) => {
                 apply_network_summary(s, net);
                 s.toast = format!("Connected to Wi-Fi `{ssid}` (non-persistent).");
@@ -1599,10 +1684,13 @@ fn poll_live_network(s: &mut ControllerState) -> bool {
                 s.toast = format!("Wi-Fi connect failed: {}", err.message);
             }
         },
-        LiveNetworkOutcome::SetOffline(Err(err)) => {
+        SessionOutcome::SetOffline(Err(err)) => {
             s.toast = format!("Offline switch warning: {}", err.message);
         }
-        LiveNetworkOutcome::SetOffline(Ok(())) => {}
+        SessionOutcome::SetOffline(Ok(())) => {
+            s.network = "Offline".into();
+            s.toast = "Velru is offline. System network links are unchanged.".into();
+        }
     }
     true
 }
@@ -1736,6 +1824,10 @@ fn spawn_live_transfer(
     requires_network: bool,
     task: LiveTransferTask,
 ) {
+    if s.network_rx.is_some() {
+        s.toast = "Wait for the current operation to finish.".into();
+        return;
+    }
     if s.transfer_rx.is_some() {
         s.toast = "A download is already running in velrud.".to_string();
         s.page = "library".to_string();
@@ -2374,6 +2466,8 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
     data.set_mode(s.mode.clone().into());
     data.set_network_state(s.network.clone().into());
     data.set_network_busy(s.network_rx.is_some());
+    data.set_operation(s.operation.into());
+    data.set_toast_error(s.toast.contains("failed:") || s.toast.contains("warning:"));
     data.set_active_wifi_ssid(s.active_wifi_ssid.clone().unwrap_or_default().into());
     let wifi_models: Vec<WifiItem> = s
         .wifi_networks

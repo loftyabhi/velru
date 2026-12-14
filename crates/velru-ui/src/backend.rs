@@ -77,6 +77,9 @@ pub trait VelruBackend: Send + Sync {
     fn transfer_progress(&self) -> Result<u64, VelruError>;
     fn pause_active_transfer(&self) -> Result<(), VelruError>;
     fn network_status(&self) -> Result<NetworkStatusSummary, VelruError>;
+    fn link_status(&self) -> Result<NetworkStatusSummary, VelruError> {
+        self.network_status()
+    }
     fn connect_wifi(&self, ssid: &str, passphrase: String) -> Result<(), VelruError>;
     fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError>;
     fn apply_keyboard_layout(&self, label: &str) -> Result<String, VelruError>;
@@ -150,7 +153,7 @@ impl VelruBackend for LiveBackend {
                     Ok(HelperPayload::VentoyStatus(v)) => Some(v),
                     _ => None,
                 };
-                let network = LinuxNetworkAdapter.status_and_scan().ok();
+
                 return Ok(SystemSnapshot {
                     doctor: *doctor,
                     catalogue_freshness,
@@ -160,7 +163,7 @@ impl VelruBackend for LiveBackend {
                     jobs,
                     library,
                     ventoy_status,
-                    network,
+                    network: None,
                     notice,
                 });
             }
@@ -396,6 +399,9 @@ impl VelruBackend for LiveBackend {
 
     fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
         LinuxNetworkAdapter.scan_wifi()
+    }
+    fn link_status(&self) -> Result<NetworkStatusSummary, VelruError> {
+        LinuxNetworkAdapter.status_and_scan()
     }
 
     fn connect_wifi(&self, ssid: &str, passphrase: String) -> Result<(), VelruError> {

@@ -5,6 +5,7 @@ import { VelruButton, PanelCard, VelruTextInput } from "../components/common.sli
 
 export component ModalOverlay inherits Rectangle {
     background: Theme.backdrop;
+    private property <bool> show-password: false;
 
     // Catch clicks outside the dialog card to dismiss
     TouchArea {
@@ -74,7 +75,7 @@ export component ModalOverlay inherits Rectangle {
 
             if AppData.active-modal == "wifi": VerticalLayout {
                 spacing: 8px;
-                if AppData.live-helper: VerticalLayout {
+                if AppData.live-helper && AppData.wifi-security == "manual": VerticalLayout {
                     spacing: 4px;
                     Text {
                         text: "Network SSID";
@@ -87,16 +88,28 @@ export component ModalOverlay inherits Rectangle {
                         text <=> AppData.selected-wifi-ssid;
                     }
                 }
-                Text {
-                    text: AppData.live-helper ? "Passphrase (never stored on USB)" : "Sample passphrase";
-                    font-size: 12px;
-                    font-weight: 700;
-                    color: Theme.muted;
+                if AppData.wifi-security != "manual": Text {
+                    text: AppData.selected-wifi-ssid;
+                    color: Theme.ink;
+                    overflow: elide;
                 }
-                VelruTextInput {
-                    password: true;
-                    placeholder-text: AppData.live-helper ? "Enter Wi-Fi passphrase (optional if open)" : "Preview passphrase (not saved)";
-                    text <=> AppData.modal-input;
+                if AppData.wifi-security == "open": Text {
+                    text: "Open network · No password required";
+                    color: Theme.warn;
+                }
+                if AppData.wifi-security != "open": HorizontalLayout {
+                    spacing: 8px;
+                    VelruTextInput {
+                        horizontal-stretch: 1;
+                        password: !root.show-password;
+                        placeholder-text: "Wi-Fi password";
+                        text <=> AppData.modal-input;
+                        init => { self.focus-input(); }
+                    }
+                    VelruButton {
+                        label: root.show-password ? "Hide password" : "Show password";
+                        clicked => { root.show-password = !root.show-password; }
+                    }
                 }
             }
 

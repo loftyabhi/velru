@@ -111,6 +111,7 @@ export component AppWindow inherits Window {
                         VelruButton {
                             label: AppData.localized("Restart", "Neustart", "Redémarrer", "रीस्टार्ट");
                             quiet: true;
+                            enabled: !AppData.network-busy;
                             clicked => { AppLogic.open-power-modal(true); }
                         }
                     }
@@ -119,6 +120,7 @@ export component AppWindow inherits Window {
                         VelruButton {
                             label: AppData.localized("Power off", "Ausschalten", "Éteindre", "बंद करें");
                             quiet: true;
+                            enabled: !AppData.network-busy;
                             clicked => { AppLogic.open-power-modal(false); }
                         }
                     }
@@ -230,6 +232,7 @@ export component AppWindow inherits Window {
                     alignment: start;
 
                     if AppData.global-toast != "": NoticeBanner {
+                        tone: AppData.toast-error ? "bad" : "info";
                         body: AppData.global-toast;
                     }
 

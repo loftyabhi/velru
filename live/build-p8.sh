@@ -107,10 +107,16 @@ done
 cat > config/includes.chroot/etc/skel/.xinitrc << 'EOF'
 #!/bin/sh
 xset s off -dpms >/dev/null 2>&1 || true
-openbox --sm-disable >>/tmp/openbox.log 2>&1 &
+# Restart the window manager independently if the client loses decorations.
+(
+    while xprop -root >/dev/null 2>&1; do
+        openbox --sm-disable
+        sleep 2
+    done
+) >>/tmp/openbox.log 2>&1 &
 i=0
 while [ "$i" -lt 50 ]; do
-    if xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1; then
+    if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id # 0x"; then
         break
     fi
     i=$((i + 1))
@@ -157,6 +163,10 @@ dpkg-query -W live-build debootstrap > build-tools.txt
     grub_tpl=config/bootloaders/grub-pc/grub.cfg
     grep -Fq '@LINUX_LIVE@' "$grub_tpl" || { echo "Expected @LINUX_LIVE@ in $grub_tpl" >&2; exit 1; }
     awk -v k="/live/$kfile" -v i="/live/$ifile" -v args="$boot_args" '
+    /@LINUX_LIVE@/ {
+        print "set timeout_style=menu"
+        print "set timeout=5"
+    }
     { print }
     /@LINUX_LIVE@/ {
         print ""
@@ -168,6 +178,20 @@ dpkg-query -W live-build debootstrap > build-tools.txt
     ' "$grub_tpl" > "${grub_tpl}.tmp"
     mv "${grub_tpl}.tmp" "$grub_tpl"
 
+    # Keep the original fail-safe entry and a visible interruptible BIOS menu.
+    bios=/usr/share/live/build/bootloaders/isolinux
+    if [[ -f "$bios/isolinux.cfg" && -f "$bios/live.cfg" ]]; then
+        cp -r "$bios" config/bootloaders/isolinux
+        sed -i 's/^timeout 0$/timeout 50/' config/bootloaders/isolinux/isolinux.cfg
+        cat >> config/bootloaders/isolinux/live.cfg <<EOF
+
+label velru-ram
+    menu label Velru launcher (^RAM mode - toram)
+    linux /live/vmlinuz
+    initrd /live/initrd.img
+    append $boot_args toram
+EOF
+    fi
     lb installer
     lb binary
 } 2>&1 | tee build.log

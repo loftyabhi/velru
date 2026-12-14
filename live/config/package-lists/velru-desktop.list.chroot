@@ -27,3 +27,7 @@ xserver-xorg-video-intel
 xserver-xorg-legacy
 x11-xserver-utils
 xkb-data
+libpam-systemd
+dbus-user-session
+rfkill
+x11-utils

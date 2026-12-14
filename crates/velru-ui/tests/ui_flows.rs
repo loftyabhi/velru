@@ -856,6 +856,18 @@ impl VelruBackend for RecordingLiveBackend {
             .push("pause-active".to_string());
         Ok(())
     }
+    fn system_power(&self, reboot: bool, confirm: bool) -> Result<(), VelruError> {
+        assert!(confirm);
+        self.inner
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("power:{reboot}"));
+        Err(VelruError::new(
+            ErrorCode::Io,
+            "simulated unavailable helper",
+        ))
+    }
     fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
         Ok(NetworkStatusSummary {
             nm_available: true,
@@ -1068,8 +1080,15 @@ fn live_helper_wifi_keyboard_and_local_iso_import_work_and_clear_secrets() {
     assert_eq!(data.get_wifi_networks().row_count(), 1);
     logic.invoke_connect_wifi_ssid("LabNet".into());
     assert_eq!(data.get_active_modal().as_str(), "wifi");
+    assert_eq!(data.get_wifi_security().as_str(), "protected");
+    logic.invoke_confirm_wifi_modal();
+    assert_eq!(data.get_active_modal().as_str(), "wifi");
+    assert!(!data.get_network_busy());
     data.set_modal_input("super-secret-passphrase".into());
     logic.invoke_confirm_wifi_modal();
+    assert_eq!(data.get_operation().as_str(), "Connecting");
+    logic.invoke_open_power_modal(true);
+    assert_eq!(data.get_active_modal().as_str(), "none");
     wait_for_network(&ctrl);
     assert_eq!(data.get_active_modal().as_str(), "none");
     assert!(data.get_modal_input().is_empty());
@@ -1090,4 +1109,35 @@ fn live_helper_wifi_keyboard_and_local_iso_import_work_and_clear_secrets() {
         .calls()
         .iter()
         .any(|c| c == "import-local:imports/custom-local.iso:ack=true"));
+}
+
+#[test]
+fn power_worker_recovers_after_helper_failure() {
+    init_testing();
+    let stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
+    let window = AppWindow::new().unwrap();
+    let ctrl = AppController::attach(&window, backend.clone()).unwrap();
+    let logic = window.global::<AppLogic>();
+    let data = window.global::<AppData>();
+    logic.invoke_confirm_power();
+    assert!(!data.get_network_busy());
+    logic.invoke_open_power_modal(true);
+    logic.invoke_confirm_power();
+    assert_eq!(data.get_operation().as_str(), "Restarting");
+    logic.invoke_refresh_network();
+    wait_for_network(&ctrl);
+    assert!(data.get_toast_error());
+    assert!(!data.get_network_busy());
+    assert_eq!(
+        backend
+            .calls()
+            .iter()
+            .filter(|x| x.starts_with("power:"))
+            .count(),
+        1
+    );
+    logic.invoke_refresh_network();
+    wait_for_network(&ctrl);
+    assert!(!data.get_toast_error());
 }

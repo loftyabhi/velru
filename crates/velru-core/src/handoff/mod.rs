@@ -172,6 +172,7 @@ pub fn build_managed_ventoy_config(
         serde_json::json!({ "VTOY_DEFAULT_IMAGE": default_image }),
         serde_json::json!({ "VTOY_MENU_TIMEOUT": timeout }),
         serde_json::json!({ "VTOY_SECONDARY_BOOT_MENU": "1" }),
+        serde_json::json!({ "VTOY_SECONDARY_TIMEOUT": "3" }),
         serde_json::json!({ "VTOY_SECURE_BOOT_POLICY": "1" }),
         serde_json::json!({ "VTOY_WIN11_BYPASS_CHECK": "0" }),
         serde_json::json!({ "VTOY_WIN11_BYPASS_NRO": "0" }),

@@ -834,3 +834,44 @@ fn p6_02_ipc_transfer_import_and_cancel_redact_secrets_and_enforce_ports() {
         }
     ));
 }
+
+#[test]
+fn power_refuses_unverified_or_busy_mount_in_both_modes() {
+    struct Busy;
+    impl UsbMountPort for Busy {
+        fn mount_data_partition(
+            &self,
+            _: &VerifiedUsbSession,
+            _: &Path,
+            _: bool,
+        ) -> Result<RawMountObservation, VelruError> {
+            panic!("shutdown must not mount")
+        }
+        fn unmount_data_partition(&self, _: &Path) -> Result<(), VelruError> {
+            Err(VelruError::new(ErrorCode::Io, "still in use"))
+        }
+        fn free_bytes(&self, _: &Path) -> Result<u64, VelruError> {
+            unreachable!()
+        }
+    }
+    for mode in [BootMode::Normal, BootMode::ToRam] {
+        let mut inv = clean_inventory();
+        inv.boot_mode = mode;
+        for reboot in [true, false] {
+            let probe = MockProbe(Mutex::new(inv.clone()));
+            let err =
+                velru_core::app::execute_system_power(&probe, &Busy, &MockRebooter, reboot, true)
+                    .unwrap_err();
+            assert_eq!(err.message, "still in use");
+            probe.0.lock().unwrap().mounts[0].devno = dev(8, 99);
+            assert!(velru_core::app::execute_system_power(
+                &probe,
+                &MockMount,
+                &MockRebooter,
+                reboot,
+                true
+            )
+            .is_err());
+        }
+    }
+}

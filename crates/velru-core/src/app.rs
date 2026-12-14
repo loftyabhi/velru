@@ -1588,11 +1588,13 @@ pub fn execute_system_power(
             "System power action requires explicit confirmation",
         ));
     }
-    if let Ok(inv) = probe.inventory() {
-        let managed = std::path::Path::new(crate::policy::EXPECTED_DATA_MOUNTPOINT);
-        if inv.mounts.iter().any(|m| m.mountpoint == managed) {
-            let _ = mounter.unmount_data_partition(managed);
-        }
+    let inv = probe.inventory()?;
+    let managed = Path::new(EXPECTED_DATA_MOUNTPOINT);
+    if inv.mounts.iter().any(|m| m.mountpoint == managed) {
+        // Never mount new media for shutdown. Re-probe and verify its device
+        // number before attempting the normal (flushing) unmount.
+        let (_, mount) = ensure_verified_usb_mount(probe, mounter, false, false)?;
+        mounter.unmount_data_partition(mount.mountpoint())?;
     }
     if reboot {
         rebooter.trigger_reboot()
