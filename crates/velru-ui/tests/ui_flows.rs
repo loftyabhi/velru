@@ -1084,7 +1084,24 @@ fn live_helper_wifi_keyboard_and_local_iso_import_work_and_clear_secrets() {
     logic.invoke_confirm_wifi_modal();
     assert_eq!(data.get_active_modal().as_str(), "wifi");
     assert!(!data.get_network_busy());
-    data.set_modal_input("super-secret-passphrase".into());
+    use slint::platform::WindowEvent;
+    window.show().unwrap();
+    // Materialize the lazy dialog before sending events, as a rendering pass would.
+    let elements = i_slint_backend_testing::ElementQuery::from_root(&window)
+        .match_descendants()
+        .find_all();
+    drop(elements);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+    slint::platform::update_timers_and_animations();
+    for ch in "sample123".chars() {
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: ch.to_string().into(),
+        });
+        window.window().dispatch_event(WindowEvent::KeyReleased {
+            text: ch.to_string().into(),
+        });
+    }
+    assert_eq!(data.get_modal_input().as_str(), "sample123");
     logic.invoke_confirm_wifi_modal();
     assert_eq!(data.get_operation().as_str(), "Connecting");
     logic.invoke_open_power_modal(true);

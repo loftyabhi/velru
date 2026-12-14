@@ -208,8 +208,16 @@ export component VelruTextInput inherits Rectangle {
     in property <bool> password: false;
     callback edited(string);
 
-    public function focus-input() {
-        ti.focus();
+    // Focus after layout. Doing this in init recursively queries the clipped dialog geometry.
+    in property <bool> autofocus: false;
+    private property <bool> pending-focus: true;
+    Timer {
+        interval: 1ms;
+        running: root.autofocus && root.pending-focus;
+        triggered => {
+            root.pending-focus = false;
+            ti.focus();
+        }
     }
 
     height: 38px;

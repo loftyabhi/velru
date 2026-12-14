@@ -100,11 +100,11 @@ export component ModalOverlay inherits Rectangle {
                 if AppData.wifi-security != "open": HorizontalLayout {
                     spacing: 8px;
                     VelruTextInput {
+                        autofocus: AppData.wifi-security == "protected";
                         horizontal-stretch: 1;
                         password: !root.show-password;
                         placeholder-text: "Wi-Fi password";
                         text <=> AppData.modal-input;
-                        init => { self.focus-input(); }
                     }
                     VelruButton {
                         label: root.show-password ? "Hide password" : "Show password";

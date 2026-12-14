@@ -51,7 +51,9 @@ jobs:
           if [ "$releases" = 0 ]; then
             gh api "repos/$GITHUB_REPOSITORY/actions/workflows/p8-release.yml/runs?branch=main&status=success&per_page=30" > "$RUNNER_TEMP/runs.json"
             jq -er --arg repo "$GITHUB_REPOSITORY" '
-              first(.workflow_runs[] | select(.head_repository.full_name == $repo and .head_branch == "main"
+              # Skip the preview with recursive focus during Wi-Fi dialog layout.
+              first(.workflow_runs[] | select(.head_sha != "afc53eb79834bdb52eba4937a2f135649b854893"
+                and .head_repository.full_name == $repo and .head_branch == "main"
                 and (.event == "push" or .event == "workflow_dispatch") and .conclusion == "success"))
               | "run=\(.id)\nsha=\(.head_sha)"' "$RUNNER_TEMP/runs.json" >> "$GITHUB_OUTPUT"
           fi
