@@ -1,7 +1,6 @@
 """Generate the entire public snapshot before replacing any published files."""
 import datetime as dt
 import json
-import hashlib
 import os
 import re
 import shutil
@@ -12,7 +11,6 @@ from pathlib import Path
 GITHUB = "https://api.github.com/repos/loftyabhi/velru/releases?per_page=100&page="
 STATS = "https://velru-telemetry.pdfworker.workers.dev/v1/stats"
 RELEASES_URL = "https://github.com/loftyabhi/velru/releases"
-CI_BUILDS_URL = "https://github.com/loftyabhi/velru/actions/workflows/p8-release.yml"
 ASSET = re.compile(r"velru-flasher(?:_\d+\.\d+\.\d+_amd64\.deb|-\d+\.\d+\.\d+-(?:x86_64(?:\.AppImage|-AppDir\.tar\.gz)|windows-x86_64\.zip))")
 LAUNCHER = re.compile(r"velru-launcher-\d+\.\d+\.\d+-amd64\.iso")
 INSTALLER_SPECS = [
@@ -67,7 +65,14 @@ def published_releases(read):
         if not isinstance(releases, list):
             raise ValueError("release list expected")
         for release in releases:
-            if not (release["draft"] or release["prerelease"]):
+            if release["draft"] or release["prerelease"]:
+                continue
+            names = {
+                a.get("name")
+                for a in release.get("assets", [])
+                if a.get("state") == "uploaded"
+            }
+            if {"SHA256SUMS", "SHA256SUMS.sig", "velru-release-manifest.json", "velru-release-manifest.json.sig"} <= names:
                 items.append(release)
         if len(releases) < 100:
             return items
@@ -91,65 +96,13 @@ def downloads(read):
     return count_downloads(published_releases(read))
 
 
-def stage_preview(source, out, sha):
-    """Expose three USB creator packages and their matching launcher from one build."""
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
-        raise ValueError("invalid preview commit")
-    packages = []
-    for folder, platform in [("linux", "linux"), ("windows", "windows")]:
-        root = source / folder
-        if (root / f"velru-{platform}.commit").read_text().strip() != sha:
-            raise ValueError("preview commit mismatch")
-        for package in root.iterdir():
-            if ASSET.fullmatch(package.name):
-                if package.is_symlink() or not package.is_file() or not package.stat().st_size:
-                    raise ValueError("invalid package")
-                packages.append(package)
-    markers = list((source / "launcher").rglob("velru-launcher.commit"))
-    if len(markers) != 1 or markers[0].read_text().strip() != sha:
-        raise ValueError("missing or mismatched launcher commit")
-    root = markers[0].parent
-    manifest = json.loads((root / "velru-release-manifest.json").read_bytes())
-    name = manifest["artifact_name"]
-    if not LAUNCHER.fullmatch(name) or name != f'velru-launcher-{manifest["version"]}-amd64.iso':
-        raise ValueError("invalid launcher filename")
-    iso = root / name
-    if iso.is_symlink() or not iso.is_file() or not iso.stat().st_size:
-        raise ValueError("missing launcher")
-    packages.append(iso)
-    if sum(p.stat().st_size for p in packages) > 990_000_000:
-        raise ValueError("preview exceeds Pages size budget")
-    for *_, pattern in INSTALLER_SPECS:
-        if sum(bool(pattern.fullmatch(p.name)) for p in packages) != 1:
-            raise ValueError("missing or duplicate preview package")
-    directory = Path("downloads") / sha
-    dest = out / directory
-    dest.mkdir(parents=True, exist_ok=True)
-    checks = []
-    assets = []
-    for package in sorted(packages):
-        target = dest / package.name
-        shutil.copyfile(package, target)
-        with target.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if package == iso and digest != manifest["iso_sha256"]:
-            raise ValueError("launcher checksum mismatch")
-        checks.append(f"{digest}  {target.name}\n")
-        assets.append(dict(name=target.name, state="uploaded", size=target.stat().st_size,
-                           browser_download_url=str(directory / target.name)))
-    (dest / "SHA256SUMS").write_text("".join(checks))
-    assets.append(dict(name="SHA256SUMS", state="uploaded",
-                       browser_download_url=str(directory / "SHA256SUMS")))
-    return dict(tag_name=f"Unsigned preview · {sha[:7]}", assets=assets)
-
-
-def render_download(releases, preview=None):
-    latest = releases[0] if releases else preview or {}
+def render_download(releases):
+    latest = releases[0] if releases else {}
     assets = [a for a in latest.get("assets", []) if a.get("state") == "uploaded"]
     tag = latest.get("tag_name", "")
     checks = "".join(
         f'<a href="{escape(a["browser_download_url"])}">{escape(a["name"])}</a>'
-        for a in assets if a["name"] in ("SHA256SUMS", "SHA256SUMS.sig")
+        for a in assets if a["name"] in ("SHA256SUMS", "SHA256SUMS.sig", "velru-release-manifest.json.sig")
     )
     options = []
     for key, title, subtitle, note, verify, pattern in INSTALLER_SPECS:
@@ -172,7 +125,7 @@ def render_download(releases, preview=None):
             '<p>The source archive includes the USB creator and Debian Live launcher.</p>'
             '<div class="links"><a class="cta" href="https://github.com/loftyabhi/velru/archive/refs/heads/main.zip">'
             'Download source ZIP ↓</a><a href="https://github.com/loftyabhi/velru/blob/main/live/README.md">Launcher build guide ↗</a>'
-            f'<a href="{CI_BUILDS_URL}">Preview builds ↗</a></div></div>'
+            f'<a href="{RELEASES_URL}">Releases ↗</a></div></div>'
         )
     first = options[0]
     cards = []
@@ -216,44 +169,95 @@ def aggregate(data, today):
     return data
 
 
-def build(out, read=fetch, endpoint=STATS, preview_sha=None, source=Path("build/preview")):
+def aggregate_v2(data, today):
+    expected_keys = {
+        "v", "start", "end", "sessions", "downloads",
+        "flashes", "errors", "flash_avg_ms_by_usb", "hardware", "boot_compatibility",
+    }
+    if set(data) != expected_keys or count(data["v"]) != 2:
+        raise ValueError("unexpected v2 aggregate keys")
+    start_d = dt.date.fromisoformat(data["start"])
+    end_d = dt.date.fromisoformat(data["end"])
+    if not (start_d <= end_d and (end_d - start_d).days <= 30 and abs((today - end_d).days) <= 2):
+        raise ValueError("unexpected v2 aggregate or stale window")
+    for key in ("sessions", "downloads", "flashes", "errors"):
+        if data[key] is not None:
+            count(data[key], 20)
+    return data
+
+
+def load_monthly(read, endpoint, today):
+    if not endpoint:
+        return None
+    if endpoint.endswith("/v1/stats"):
+        v2_url = endpoint[:-len("/v1/stats")] + "/v2/stats"
+        try:
+            return aggregate_v2(read(v2_url, 16384), today)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    return aggregate(read(endpoint, 512), today)
+
+
+def compat_cell(vm_tested, community_count):
+    if vm_tested:
+        return '<td><span class="pass">VM tested</span></td>'
+    if isinstance(community_count, int) and community_count >= 5:
+        return f'<td><span class="pass">Verified ({community_count} boots)</span></td>'
+    return '<td>—</td>'
+
+
+def build(out, read=fetch, endpoint=STATS):
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     stamp = now.isoformat()
     try:
-        monthly = aggregate(read(endpoint, 512), now.date()) if endpoint else None
+        monthly = load_monthly(read, endpoint, now.date())
     except (OSError, ValueError, TypeError, KeyError):
         monthly = None
     release_items = published_releases(read)
     releases = count_downloads(release_items)
     catalogue = json.loads(Path("catalogue/catalogue.json").read_text())
+    dynamic_compat = (monthly or {}).get("boot_compatibility") or {}
     rows, supported = [], set()
     validated = 0
     for entry in catalogue["releases"]:
         flags = entry["tested_compatibility"]
-        cells = [flags[p] == "supported" and bool(flags["evidence_ids"]) for p in POLICIES]
-        if any(cells):
+        comm = dynamic_compat.get(entry["release_id"], {})
+        cells = []
+        row_ok = False
+        for policy in POLICIES:
+            vm_ok = flags[policy] == "supported" and bool(flags["evidence_ids"])
+            comm_n = comm.get(policy, 0)
+            if vm_ok or (isinstance(comm_n, int) and comm_n >= 5):
+                row_ok = True
+            cells.append(compat_cell(vm_ok, comm_n))
+        if row_ok:
             supported.add(entry["distribution"])
             validated += 1
         name = escape(entry["display_name"])
-        values = "".join('<td><span class="pass">VM tested</span></td>' if yes
-                         else '<td>—</td>' for yes in cells)
-        rows.append(f'<tr><th scope="row">{name}</th>{values}</tr>')
+        rows.append(f'<tr><th scope="row">{name}</th>{"".join(cells)}</tr>')
     snapshot = dict(schema_version=1, as_of=stamp, release_downloads=releases,
                     supported_os_count=len(supported), supported_release_count=validated,
-                    previous_month=monthly, coverage="opt-in reports only, minimum 20 per cell")
-    metrics = [("Images in catalogue", len(rows)), ("VM-tested images", validated)]
-    if releases is not None:
-        metrics.append(("Release downloads", releases))
-    for label, key in [("Opt-in sessions", "sessions"), ("OS downloads", "downloads")]:
-        value = monthly[key] if monthly else None
-        if value is not None:
-            metrics.append((label, value))
+                    previous_month=monthly, coverage="anonymous k>=20 aggregates only")
+    usb_avg = (monthly or {}).get("flash_avg_ms_by_usb") or {}
+    metrics = [
+        ("Images in catalogue", len(rows)),
+        ("Verified OS images", validated),
+        ("Release downloads", releases if releases is not None else "0"),
+        ("Sessions", monthly.get("sessions") if monthly and monthly.get("sessions") is not None else "Private (<20)"),
+        ("OS downloads", monthly.get("downloads") if monthly and monthly.get("downloads") is not None else "Private (<20)"),
+        ("USBs flashed", monthly.get("flashes") if monthly and monthly.get("flashes") is not None else "Private (<20)"),
+        ("Avg flash (USB 3)", f'{usb_avg["usb3"] // 1000}s' if isinstance(usb_avg.get("usb3"), int) and usb_avg["usb3"] > 0 else "Private (<20)"),
+        ("Avg flash (USB 2)", f'{usb_avg["usb2"] // 1000}s' if isinstance(usb_avg.get("usb2"), int) and usb_avg["usb2"] > 0 else "Private (<20)"),
+    ]
     html = Path("site/index.html").read_text().replace("<!-- matrix -->", "".join(rows))
-    preview = stage_preview(source, out, preview_sha) if preview_sha and not release_items else None
-    html = html.replace("<!-- download -->", render_download(release_items, preview))
-    cards = "".join(f"<div><dt>{label}</dt><dd>{value}</dd></div>" for label, value in metrics)
+    html = html.replace("<!-- download -->", render_download(release_items))
+    cards = "".join(f"<div><dt>{escape(label)}</dt><dd>{escape(str(value))}</dd></div>" for label, value in metrics)
     html = html.replace("<!-- metrics -->", f"<dl>{cards}</dl>")
-    window = f' · Reporting month {monthly["start"][:7]} UTC' if monthly else ""
+    window = (
+        f' · Rolling window {monthly["start"]}..{monthly["end"]} UTC'
+        if monthly and monthly.get("v") == 2
+        else f' · Reporting month {monthly["start"][:7]} UTC' if monthly else ""
+    )
     html = html.replace("<!-- freshness -->",
                         f'<time datetime="{stamp}">{now:%d %b %Y, %H:%M UTC}</time>{window}')
     out.mkdir(parents=True, exist_ok=True)
@@ -264,4 +268,4 @@ def build(out, read=fetch, endpoint=STATS, preview_sha=None, source=Path("build/
 
 
 if __name__ == "__main__":
-    build(Path("build/pages"), preview_sha=os.getenv("PREVIEW_SHA"))
+    build(Path("build/pages"))

@@ -11,11 +11,18 @@ class Snapshot(unittest.TestCase):
     def test_assets(self):
         asset = dict(name="velru-flasher_0.2.0_amd64.deb", state="uploaded", id=5, download_count=23)
         release = dict(draft=False, prerelease=False, assets=[
-            asset, asset, dict(asset, id=6, name="SHA256SUMS"),
-            dict(asset, id=7, name="velru-flasher-0.2.0-windows-x86_64.zip")])
+            asset, asset,
+            dict(asset, id=6, name="SHA256SUMS"),
+            dict(asset, id=7, name="SHA256SUMS.sig"),
+            dict(asset, id=8, name="velru-release-manifest.json"),
+            dict(asset, id=9, name="velru-release-manifest.json.sig"),
+            dict(asset, id=10, name="velru-flasher-0.2.0-windows-x86_64.zip")])
         self.assertEqual(downloads(lambda *_: [release]), 46)
         release["draft"] = True
         self.assertIsNone(downloads(lambda *_: [release]))
+        # Unsigned releases without .sig assets must be filtered out completely.
+        unsigned = dict(draft=False, prerelease=False, assets=[asset, dict(asset, id=11, name="SHA256SUMS")])
+        self.assertIsNone(downloads(lambda *_: [unsigned]))
 
     def test_public_schema(self):
         now = dt.date(2027, 1, 8)
@@ -70,6 +77,10 @@ class Snapshot(unittest.TestCase):
                          browser_download_url="https://example.invalid/SHA256SUMS"),
                     dict(id=6, state="uploaded", name="SHA256SUMS.sig", download_count=4,
                          browser_download_url="https://example.invalid/SHA256SUMS.sig"),
+                    dict(id=7, state="uploaded", name="velru-release-manifest.json", download_count=2,
+                         browser_download_url="https://example.invalid/velru-release-manifest.json"),
+                    dict(id=8, state="uploaded", name="velru-release-manifest.json.sig", download_count=2,
+                         browser_download_url="https://example.invalid/velru-release-manifest.json.sig"),
                 ],
             )
             build(out, lambda *_: [release], None)
@@ -91,52 +102,40 @@ class Snapshot(unittest.TestCase):
             self.assertIn("Download source ZIP", (out / "index.html").read_text())
             self.assertIsNone(json.loads((out / "stats.json").read_text())["previous_month"])
 
-    def test_public_preview(self):
+            self.assertIn("Private (&lt;20)", (out / "index.html").read_text())
+
+    def test_v2_stats_benchmark_cards_and_dynamic_boot_compat(self):
         with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory)
-            out = source / "site"
-            sha = "a" * 40
-            for platform in ("linux", "windows"):
-                root = source / platform
-                root.mkdir()
-                (root / f"velru-{platform}.commit").write_text(sha + "\n")
-            files = ["linux/velru-flasher_0.2.0_amd64.deb",
-                     "linux/velru-flasher-0.2.0-x86_64-AppDir.tar.gz",
-                     "windows/velru-flasher-0.2.0-windows-x86_64.zip"]
-            launcher = source / "launcher" / "velru-p8-build.xyz"
-            launcher.mkdir(parents=True)
-            (launcher / "velru-launcher.commit").write_text(sha)
-            name = "velru-launcher-0.2.0-amd64.iso"
-            (launcher / "velru-release-manifest.json").write_text(json.dumps({
-                "artifact_name": name, "version": "0.2.0",
-                "iso_sha256": hashlib.sha256(b"test").hexdigest()
-            }))
-            files.append(f"launcher/velru-p8-build.xyz/{name}")
-            for path in files + ["windows/velru-flasher.exe"]:
-                (source / path).write_bytes(b"test")
-            build(out, lambda *_: [], None, sha, source)
+            out = Path(directory)
+            today = dt.date.today()
+            start = today - dt.timedelta(days=29)
+            v2_payload = dict(
+                v=2,
+                start=start.isoformat(),
+                end=today.isoformat(),
+                sessions=40,
+                downloads=25,
+                flashes=30,
+                errors=None,
+                flash_avg_ms_by_usb=dict(usb3=42000),
+                hardware=dict(gpu_driver=dict(amdgpu=22)),
+                boot_compatibility={
+                    "ubuntu-24.04.4-desktop-amd64": {"uefi": 6, "secure_boot_strict": 5}
+                },
+            )
+            def reader(url, _limit):
+                if url.endswith("/v2/stats"):
+                    return v2_payload
+                return []
+            build(out, reader, "https://velru-telemetry.pdfworker.workers.dev/v1/stats")
             html = (out / "index.html").read_text()
-            self.assertNotIn("actions/runs", html)
-            self.assertIn("Unsigned preview", html)
-            for path in files:
-                url = f"downloads/{sha}/{Path(path).name}"
-                self.assertIn(f'data-url="{url}"', html)
-                self.assertEqual((out / url).read_bytes(), b"test")
-            self.assertEqual(len(list((out / "downloads" / sha).iterdir())), 5)
-            self.assertIn("Download Velru ISO", html)
-            (launcher / name).write_bytes(b"tampered")
-            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
-                build(out, lambda *_: [], None, sha, source)
-            (launcher / name).write_bytes(b"test")
-            (launcher / "velru-launcher.commit").write_text("f" * 40)
-            with self.assertRaisesRegex(ValueError, "launcher commit"):
-                build(out, lambda *_: [], None, sha, source)
-            (launcher / "velru-launcher.commit").write_text(sha)
-            (source / files[0]).unlink()
-            with self.assertRaises(ValueError):
-                build(out, lambda *_: [], None, sha, source)
-            with self.assertRaises(ValueError):
-                build(out, lambda *_: [], None, "b" * 40, source)
+            self.assertIn("USBs flashed", html)
+            self.assertIn("Avg flash (USB 3)", html)
+            self.assertIn("42s", html)
+            self.assertIn("Avg flash (USB 2)", html)
+            self.assertIn("Private (&lt;20)", html)
+            self.assertIn("Verified (6 boots)", html)
+            self.assertIn("Verified (5 boots)", html)
 
 
 def fail(*_):

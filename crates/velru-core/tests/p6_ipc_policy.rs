@@ -833,6 +833,96 @@ fn p6_02_ipc_transfer_import_and_cancel_redact_secrets_and_enforce_ports() {
             ..
         }
     ));
+
+    // TelemetryCommit refuses writes when user opted out (or state/telemetry.json is absent).
+    let mut tqueue = velru_core::telemetry::TelemetryQueue::default();
+    assert!(tqueue.enqueue(
+        "session:t1",
+        velru_core::telemetry::TelemetryEventV2 {
+            v: 2,
+            event_id: "abcdef0123456789abcdef0123456789".into(),
+            kind: "session".into(),
+            source: "launcher".into(),
+            app_version: "0.2.0".into(),
+            boot_mode: None,
+            release_id: None,
+            mirror_host: None,
+            cache_hit: None,
+            durations_ms: None,
+            error: None,
+            hw: velru_core::telemetry::TelemetryHardwareSummary::default(),
+        },
+        10,
+    ));
+    let opted_out = dispatch_helper_request(
+        &HelperRequestEnvelope {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            request: HelperRequest::TelemetryCommit {
+                queue: tqueue.clone(),
+            },
+        },
+        &probe,
+        &mounter,
+        &scanner,
+        &store,
+        &rebooter,
+    );
+    match opted_out {
+        HelperResponseEnvelope::Err { error, .. } => {
+            assert_eq!(error.code, ErrorCode::PolicyRejected);
+        }
+        other => panic!("expected PolicyRejected without USB opt-in, got {other:?}"),
+    }
+    let set = |enabled| {
+        dispatch_helper_request(
+            &HelperRequestEnvelope {
+                schema_version: HELPER_IPC_SCHEMA_VERSION,
+                request: HelperRequest::TelemetrySet { enabled },
+            },
+            &probe,
+            &mounter,
+            &scanner,
+            &store,
+            &rebooter,
+        )
+    };
+    assert!(matches!(
+        set(true),
+        HelperResponseEnvelope::Ok {
+            payload: HelperPayload::Ack,
+            ..
+        }
+    ));
+    let committed = dispatch_helper_request(
+        &HelperRequestEnvelope {
+            schema_version: HELPER_IPC_SCHEMA_VERSION,
+            request: HelperRequest::TelemetryCommit { queue: tqueue },
+        },
+        &probe,
+        &mounter,
+        &scanner,
+        &store,
+        &rebooter,
+    );
+    assert!(matches!(
+        committed,
+        HelperResponseEnvelope::Ok {
+            payload: HelperPayload::Ack,
+            ..
+        }
+    ));
+    assert!(matches!(
+        set(false),
+        HelperResponseEnvelope::Ok {
+            payload: HelperPayload::Ack,
+            ..
+        }
+    ));
+    let saved = store.0.lock().unwrap();
+    assert!(!saved.contains_key(velru_core::telemetry::TELEMETRY_QUEUE_REL));
+    let pref: velru_core::telemetry::TelemetryPreference =
+        serde_json::from_slice(&saved[velru_core::telemetry::TELEMETRY_PREF_REL]).unwrap();
+    assert!(!pref.enabled);
 }
 
 #[test]

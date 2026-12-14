@@ -92,8 +92,9 @@ async function parseV2(request) {
   }
   if (obj.v !== 2) return 400;
   if (typeof obj.event_id !== "string" || !/^[0-9a-f]{32}$/.test(obj.event_id)) return 400;
-  if (!["session", "download", "flash", "error"].includes(obj.kind)) return 400;
+  if (!["session", "download", "flash", "error", "boot"].includes(obj.kind)) return 400;
   if (!["flasher", "launcher"].includes(obj.source)) return 400;
+  if (obj.kind === "boot" && (obj.source !== "launcher" || !obj.release_id)) return 400;
   if (typeof obj.app_version !== "string" || !/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(obj.app_version) || obj.app_version.length > 24) return 400;
   if (obj.release_id !== undefined && (typeof obj.release_id !== "string" || !/^[a-z0-9_.-]{1,80}$/.test(obj.release_id) || hasPiiToken(obj.release_id))) return 400;
   if (obj.mirror_host !== undefined && (typeof obj.mirror_host !== "string" || !/^[a-z0-9.-]{1,80}$/.test(obj.mirror_host) || hasPiiToken(obj.mirror_host))) return 400;
@@ -165,6 +166,15 @@ async function parseV2(request) {
   };
   if (hasPiiToken(hw.os_label)) return 400;
 
+  const bootCompatModes = [];
+  if (obj.kind === "boot") {
+    if (hw.firmware === "bios") bootCompatModes.push("legacy_bios");
+    else if (hw.firmware === "uefi") {
+      bootCompatModes.push("uefi");
+      if (hw.secure_boot === "enabled") bootCompatModes.push("secure_boot_strict");
+    }
+  }
+
   return {
     privateDims,
     hash: await digest("v2:" + obj.event_id),
@@ -173,6 +183,7 @@ async function parseV2(request) {
     app_version: cleanStr(obj.app_version, 24),
     boot_mode: ["normal", "toram"].includes(obj.boot_mode) ? obj.boot_mode : null,
     release_id: optCleanStr(obj.release_id, 64) || null,
+    bootCompatModes,
     totalMs,
     err,
     hw,
@@ -275,6 +286,18 @@ async function ingestV2(db, ev, now) {
     );
   }
 
+  if (ev.kind === "boot" && ev.release_id && ev.bootCompatModes.length > 0) {
+    for (const mode of ev.bootCompatModes) {
+      stmts.push(
+        db.prepare(`INSERT INTO boot_compatibility(release_id,mode,verified_count,updated_at)
+          SELECT ?,?,1,? WHERE changes()=1
+          ON CONFLICT(release_id,mode) DO UPDATE SET
+            verified_count=verified_count+1, updated_at=excluded.updated_at`)
+          .bind(ev.release_id, mode, day)
+      );
+    }
+  }
+
   for (const [dim, key, ms = 0] of ev.privateDims) {
     stmts.push(db.prepare(`INSERT INTO private_monthly(month,source,kind,dim,key,total,sum_ms)
       SELECT ?,?,?,?,?,1,? WHERE changes()=1
@@ -296,6 +319,14 @@ function prevMonthWindow(now) {
   return { start: previous.toISOString().slice(0, 10), end, month: previous.toISOString().slice(0, 7) };
 }
 
+function rollingWindow(now) {
+  const end = now.toISOString().slice(0, 10);
+  const startDate = new Date(end + "T00:00:00Z");
+  startDate.setUTCDate(startDate.getUTCDate() - 29);
+  const start = startDate.toISOString().slice(0, 10);
+  return { start, end, startMonth: start.slice(0, 7), endMonth: end.slice(0, 7) };
+}
+
 async function statsV1(db, now) {
   const { start, end } = prevMonthWindow(now);
   const row = await db.prepare(`SELECT SUM(session) AS sessions, SUM(download) AS downloads
@@ -307,18 +338,20 @@ async function statsV1(db, now) {
 }
 
 async function statsV2(db, now) {
-  const { start, end, month } = prevMonthWindow(now);
+  const { start, end, startMonth, endMonth } = rollingWindow(now);
   const v1 = await db.prepare(`SELECT SUM(session) AS sessions, SUM(download) AS downloads
-    FROM totals WHERE day>=? AND day<?`).bind(start, end).first();
+    FROM totals WHERE day>=? AND day<=?`).bind(start, end).first();
   const v2Rows = (await db.prepare(`SELECT kind, SUM(count) AS total
-    FROM totals_v2 WHERE day>=? AND day<? GROUP BY kind`).bind(start, end).all()).results;
+    FROM totals_v2 WHERE day>=? AND day<=? GROUP BY kind`).bind(start, end).all()).results;
   const byKind = Object.fromEntries(v2Rows.map((r) => [r.kind, r.total]));
   const sessions = safeCount((v1?.sessions || 0) + (byKind.session || 0));
   const downloads = safeCount((v1?.downloads || 0) + (byKind.download || 0));
   const flashes = safeCount(byKind.flash || 0);
   const errors = safeCount(byKind.error || 0);
 
-  const hwRows = (await db.prepare(`SELECT dim, key, total FROM hw_monthly WHERE month=?`).bind(month).all()).results;
+  const hwRows = (await db.prepare(
+    `SELECT dim, key, SUM(total) AS total FROM hw_monthly WHERE month>=? AND month<=? GROUP BY dim, key`
+  ).bind(startMonth, endMonth).all()).results;
   const hardware = {};
   for (const r of hwRows) {
     if (!Number.isSafeInteger(r.total) || r.total < 20) continue;
@@ -327,8 +360,8 @@ async function statsV2(db, now) {
   }
 
   const histRows = (await db.prepare(
-    `SELECT usb_speed, SUM(total) AS n, SUM(sum_total_ms) AS sum_ms FROM flash_hist WHERE month=? GROUP BY usb_speed`
-  ).bind(month).all()).results;
+    `SELECT usb_speed, SUM(total) AS n, SUM(sum_total_ms) AS sum_ms FROM flash_hist WHERE month>=? AND month<=? GROUP BY usb_speed`
+  ).bind(startMonth, endMonth).all()).results;
   const flash_avg_ms_by_usb = {};
   for (const r of histRows) {
     if (Number.isSafeInteger(r.n) && r.n >= 20 && Number.isSafeInteger(r.sum_ms)) {
@@ -336,8 +369,18 @@ async function statsV2(db, now) {
     }
   }
 
+  const compatRows = (await db.prepare(
+    `SELECT release_id, mode, verified_count FROM boot_compatibility WHERE verified_count >= 5`
+  ).all()).results;
+  const boot_compatibility = {};
+  for (const r of compatRows) {
+    if (!Number.isSafeInteger(r.verified_count) || r.verified_count < 5) continue;
+    boot_compatibility[r.release_id] ??= {};
+    boot_compatibility[r.release_id][r.mode] = r.verified_count;
+  }
+
   return Response.json(
-    { v: 2, start, end, sessions, downloads, flashes, errors, flash_avg_ms_by_usb, hardware },
+    { v: 2, start, end, sessions, downloads, flashes, errors, flash_avg_ms_by_usb, hardware, boot_compatibility },
     { headers: { "Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff" } }
   );
 }
@@ -361,7 +404,13 @@ async function adminTelemetry(request, env, db) {
   const diagnostics = (await db.prepare(
     "SELECT month,source,kind,dim,key,total,sum_ms FROM private_monthly ORDER BY month DESC,total DESC LIMIT ?"
   ).bind(500).all()).results;
-  return Response.json({ errors, benchmarks, totals, diagnostics }, { headers: { "Cache-Control": "no-store" } });
+  const boot_compatibility = (await db.prepare(
+    "SELECT release_id, mode, verified_count, updated_at FROM boot_compatibility ORDER BY verified_count DESC LIMIT ?"
+  ).bind(200).all()).results;
+  return Response.json(
+    { errors, benchmarks, totals, diagnostics, boot_compatibility },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 }
 
 export default {

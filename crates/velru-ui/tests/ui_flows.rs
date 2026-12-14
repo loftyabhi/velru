@@ -102,7 +102,12 @@ impl StubBackend {
                 jobs: Vec::new(),
                 library: Vec::new(),
                 ventoy_status: None,
-                network: None,
+                network: Some(NetworkStatusSummary {
+                    nm_available: true,
+                    kind: NetworkConnectionKind::Ethernet,
+                    active_wifi_ssid: None,
+                    wifi_networks: vec![],
+                }),
                 notice: None,
             },
         }
@@ -451,7 +456,7 @@ fn sharing_is_explicit_live_only_and_never_counts_preview_downloads() {
     let logic = window.global::<AppLogic>();
     logic.invoke_navigate("settings".into());
     assert!(!data.get_reporting_available());
-    logic.invoke_preview_report(false);
+    logic.invoke_preview_report();
     assert!(data.get_report_preview().is_empty());
 
     let live = AppWindow::new().unwrap();
@@ -468,20 +473,38 @@ fn sharing_is_explicit_live_only_and_never_counts_preview_downloads() {
     logic.invoke_navigate("settings".into());
     assert!(data.get_reporting_available());
     assert!(data.get_report_preview().is_empty());
-    logic.invoke_preview_report(true);
+    let wait = || {
+        let start = Instant::now();
+        while data.get_reporting_busy() {
+            _live_controller.poll_telemetry();
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait();
+    assert!(!data.get_telemetry_auto_enabled());
+    logic.invoke_preview_report();
+    wait();
+    let body: serde_json::Value = serde_json::from_str(data.get_report_preview().as_str()).unwrap();
+    assert_eq!(body[0]["kind"], "session");
+    assert_eq!(body[0]["v"], 2);
+    assert!(body[0]["hw"].is_object());
+    assert!(body
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|ev| ev["kind"] != "download"));
+    logic.invoke_withdraw_report();
     assert!(data.get_report_preview().is_empty());
-    if !std::path::Path::new("/tmp/velru-session-reported").exists() {
-        logic.invoke_preview_report(false);
-        let body: serde_json::Value =
-            serde_json::from_str(data.get_report_preview().as_str()).unwrap();
-        assert_eq!(body["kind"], "session");
-        assert_eq!(body.as_object().unwrap().len(), 3);
-        logic.invoke_withdraw_report();
-        assert!(data.get_report_preview().is_empty());
-        logic.invoke_preview_report(false);
-        logic.invoke_navigate("catalogue".into());
-        assert!(data.get_report_preview().is_empty());
-    }
+    logic.invoke_preview_report();
+    logic.invoke_navigate("catalogue".into());
+    wait();
+    assert!(data.get_report_preview().is_empty());
+    logic.invoke_navigate("settings".into());
+    logic.invoke_set_reporting(true);
+    wait();
+    assert!(!data.get_telemetry_auto_enabled());
+    assert!(!data.get_reporting_known());
 }
 
 #[test]
@@ -559,6 +582,8 @@ fn persisted_checkpoints_exclude_secrets_and_cannot_simulate_live_success() {
 
 #[derive(Default)]
 struct RecordingLiveState {
+    telemetry: velru_core::telemetry::TelemetryUsbState,
+    sent: Vec<velru_core::telemetry::TelemetryEventV2>,
     snapshot: Option<SystemSnapshot>,
     calls: Vec<String>,
     fail_transfer: bool,
@@ -572,6 +597,8 @@ impl RecordingLiveBackend {
     fn new(snap: SystemSnapshot) -> Self {
         Self {
             inner: Mutex::new(RecordingLiveState {
+                telemetry: Default::default(),
+                sent: Vec::new(),
                 snapshot: Some(snap),
                 calls: Vec::new(),
                 fail_transfer: false,
@@ -589,6 +616,29 @@ impl RecordingLiveBackend {
 }
 
 impl VelruBackend for RecordingLiveBackend {
+    fn set_telemetry(&self, enabled: bool) -> Result<(), VelruError> {
+        self.inner.lock().unwrap().telemetry = velru_core::telemetry::TelemetryUsbState {
+            enabled,
+            queue: Default::default(),
+        };
+        Ok(())
+    }
+    fn telemetry_state(&self) -> Result<velru_core::telemetry::TelemetryUsbState, VelruError> {
+        Ok(self.inner.lock().unwrap().telemetry.clone())
+    }
+    fn telemetry_commit(&self, q: velru_core::telemetry::TelemetryQueue) -> Result<(), VelruError> {
+        let mut state = self.inner.lock().unwrap();
+        assert!(state.telemetry.enabled);
+        state.telemetry.queue = q;
+        Ok(())
+    }
+    fn send_telemetry(
+        &self,
+        ev: &velru_core::telemetry::TelemetryEventV2,
+    ) -> velru_ui::backend::Delivery {
+        self.inner.lock().unwrap().sent.push(ev.clone());
+        velru_ui::backend::Delivery::Accepted
+    }
     fn snapshot(&self) -> Result<SystemSnapshot, VelruError> {
         Ok(self.inner.lock().unwrap().snapshot.clone().unwrap())
     }
@@ -1157,4 +1207,52 @@ fn power_worker_recovers_after_helper_failure() {
     logic.invoke_refresh_network();
     wait_for_network(&ctrl);
     assert!(!data.get_toast_error());
+}
+
+#[test]
+fn diagnostics_settings_send_the_preview_without_changing_consent() {
+    init_testing();
+    let stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
+    let window = AppWindow::new().unwrap();
+    let controller = AppController::attach(&window, backend.clone()).unwrap();
+    let logic = window.global::<AppLogic>();
+    let data = window.global::<AppData>();
+    let wait = || {
+        let start = Instant::now();
+        while data.get_reporting_busy() {
+            controller.poll_telemetry();
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    logic.invoke_navigate("settings".into());
+    wait();
+    logic.invoke_send_report();
+    assert!(backend.inner.lock().unwrap().sent.is_empty());
+    logic.invoke_preview_report();
+    wait();
+    let events: Vec<velru_core::telemetry::TelemetryEventV2> =
+        serde_json::from_str(data.get_report_preview().as_str()).unwrap();
+    assert!(backend.inner.lock().unwrap().sent.is_empty());
+    logic.invoke_send_report();
+    wait();
+    assert_eq!(events, backend.inner.lock().unwrap().sent);
+    assert!(!backend.telemetry_state().unwrap().enabled);
+    assert!(backend.telemetry_state().unwrap().queue.pending.is_empty());
+    logic.invoke_set_reporting(true);
+    wait();
+    assert!(data.get_telemetry_auto_enabled());
+    assert!(backend.telemetry_state().unwrap().enabled);
+    logic.invoke_set_reporting(false);
+    wait();
+    assert!(!data.get_telemetry_auto_enabled());
+    assert!(backend.telemetry_state().unwrap().queue.pending.is_empty());
+    logic.invoke_set_network("Offline".into());
+    wait_for_network(&controller);
+    logic.invoke_preview_report();
+    wait();
+    logic.invoke_send_report();
+    assert!(!data.get_report_preview().is_empty());
+    assert_eq!(events, backend.inner.lock().unwrap().sent);
 }

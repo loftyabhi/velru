@@ -18,4 +18,5 @@ pub mod model;
 pub mod policy;
 pub mod ports;
 pub mod release;
+pub mod telemetry;
 pub mod verification;

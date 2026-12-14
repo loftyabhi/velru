@@ -51,6 +51,10 @@ export struct SavedJobItem {
 export global AppData {
     in-out property <string> report-preview: "";
     in-out property <bool> reporting-available: false;
+    in-out property <bool> reporting-busy: false;
+    in-out property <bool> reporting-known: false;
+    in-out property <string> reporting-status: "";
+    in-out property <bool> telemetry-auto-enabled: false;
     // Active route: setup | catalogue | library | verification | handoff | diagnostics | network | terminal | settings | import | recovery
     in-out property <string> page: "setup";
     in-out property <int> setup-step: 0;
@@ -174,7 +178,8 @@ export global AppData {
 }
 
 export global AppLogic {
-    callback preview-report(bool);
+    callback preview-report();
+    callback set-reporting(bool);
     callback withdraw-report();
     callback send-report();
     callback toggle-theme();
@@ -204,6 +209,7 @@ export global AppLogic {
     callback confirm-remove-item();
     callback open-restart-modal();
     callback confirm-restart();
+    callback report-boot-worked();
     callback open-power-modal(bool);
     callback confirm-power();
     callback open-wifi-modal();

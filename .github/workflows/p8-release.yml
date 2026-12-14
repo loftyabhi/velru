@@ -1,13 +1,27 @@
-name: P8 Cross-Platform Release & Packaging
+name: Velru Release & Packaging
 
 on:
   workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump (auto bumps patch when tag exists)
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+          - none
   push:
     branches: ['p8/**', 'main']
     paths:
       - Cargo.toml
       - Cargo.lock
       - catalogue/**
+      - tools/p8/**
+      - tools/p11/**
       - tools/p14/**
       - rust-toolchain.toml
       - crates/velru-core/**
@@ -18,32 +32,90 @@ on:
       - LICENSE
       - THIRD_PARTY_NOTICES.md
       - live/**
-      - tools/p8/**
-      - tools/p11/**
       - .github/workflows/p8-release.yml
 
 permissions:
-  contents: read
+  contents: write
+  actions: write
+
+concurrency:
+  group: velru-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   version:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]')
     runs-on: ubuntu-24.04
     outputs:
-      value: ${{ steps.read.outputs.version }}
+      value: ${{ steps.prep.outputs.version }}
+      commit: ${{ steps.prep.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
-      - id: read
+          fetch-depth: 0
+          persist-credentials: true
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+      - id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
         run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          read_ver() {
+            python3 - <<'PY'
           import re, tomllib
-          with open("Cargo.toml","rb") as source:
-              version = tomllib.load(source)["workspace"]["package"]["version"]
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-              raise ValueError("Expected a numeric version")
-          print("version=" + version)
+          v = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v):
+              raise ValueError("Expected major.minor.patch version")
+          print(v)
           PY
+          }
+          cur=$(read_ver)
+          mode="$INPUT_BUMP"
+          if [[ "$mode" == "auto" ]]; then
+            if git rev-parse -q --verify "refs/tags/v$cur" >/dev/null || gh release view "v$cur" >/dev/null 2>&1; then
+              mode="patch"
+            else
+              mode="none"
+            fi
+          fi
+          if [[ "$mode" != "none" && "$GITHUB_REF" == "refs/heads/main" ]]; then
+            new_ver=$(python3 - "$cur" "$mode" <<'PY'
+          import sys
+          maj, min_, pat = map(int, sys.argv[1].split("."))
+          kind = sys.argv[2]
+          if kind == "major":
+              maj, min_, pat = maj + 1, 0, 0
+          elif kind == "minor":
+              min_, pat = min_ + 1, 0
+          elif kind == "patch":
+              pat += 1
+          else:
+              raise ValueError(kind)
+          print(f"{maj}.{min_}.{pat}")
+          PY
+          )
+            python3 - "$cur" "$new_ver" <<'PY'
+          import pathlib, sys
+          old, new = sys.argv[1], sys.argv[2]
+          p = pathlib.Path("Cargo.toml")
+          text = p.read_text()
+          updated = text.replace(f'version = "{old}"', f'version = "{new}"', 1)
+          assert updated != text, "Failed updating workspace version in Cargo.toml"
+          p.write_text(updated)
+          PY
+            cargo metadata --format-version 1 >/dev/null
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock
+            git commit -m "chore(release): bump version to v${new_ver} [skip ci]"
+            git push origin HEAD:main
+            cur="$new_ver"
+          fi
+          echo "version=$cur" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   linux-packages:
     needs: version
@@ -54,11 +126,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.85.0"
           components: rustfmt, clippy
+      - name: Verify embedded trust root exists cleanly
+        run: |
+          test -s catalogue/keys/velru-trust-root.gpg
+          test -s catalogue/trust-root.json
+          test -s catalogue/trust-root.json.sig
+          test -s catalogue/catalogue.json.sig
       - name: Build Linux release binaries (locked)
         run: |
           cargo build --release --workspace --locked
@@ -67,14 +146,13 @@ jobs:
             cp "target/release/$b" "dist/bin/$b"
             strip "dist/bin/$b"
           done
-      - name: Build P8 graphical velru-launcher.iso in Debian trixie
+      - name: Build graphical velru-launcher.iso in Debian trixie
         id: launcher
         run: |
+          head_sha=$(git rev-parse HEAD)
           mkdir -p "$RUNNER_TEMP/p8-bin" "$RUNNER_TEMP/p8-build"
           for b in velru velrud velru-ui; do
-            src=$(find dist/bin -name "$b" -type f | head -n1)
-            [[ -n "$src" ]] || { echo "Missing $b under downloaded/" >&2; exit 1; }
-            cp "$src" "$RUNNER_TEMP/p8-bin/$b"
+            cp "dist/bin/$b" "$RUNNER_TEMP/p8-bin/$b"
             chmod 0755 "$RUNNER_TEMP/p8-bin/$b"
           done
           docker run --rm --privileged \
@@ -89,17 +167,12 @@ jobs:
             '
           bdir=$(find "$RUNNER_TEMP/p8-build" -maxdepth 1 -type d -name 'velru-p8-build.*' | head -n1)
           sudo chown "$(id -u):$(id -g)" "$bdir" "$bdir/SHA256SUMS"
-          printf '%s\n' "$GITHUB_SHA" > "$bdir/velru-launcher.commit"
+          printf '%s\n' "$head_sha" > "$bdir/velru-launcher.commit"
           cp "$bdir/velru-launcher.iso" "$bdir/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso"
           test "$(stat -c '%s' "$bdir/velru-launcher.iso")" -lt 1073741824
           iso_sha=$(sha256sum "$bdir/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso" | awk '{print $1}')
           echo "sha256=$iso_sha" >> "$GITHUB_OUTPUT"
-          if [ ! -f catalogue/keys/velru-trust-root.gpg ]; then
-            VELRU_PREVIEW_COMMIT="$GITHUB_SHA" VELRU_PREVIEW_SHA256="$iso_sha" cargo build --release --locked -p velru-flasher
-            cp target/release/velru-flasher dist/bin/
-            strip dist/bin/velru-flasher
-          fi
-          flasher=$(find dist/bin -name "velru-flasher" -type f | head -n1)
+          flasher="dist/bin/velru-flasher"
           chmod 0755 "$flasher"
           cat > "$bdir/velru-release-manifest.json" <<EOF
           {
@@ -136,13 +209,14 @@ jobs:
         run: python3 tools/p8/audit-and-sbom.py --sbom-out dist/linux/velru-sbom.cdx.json
       - name: Package .deb, AppDir archive, and verify .deb installation
         run: |
+          head_sha=$(git rev-parse HEAD)
           bash tools/p8/build-deb.sh dist/bin/velru-flasher dist/linux ${{ needs.version.outputs.value }}
           bash tools/p8/build-appimage.sh dist/bin/velru-flasher dist/linux ${{ needs.version.outputs.value }}
           cp LICENSE THIRD_PARTY_NOTICES.md dist/bin/
           tar --sort=name --mtime="@1796860800" --owner=0 --group=0 --numeric-owner \
             -C dist/bin -czf dist/linux/velru-linux-x86_64-${{ needs.version.outputs.value }}.tar.gz \
             velru velrud velru-ui velru-flasher LICENSE THIRD_PARTY_NOTICES.md
-          printf '%s\n' "$GITHUB_SHA" > dist/linux/velru-linux.commit
+          printf '%s\n' "$head_sha" > dist/linux/velru-linux.commit
           (cd dist/linux && sha256sum * > SHA256SUMS)
           deb_file=$(basename "$(ls dist/linux/*.deb | head -n1)")
           dpkg-deb -c "dist/linux/$deb_file" | grep -q '/usr/share/doc/velru-flasher/LICENSE'
@@ -169,6 +243,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -178,15 +253,11 @@ jobs:
       - name: Test and build Windows USB creator (locked)
         shell: pwsh
         run: |
-          if (!(Test-Path catalogue/keys/velru-trust-root.gpg)) {
-            $env:VELRU_PREVIEW_COMMIT = $env:GITHUB_SHA
-            $env:VELRU_PREVIEW_SHA256 = "${{ needs.linux-packages.outputs.iso_sha256 }}"
-            if ($env:VELRU_PREVIEW_SHA256 -notmatch '^[0-9a-f]{64}$') { throw "Missing ISO digest" }
-          }
+          $headSha = (git rev-parse HEAD).Trim()
           cargo test -p velru-core -p velru-flasher --locked
           cargo build --release -p velru-flasher --locked
           New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
-          Set-Content -Path dist/windows/velru-windows.commit -Value $env:GITHUB_SHA -Encoding ascii
+          Set-Content -Path dist/windows/velru-windows.commit -Value $headSha -Encoding ascii
           Copy-Item target/release/velru-flasher.exe dist/windows/velru-flasher.exe
           Copy-Item LICENSE dist/windows/LICENSE
           Copy-Item THIRD_PARTY_NOTICES.md dist/windows/THIRD_PARTY_NOTICES.md
@@ -197,3 +268,49 @@ jobs:
           name: velru-windows-provisioner
           path: dist/windows/*
           retention-days: 7
+
+  sign-and-release:
+    needs: [version, linux-packages, windows-provisioner]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: true
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/artifacts
+      - name: Assemble, OpenPGP-sign, tag, verify, and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_KEY: ${{ secrets.VELRU_SIGNING_KEY_ARMOR }}
+          VER: ${{ needs.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY"
+          cand="$RUNNER_TEMP/candidate"
+          python3 tools/p14/release.py assemble "$cand" --artifacts "$RUNNER_TEMP/artifacts"
+
+          work=$(mktemp -d)
+          cleanup() { rm -rf "$work"; }
+          trap cleanup EXIT
+          chmod 0700 "$work"
+          export GNUPGHOME="$work/gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 0700 "$GNUPGHOME"
+          printf '%s\n' "$SIGNING_KEY" | gpg --batch --import
+          fpr=$(gpg --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+          test -n "$fpr"
+          gpg --batch --yes --armor --detach-sign -u "$fpr" -o "$cand/velru-release-manifest.json.sig" "$cand/velru-release-manifest.json"
+          gpg --batch --yes --armor --detach-sign -u "$fpr" -o "$cand/SHA256SUMS.sig" "$cand/SHA256SUMS"
+
+          git tag -f "v${VER}" HEAD
+          git push origin "refs/tags/v${VER}"
+          python3 tools/p14/release.py publish "$cand"
+          gh workflow run pages.yml --ref main

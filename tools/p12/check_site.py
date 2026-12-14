@@ -1,41 +1,23 @@
 """Confirm deployed Pages assets and the public aggregate without submitting any events."""
 import datetime as dt
 import time
-import os
-import hashlib
 from urllib.request import Request, urlopen
-from build import ASSET, LAUNCHER, AGENT, aggregate, fetch
+from build import AGENT, aggregate, aggregate_v2, fetch
 
 site = "https://loftyabhi.github.io/velru/"
 
 
-def check_downloads(sha):
-    prefix = f"downloads/{sha}/"
-    with urlopen(site, timeout=15) as response:
-        html = response.read().decode()
-    with urlopen(site + prefix + "SHA256SUMS", timeout=15) as response:
-        rows = response.read(4096).decode().splitlines()
-    if len(rows) != 4 or f'href="{prefix}SHA256SUMS"' not in html:
-        raise ValueError("missing package checksums")
-    for row in rows:
-        digest, name = row.split("  ", 1)
-        if not (ASSET.fullmatch(name) or LAUNCHER.fullmatch(name)) or f'data-url="{prefix}{name}"' not in html:
-            raise ValueError("invalid download link")
-        with urlopen(site + prefix + name, timeout=90) as response:
-            if response.status != 200 or hashlib.file_digest(response, "sha256").hexdigest() != digest:
-                raise ValueError(f"invalid public download {name}")
-        print(f"Verified anonymous download {name} {digest}")
-
-
 def check():
-    if os.getenv("PREVIEW_SHA"):
-        check_downloads(os.environ["PREVIEW_SHA"])
     now = dt.datetime.now(dt.timezone.utc)
-    data = fetch(site + "stats.json", 2048)
+    data = fetch(site + "stats.json", 4096)
     if data["schema_version"] != 1:
         raise ValueError("unexpected public schema")
-    if data["previous_month"] is not None:
-        aggregate(data["previous_month"], now.date())
+    prev = data["previous_month"]
+    if prev is not None:
+        if prev.get("v") == 2:
+            aggregate_v2(prev, now.date())
+        else:
+            aggregate(prev, now.date())
     age = now - dt.datetime.fromisoformat(data["as_of"])
     if not dt.timedelta(0) <= age < dt.timedelta(hours=48):
         raise ValueError("stale snapshot")

@@ -179,7 +179,7 @@ pub fn validate_artifact_url_and_sha(
     Ok(lower)
 }
 
-pub(crate) fn numeric_version(version: &str) -> Result<[u32; 3], VelruError> {
+pub fn numeric_version(version: &str) -> Result<[u32; 3], VelruError> {
     let invalid = || {
         VelruError::new(
             ErrorCode::PolicyRejected,

@@ -1,11 +1,22 @@
-# Debian Live configuration (P1)
+# Debian Live Launcher (`live/`)
 
-The first amd64 console launcher ISO measured **375 MiB** (393,216,000 bytes, SHA-256 `0724e32d37061a20d330cbb08c0a17ba1d46efe812693ead6764fd6ba691dcd4`, [run `48633351701`](https://github.com/loftyabhi/velru/actions/runs/48633351701)). The updated P1 recipe adding `exfatprogs`, `systemd.gpt_auto=0`, and the explicit GRUB `toram` entry (`--hotkey=r`) built `velru-launcher.iso` with SHA-256 `1e5426aca94e6d6c6d4f74149a98500ecbe4e3b2a13355d0f4b2c2cf8a670fec` ([run `48838998239`](https://github.com/loftyabhi/velru/actions/runs/48838998239)). Consult the [P1 tracker](../docs/testing/P1.md) for boot acceptance.
+This directory holds the Debian 13 (`trixie`) `live-build` configurations used to construct `velru-launcher.iso`:
 
-Run the following from the checkout in a disposable Debian 13 amd64 build VM with `live-build` and `ca-certificates` installed.
+- **`build-p1.sh`**: Minimal console/recovery baseline ISO used for early QEMU boot, Secure Boot, `toram`, and storage-safety harness tests ([P1 tracker](../docs/testing/P1.md)).
+- **`build-p8.sh`**: Graphical desktop launcher ISO bundling `velru`, `velrud.service`, and `velru-ui` inside a locked-down X11/Openbox live session (used for graphical VM checks and published in signed GitHub Releases via [`.github/workflows/p8-release.yml`](../.github/workflows/p8-release.yml)).
+
+## Local build instructions
+
+Run from a clean repository checkout on a Debian 13 (`trixie`) amd64 build host/container with `live-build` and `ca-certificates` installed, providing pre-built release binaries for `velru`, `velrud`, and `velru-ui`:
+
+```bash
+bash live/build-p8.sh --bin-dir /path/to/release-bins
+```
+
+To build only the P1 console baseline image:
 
 ```bash
 sudo bash live/build-p1.sh
 ```
 
-The script prints the build directory and leaves the ISO, digest, build log, package manifest and build-tool versions there. The [package list](config/package-lists/velru.list.chroot) selects networking and firmware for the first hardware tests. Physical adapter coverage requires measurements on those adapters. The measured size covers the experimental console image. The Rust application and Slint GUI are scheduled for later stages.
+Both scripts create an isolated `velru-*-build.*` output directory containing `velru-launcher.iso`, SHA-256 digests, tool versions, and the live package manifest ([`config/package-lists/velru.list.chroot`](config/package-lists/velru.list.chroot)). Production releases enforce a `< 1 GiB` ISO size gate before signing.

@@ -8,11 +8,12 @@ use velru_core::model::UsbIdentityMarker;
 use velru_core::ports::SignatureVerifierPort;
 use velru_core::verification::GpgvOutcome;
 use velru_flasher::engine::{
-    build_windows_elevated_ps_script, filter_safe_usb_targets, is_safe_usb_target,
-    parse_and_verify_signed_release_manifest, parse_lsblk_drives, validate_artifact_url_and_sha,
-    validate_release_manifest, validate_ventoy_and_iso_artifacts, validate_ventoy_cli_done,
-    verify_file_sha256, verify_stable_target, versioned_manifest_sig_url, versioned_manifest_url,
-    windows_ventoy_cli_args, write_managed_usb_payload, FlashUiState, ReleaseManifest, UsbDrive,
+    build_flasher_telemetry_event, build_windows_elevated_ps_script, filter_safe_usb_targets,
+    is_safe_usb_target, parse_and_verify_signed_release_manifest, parse_lsblk_drives,
+    validate_artifact_url_and_sha, validate_release_manifest, validate_ventoy_and_iso_artifacts,
+    validate_ventoy_cli_done, verify_file_sha256, verify_stable_target, versioned_manifest_sig_url,
+    versioned_manifest_url, windows_ventoy_cli_args, write_managed_usb_payload,
+    write_managed_usb_payload_with_telemetry, FlashUiState, ReleaseManifest, UsbDrive,
     EMBEDDED_VENTOY_JSON, MIN_USB_TARGET_BYTES, VELRU_VERSION, VENTOY_LINUX_SHA256,
     VENTOY_LINUX_URL, VENTOY_VERSION, VENTOY_WINDOWS_SHA256, VENTOY_WINDOWS_URL,
 };
@@ -460,4 +461,77 @@ fn p14_windows_ventoy_cli_args_and_completion_validation() {
     let sig_url = versioned_manifest_sig_url(VELRU_VERSION);
     assert!(sig_url.ends_with("/velru-release-manifest.json.sig"));
     assert!(!sig_url.contains("/releases/latest/"));
+}
+
+#[test]
+fn p17_flasher_telemetry_opt_out_persists_to_usb_and_redacts_errors() {
+    let dir = std::env::temp_dir().join(format!("velru-flasher-p17-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let src_iso = dir.join("launcher.iso");
+    let iso_bytes = b"velru-p17-flasher-iso";
+    fs::write(&src_iso, iso_bytes).unwrap();
+    let sha = format!("{:x}", Sha256::digest(iso_bytes));
+
+    let usb_root = dir.join("usb");
+    write_managed_usb_payload_with_telemetry(
+        &usb_root,
+        &src_iso,
+        &sha,
+        EMBEDDED_VENTOY_JSON,
+        "marker-p17",
+        None,
+        false,
+    )
+    .unwrap();
+    let pref: velru_core::telemetry::TelemetryPreference = serde_json::from_slice(
+        &fs::read(usb_root.join(velru_core::telemetry::TELEMETRY_PREF_REL)).unwrap(),
+    )
+    .unwrap();
+    assert!(!pref.enabled);
+
+    let ui = FlashUiState::new(vec![]);
+    assert!(ui.telemetry_opt_in);
+
+    let err = VelruError::new(
+        ErrorCode::CommandFailed,
+        "Failed reading /home/bob/test.iso from 10.0.0.5",
+    );
+    let (_key, ev) = build_flasher_telemetry_event(
+        velru_core::telemetry::TelemetryHardwareSummary::default(),
+        true,
+        velru_core::telemetry::TelemetryDurations::default(),
+        Some(("usb_provision".into(), &err)),
+    );
+    let sig = ev.error.unwrap().signature;
+    assert!(!sig.contains("bob") && !sig.contains("10.0.0.5"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p17_flasher_latest_release_selector_and_sha256sums_parser() {
+    let releases_json = br#"[
+        {"tag_name": "v0.2.0", "draft": false, "prerelease": false},
+        {"tag_name": "v0.3.0-rc1", "draft": false, "prerelease": true},
+        {"tag_name": "v0.2.2", "draft": true, "prerelease": false},
+        {"tag_name": "v0.2.1", "draft": false, "prerelease": false}
+    ]"#;
+    assert_eq!(
+        velru_flasher::engine::select_latest_stable_release_version(releases_json).unwrap(),
+        "0.2.1"
+    );
+
+    let sha_a = "a".repeat(64);
+    let sha_b = "b".repeat(64);
+    let sums = format!(
+        "{sha_a}  velru-launcher-0.2.1-amd64.iso\n{sha_b}  velru-flasher-0.2.1-windows-x86_64.zip\n"
+    );
+    let parsed = velru_flasher::engine::parse_signed_sha256sums(sums.as_bytes()).unwrap();
+    assert_eq!(parsed.get("velru-launcher-0.2.1-amd64.iso"), Some(&sha_a));
+    assert!(velru_flasher::engine::parse_signed_sha256sums(b"bad-line").is_err());
+    assert!(
+        velru_flasher::engine::parse_signed_sha256sums(format!("{sha_a}  ../evil").as_bytes())
+            .is_err()
+    );
 }

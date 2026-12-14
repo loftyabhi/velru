@@ -12,9 +12,10 @@ use serde_json::{Map, Value};
 use crate::app::{
     cancel_job, execute_reboot_plan, execute_system_power, import_custom_url, import_local_iso,
     inspect_doctor, inspect_recovery, inspect_recovery_ephemeral, inspect_status,
-    inspect_ventoy_status, list_jobs, list_library, list_local_import_isos, prepare_boot_plan,
-    reconcile_usb_state, restore_ventoy_backup_cmd, sync_ventoy_config_cmd,
-    transfer_embedded_release, verify_published_image,
+    inspect_ventoy_status, list_jobs, list_library, list_local_import_isos,
+    load_telemetry_usb_state, prepare_boot_plan, reconcile_usb_state, restore_ventoy_backup_cmd,
+    save_telemetry_usb_queue, sync_ventoy_config_cmd, transfer_embedded_release,
+    verify_published_image,
 };
 use crate::catalogue::{CatalogueFreshness, CompatibilityAssessment, ReleaseEntry};
 use crate::download::JobRecord;
@@ -27,6 +28,7 @@ use crate::ports::{
     DeviceProbe, DurableUsbStore, HttpDownloadPort, RebootPort, RecoveryStore,
     SignatureVerifierPort, UsbMountPort,
 };
+use crate::telemetry::{validate_telemetry_event_v2, TelemetryQueue, TelemetryUsbState};
 use crate::verification::{is_valid_sha256_hex, ImageReceipt};
 
 /// Wire schema version for privilege-separated helper IPC.
@@ -109,6 +111,13 @@ pub enum HelperRequest {
     },
     TransferProgress,
     PauseActiveTransfer,
+    TelemetryGet,
+    TelemetrySet {
+        enabled: bool,
+    },
+    TelemetryCommit {
+        queue: TelemetryQueue,
+    },
 }
 
 /// Response payload returned by the privileged helper on success.
@@ -140,6 +149,7 @@ pub enum HelperPayload {
     Progress {
         written_bytes: u64,
     },
+    TelemetryState(Box<TelemetryUsbState>),
     Ack,
 }
 
@@ -263,9 +273,16 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
         | HelperRequest::ListLocalIsos
         | HelperRequest::TransferProgress
         | HelperRequest::PauseActiveTransfer
+        | HelperRequest::TelemetrySet { .. }
+        | HelperRequest::TelemetryGet
         | HelperRequest::VentoyStatus
         | HelperRequest::VentoySync
         | HelperRequest::VentoyRestore => {}
+        HelperRequest::TelemetryCommit { queue } => {
+            for item in &queue.pending {
+                validate_telemetry_event_v2(&item.event)?;
+            }
+        }
     }
     Ok(())
 }
@@ -311,9 +328,12 @@ fn reject_unknown_ipc_keys(raw: &[u8]) -> Result<(), VelruError> {
         | "list_local_isos"
         | "transfer_progress"
         | "pause_active_transfer"
+        | "telemetry_get"
         | "ventoy_status"
         | "ventoy_sync"
         | "ventoy_restore" => &["op"],
+        "telemetry_set" => &["op", "enabled"],
+        "telemetry_commit" => &["op", "queue"],
         "recovery_status" => &["op", "mount", "read_write"],
         "recovery_reconcile" => &["op", "mount"],
         "stage_launcher" => &["op", "version"],
@@ -603,6 +623,16 @@ pub fn dispatch_helper_request_with_ports(
         }),
         HelperRequest::TransferProgress => Ok(HelperPayload::Progress { written_bytes: 0 }),
         HelperRequest::PauseActiveTransfer => Ok(HelperPayload::Ack),
+        HelperRequest::TelemetrySet { enabled } => {
+            crate::app::set_telemetry_preference(probe, mounter, store, *enabled)
+                .map(|()| HelperPayload::Ack)
+        }
+        HelperRequest::TelemetryGet => load_telemetry_usb_state(probe, mounter, store)
+            .map(|s| HelperPayload::TelemetryState(Box::new(s))),
+        HelperRequest::TelemetryCommit { queue } => {
+            save_telemetry_usb_queue(probe, mounter, store, queue.clone())
+                .map(|()| HelperPayload::Ack)
+        }
     };
 
     match result {

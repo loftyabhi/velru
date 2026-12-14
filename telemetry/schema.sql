@@ -70,3 +70,12 @@ CREATE TABLE IF NOT EXISTS private_monthly (
     sum_ms INTEGER NOT NULL,
     PRIMARY KEY (month,source,kind,dim,key)
 );
+
+-- Permanent community boot compatibility counts per OS release and firmware mode (never expired).
+CREATE TABLE IF NOT EXISTS boot_compatibility (
+    release_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    verified_count INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (release_id, mode)
+);

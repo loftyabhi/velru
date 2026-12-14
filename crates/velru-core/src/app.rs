@@ -38,6 +38,10 @@ use crate::ports::{
     DeviceProbe, DurableUsbStore, HttpDownloadPort, RebootPort, RecoveryStore,
     SignatureVerifierPort, UsbMountPort,
 };
+use crate::telemetry::{
+    validate_telemetry_event_v2, TelemetryPreference, TelemetryQueue, TelemetryUsbState,
+    MAX_QUEUE_EVENTS, MAX_SENT_MILESTONES, TELEMETRY_PREF_REL, TELEMETRY_QUEUE_REL,
+};
 use crate::verification::{
     is_valid_sha256_hex, parse_fedora_checksum_txt, parse_sha256sum_txt, ImageReceipt, TrustTier,
     VerificationMethod,
@@ -1601,4 +1605,127 @@ pub fn execute_system_power(
     } else {
         rebooter.trigger_poweroff()
     }
+}
+
+/// Read the verified USB's telemetry opt-in/out preference and pending dedup queue (`P17`).
+pub fn load_telemetry_usb_state(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+) -> Result<TelemetryUsbState, VelruError> {
+    with_ephemeral_ro_mount(probe, mounter, |session, mount| {
+        let enabled = match store.file_exists(session, mount, TELEMETRY_PREF_REL)? {
+            true => store
+                .read_bounded_file(session, mount, TELEMETRY_PREF_REL, 4096)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<TelemetryPreference>(&b).ok())
+                .filter(|p| p.schema_version == 1)
+                .is_some_and(|p| p.enabled),
+            false => false,
+        };
+        if !enabled {
+            return Ok(TelemetryUsbState {
+                enabled: false,
+                queue: TelemetryQueue::default(),
+            });
+        }
+        let queue = match store.file_exists(session, mount, TELEMETRY_QUEUE_REL)? {
+            true => store
+                .read_bounded_file(session, mount, TELEMETRY_QUEUE_REL, 128 * 1024)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<TelemetryQueue>(&b).ok())
+                .filter(|q| {
+                    q.schema_version == 1
+                        && q.pending.len() <= MAX_QUEUE_EVENTS
+                        && q.sent_milestones.len() <= MAX_SENT_MILESTONES
+                        && q.pending
+                            .iter()
+                            .all(|item| validate_telemetry_event_v2(&item.event).is_ok())
+                })
+                .unwrap_or_default(),
+            false => TelemetryQueue::default(),
+        };
+        Ok(TelemetryUsbState { enabled, queue })
+    })
+}
+
+/// Only the verified boot USB may hold a persistent reporting preference.
+/// Never resurrect a previous queue when consent is granted again.
+pub fn set_telemetry_preference(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    enabled: bool,
+) -> Result<(), VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let pref = TelemetryPreference {
+        schema_version: 1,
+        enabled,
+        updated_at_unix: now_unix_secs(),
+    };
+    let bytes = serde_json::to_vec(&pref)
+        .map_err(|_| VelruError::new(ErrorCode::Io, "Cannot encode reporting preference"))?;
+    let clear = || -> Result<(), VelruError> {
+        if store.file_exists(&session, &mount, TELEMETRY_QUEUE_REL)? {
+            store.delete_managed_file(&session, &mount, TELEMETRY_QUEUE_REL)?;
+        }
+        Ok(())
+    };
+    if enabled {
+        clear()?;
+    }
+    store.write_atomic_fsync(&session, &mount, TELEMETRY_PREF_REL, &bytes)?;
+    if !enabled {
+        clear()?;
+    }
+    Ok(())
+}
+
+/// Atomically persist the bounded telemetry queue onto the verified USB only when enabled (`P17`).
+pub fn save_telemetry_usb_queue(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    mut queue: TelemetryQueue,
+) -> Result<(), VelruError> {
+    if queue.schema_version != 1 {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Invalid telemetry queue schema_version",
+        ));
+    }
+    if queue.pending.len() > MAX_QUEUE_EVENTS || queue.sent_milestones.len() > MAX_SENT_MILESTONES {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Telemetry queue exceeds bounded capacity",
+        ));
+    }
+    for item in &queue.pending {
+        validate_telemetry_event_v2(&item.event)?;
+    }
+
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let enabled = store.file_exists(&session, &mount, TELEMETRY_PREF_REL)?
+        && store
+            .read_bounded_file(&session, &mount, TELEMETRY_PREF_REL, 4096)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<TelemetryPreference>(&b).ok())
+            .filter(|p| p.schema_version == 1)
+            .is_some_and(|p| p.enabled);
+    if !enabled {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Telemetry storage refused because user opted out on this USB",
+        ));
+    }
+    queue.schema_version = 1;
+    let raw = serde_json::to_vec_pretty(&queue)
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("Telemetry encode failed: {e}")))?;
+    if raw.len() > 128 * 1024 {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Serialized telemetry queue exceeds 128 KiB cap",
+        ));
+    }
+    store.write_atomic_fsync(&session, &mount, TELEMETRY_QUEUE_REL, &raw)
 }

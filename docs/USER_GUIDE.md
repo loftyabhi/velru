@@ -1,4 +1,4 @@
-# Velru User Provisioning & Live Session Guide (`P8-02`)
+# Velru User Provisioning & Live Session Guide
 
 **One USB. Every supported OS.**
 
@@ -9,28 +9,29 @@
 
 ## Option A — One-Click USB Setup (`velru-flasher`)
 
-Choose the x86_64 Linux package or Windows ZIP on the project download page. The download button saves the selected package directly. Preview packages are unsigned. Each preview creator includes the expected SHA-256 of its matching launcher. For a signed release, verify the downloaded package against the signed `SHA256SUMS` before running it. Use a trusted public keyring and verify the signing fingerprint independently. The examples use version 0.2.0.
+Download the Linux package (`.deb` or portable AppDir/AppImage) or Windows ZIP from the [project download page](https://loftyabhi.github.io/velru/) or [GitHub Releases](https://github.com/loftyabhi/velru/releases). Every official package and launcher ISO is distributed via **signed GitHub Releases** with `SHA256SUMS` and detached OpenPGP signatures (`SHA256SUMS.sig`, `velru-release-manifest.json.sig`).
 
-### Linux (`.deb` on Ubuntu / Debian / Mint, or portable AppDir)
 ```bash
-sudo apt install ./velru-flasher_0.2.0_amd64.deb
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+### Linux (`.deb` on Ubuntu / Debian / Mint, or portable AppDir/AppImage)
+```bash
+sudo apt install ./velru-flasher_<version>_amd64.deb
 velru-flasher
 ```
-1. Plug in your empty/disposable USB flash drive (`>= 4 GiB`).
-2. Click **Refresh drives** — internal SATA/NVMe system disks are automatically hidden, and hardware identity + Ventoy SHA-256 are re-verified right before any privileged format.
-3. Click **Download Velru ISO**. The creator verifies the launcher and fills both fields. It rechecks cached copies before use. If you already have the launcher, click **Browse** or paste its path and enter the expected hash from the matching SHA256SUMS. Use the Velru launcher here, not the target distribution. Both modes may need internet access for Ventoy.
-4. Check the erase confirmation box (**only your selected USB drive will be formatted**) and click **Create Velru USB**.
-5. Wait for **Ventoy + SHA-256 readback verification + clean unmount** before unplugging.
-
-For portable Linux packages, extract the AppDir archive and run `VelruUSBCreator.AppDir/AppRun`, or run the executable AppImage. For the file picker, install Zenity or KDialog. Install `gpgv`, `pkexec`, `udisksctl` and util-linux first.
+For portable Linux packages, extract the AppDir archive and run `VelruUSBCreator.AppDir/AppRun`, or run the executable `.AppImage`. Install `gpgv`, `pkexec`, `udisksctl`, and `util-linux` (`zenity` or `kdialog` for the graphical file picker).
 
 ### Windows (`velru-flasher.exe`)
+Windows provisioning awaits final physical/VM sign-off; fixed USB drives and non-removable disks are filtered out automatically.
+1. Extract the verified release ZIP and run `velru-flasher.exe`. (`gpgv.exe` on `PATH` is required for automatic signed release downloads; otherwise use **Browse** with a verified local ISO.)
 
-Windows provisioning still needs VM verification. Automatic signed downloads require `gpgv.exe` on PATH. Fixed USB disks and devices whose removable status cannot be confirmed are excluded.
-
-1. Run `velru-flasher.exe` from the verified Windows release zip.
-2. Pick your removable USB flash drive (`>= 4 GiB`), verify the source checksum, confirm the target-only erase checkbox, and approve the UAC prompt for Ventoy `1.1.19`.
-3. `velru-flasher` copies `velru-launcher.iso`, `ventoy/ventoy.json`, and `state/usb-identity.json`, then re-reads and checks SHA-256 before saying ready. Use Windows **Safely Remove Hardware** before unplugging.
+### Using `velru-flasher`
+1. **Check for updates (optional):** On launch or via **Check updates**, `velru-flasher` checks GitHub Releases for newer signed Flasher and Launcher ISO versions. Click **Update Flasher & ISO** to update both in one click.
+2. **Select USB drive:** Plug in your empty/disposable USB drive (`>= 4 GiB`) and click **Refresh drives** — internal SATA/NVMe disks are hidden, and disk identity + Ventoy SHA-256 are re-verified right before formatting.
+3. **Select Launcher ISO:** Click **Download Velru ISO** to verify the latest signed release manifest, download (or reuse only if the cached ISO matches the latest release SHA-256), and populate both fields. Or click **Browse** to pick a locally verified launcher ISO and enter its SHA-256.
+4. **Telemetry preference:** The Step 3 checkbox (**Share anonymous hardware, benchmark & error diagnostics**) is pre-checked and saved onto the USB (`state/telemetry.json`) during flashing; uncheck it to keep automatic reporting disabled.
+5. **Confirm & Create:** Check the erase confirmation box (**only your selected USB drive will be formatted**), click **Create Velru USB**, approve the elevation prompt (`pkexec` on Linux / UAC on Windows), and wait for Ventoy provisioning, ISO SHA-256 readback verification, and clean unmount before unplugging.
 
 ---
 
@@ -39,26 +40,26 @@ Windows provisioning still needs VM verification. Automatic signed downloads req
 1. Install upstream **Ventoy `1.1.19`** onto a disposable USB with **GPT** and **Secure Boot support** enabled (`Ventoy2Disk.sh -I -g -s /dev/sdX` or Windows GUI).
 2. Copy the verified `velru-launcher.iso` into `/bootable/velru-launcher.iso` on the Ventoy data partition.
 3. Copy [`live/ventoy/ventoy.json`](../live/ventoy/ventoy.json) into `/ventoy/ventoy.json` on the Ventoy data partition.
-4. Start with the built-in catalogue. To update it after booting, use the signed refresh command below.
+4. Start with the built-in catalogue. To refresh after booting, use **Catalogue** / `velru catalogue sync`.
 
 ---
 
 ## Booting & Using Velru on Your Target PC
 
-1. **Boot from USB:** Plug the USB into the target PC, open your motherboard boot menu (`F12`, `F11`, `F8`, `Esc`, or `Del`), and select the UEFI USB entry.
-2. **First-time Secure Boot (if enabled):** Ventoy's Shim/MokManager may prompt you once to **`Enroll key from disk`** -> choose `ENROLL_THIS_KEY_IN_MOKMANAGER.cer` from `VTOYEFI` and reboot.
+1. **Boot from USB:** Plug the USB into the target PC, open your motherboard boot menu (`F12`, `F11`, `F8`, `Esc`, or `Del`), and select the UEFI USB entry (or Legacy BIOS if needed).
+2. **First-time Secure Boot (if enabled):** Ventoy's Shim/MokManager may prompt you once to **`Enroll key from disk`** → choose `ENROLL_THIS_KEY_IN_MOKMANAGER.cer` from `VTOYEFI` and reboot.
 3. **Select Launcher Mode:** In Ventoy's menu, pick **`velru-launcher.iso`**, then choose normal live boot (or **`RAM mode - toram`** on PCs with `>= 4 GiB` RAM).
-4. **First-Boot Setup Wizard:** Pick your Language, Keyboard layout (with live input box test), Connect to Ethernet/Wi-Fi (or Offline cached mode), and choose **Smart** or **Advanced** mode.
+4. **First-Boot Setup Wizard:** Pick your Language, Keyboard layout (with live input box test), connect to Ethernet/Wi-Fi (or offline cached mode), and choose **Smart** or **Advanced** mode.
 5. **Download & Hand Off:** Pick a **Supported** release (`Debian Live`, or test `Linux Mint` / `Ubuntu` / `Fedora` in Advanced mode), let Velru stream & verify SHA-256 + publisher OpenPGP signatures onto your USB, inspect the Hand-off preview, and click **Restart now**.
 6. **Official OS Installer:** After reboot, select the new OS entry in Ventoy's boot menu. Choose your installation target carefully inside the official distro installer and unplug the USB only when the installer says it is safe.
-7. **Diagnostics & Recovery:** If a download is interrupted or an install fails, reboot from USB into `velru-launcher.iso` and open **Library** or **Diagnostics** -> **Copy redacted report** (excludes hardware serials, Wi-Fi passwords, and tokens).
+7. **Telemetry & Boot Compatibility (`Settings → Diagnostics` & Handoff):**
+   - If opted in during USB creation, the launcher flushes deduplicated, PII-free hardware/session/download/error events automatically every 30 seconds while online. You can switch between **Off** and **Automatic**, or review/send a one-shot report with **Preview full report → Send once**.
+   - On the Handoff / Recovery return screen, clicking **Mark booted on this PC** / **Selected OS booted** submits an anonymous firmware-mode confirmation that updates permanent compatibility stats once verified across `>= 5` launcher reports.
 
 ## Managing the USB in the live session
 
-- **Library → Remove image** asks for confirmation, then removes the selected managed ISO and its receipt. The original launcher stays in place.
-- **Catalogue** — Run `velru catalogue sync` from the terminal to fetch and verify the official signed metadata. Check `velru catalogue status`, then reopen the UI to reload it. Expired cached entries remain browsable but cannot start new curated downloads. A damaged signature blocks refresh until the signed cache is recovered.
-- **Launcher** — Run `velru stage-launcher VERSION` with a newer published version in numeric major.minor.patch form, without a leading v. Choose the new ISO under `/bootable/launchers/` in Ventoy. To roll back, select `/bootable/velru-launcher.iso`, which remains the default. Keep enough space for both copies.
-- **Secure Boot** — An image with a valid publisher signature can still be untested for Secure Boot. Velru blocks managed handoff under strict Secure Boot unless the installed launcher recognizes the exact image as supported.
-- **Language** — Setup, navigation and common actions support English, German, French and Hindi. Some diagnostics and secondary screens remain in English.
-
-Catalogue sync and launcher upgrades require a build with production trust metadata. No update runs automatically.
+- **Library → Remove image** asks for confirmation, then removes the selected managed ISO and its receipt. The launcher ISO stays in place.
+- **Catalogue** — Run `velru catalogue sync` from the terminal to fetch and verify the official signed metadata. Check `velru catalogue status`, then reopen the UI to reload it. Expired cached entries remain browsable offline but cannot start new curated downloads.
+- **Launcher upgrades** — Run `velru stage-launcher VERSION` with a newer signed release version (`major.minor.patch` without `v`) to stage a newer launcher alongside the original `/bootable/velru-launcher.iso` fallback.
+- **Secure Boot** — An image with a valid publisher signature can still be untested for Secure Boot. Velru blocks managed handoff under strict Secure Boot unless the image is recognized as supported.
+- **Language** — Setup, navigation, and common actions support English, German, French, and Hindi. Some diagnostics and secondary views remain in English.

@@ -3482,6 +3482,7 @@ dependencies = [
  "ureq",
  "url",
  "velru-core",
+ "velru-linux",
 ]
 
 [[package]]

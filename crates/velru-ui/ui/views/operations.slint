@@ -1,4 +1,4 @@
-import { ComboBox } from "std-widgets.slint";
+import { ComboBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { AppData, AppLogic } from "../state.slint";
 import {
@@ -156,6 +156,11 @@ export component HandoffView inherits VerticalLayout {
                 clicked => { AppLogic.navigate("library"); }
             }
             VelruButton {
+                label: "Mark booted on this PC";
+                enabled: AppData.live-helper && AppData.handoff-eligible;
+                clicked => { AppLogic.report-boot-worked(); }
+            }
+            VelruButton {
                 label: AppData.localized("Restart now", "Jetzt neu starten", "Redémarrer", "अभी रीस्टार्ट करें");
                 primary: true;
                 enabled: AppData.handoff-eligible;
@@ -218,6 +223,7 @@ export component RecoveryView inherits VerticalLayout {
                 HorizontalLayout {
                     alignment: end;
                     spacing: 9px;
+                    VelruButton { label: "Selected OS booted"; enabled: AppData.live-helper; clicked => { AppLogic.report-boot-worked(); } }
                     VelruButton { label: AppData.localized("Diagnostics", "Diagnose", "Diagnostic", "निदान"); clicked => { AppLogic.navigate("diagnostics"); } }
                     VelruButton { label: "Back to catalogue"; primary: true; clicked => { AppLogic.navigate("catalogue"); } }
                 }
@@ -504,25 +510,85 @@ export component SettingsView inherits VerticalLayout {
         VerticalLayout {
             padding: 16px;
             spacing: 9px;
-            Text { text: "Anonymous reporting · Off by default"; color: Theme.ink; font-size: 17px; font-weight: 700; }
             Text {
-                text: AppData.reporting-available ? "Preview a single report. Only Send once contacts velru-telemetry.pdfworker.workers.dev. Cloudflare processes your IP. Velru stores a hash of the random ID for up to 30 days and publishes monthly counts of 20 or more. Sending cannot be undone." : "Reporting requires a verified live USB. No report will be sent.";
-                wrap: word-wrap; color: Theme.muted; font-size: 13px;
+                text: "Diagnostics";
+                color: Theme.ink;
+                font-size: 17px;
+                font-weight: 700;
             }
-            if AppData.reporting-available && AppData.report-preview == "": HorizontalLayout {
-                alignment: start;
+            if !AppData.reporting-available: Text {
+                text: "Reporting requires a verified Velru USB.";
+                color: Theme.muted;
+            }
+            if AppData.reporting-available: VerticalLayout {
                 spacing: 10px;
-                VelruButton { label: "Preview session"; clicked => { AppLogic.preview-report(false); } }
-                VelruButton { label: "Preview new verified download"; clicked => { AppLogic.preview-report(true); } }
-            }
-            if AppData.report-preview != "": VerticalLayout {
-                spacing: 8px;
-                Text { text: AppData.report-preview; color: Theme.ink; wrap: word-wrap; font-size: 13px; }
                 HorizontalLayout {
+                    spacing: 8px;
                     alignment: start;
-                    spacing: 10px;
-                    VelruButton { label: "Discard"; clicked => { AppLogic.withdraw-report(); } }
-                    VelruButton { label: "Send once"; clicked => { AppLogic.send-report(); } }
+                    VelruButton {
+                        label: "Off";
+                        pressed-state: AppData.reporting-known && !AppData.telemetry-auto-enabled;
+                        enabled: !AppData.reporting-busy;
+                        clicked => { AppLogic.set-reporting(false); }
+                    }
+                    VelruButton {
+                        label: "Automatic";
+                        pressed-state: AppData.telemetry-auto-enabled;
+                        enabled: !AppData.reporting-busy;
+                        clicked => { AppLogic.set-reporting(true); }
+                    }
+                }
+                Text {
+                    text: "Automatic saves this choice on the USB and sends pending reports every 30 seconds while online. Off clears pending reports. A request already in progress may finish.";
+                    wrap: word-wrap; color: Theme.muted; font-size: 13px;
+                }
+                Text {
+                    text: "Send once shares the current hardware and OS profile, boot timing, latest verified catalogue download and latest diagnostic error when available. Review the data first. Your USB preference stays unchanged.";
+                    wrap: word-wrap; color: Theme.ink; font-size: 13px;
+                }
+                if AppData.reporting-status != "": Text {
+                    text: AppData.reporting-status;
+                    wrap: word-wrap; color: Theme.ink; font-size: 13px;
+                }
+                if AppData.report-preview == "": HorizontalLayout {
+                    alignment: start;
+                    VelruButton {
+                        label: "Preview full report";
+                        enabled: !AppData.reporting-busy;
+                        clicked => { AppLogic.preview-report(); }
+                    }
+                }
+                if AppData.report-preview != "": VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Destination · velru-telemetry.pdfworker.workers.dev/v2/events";
+                        color: Theme.muted; font-size: 12px; wrap: word-wrap;
+                    }
+                    Rectangle {
+                        height: 210px;
+                        background: Theme.console-bg;
+                        ScrollView {
+                            VerticalLayout {
+                                padding: 10px;
+                                Text { text: AppData.report-preview; font-family: "monospace"; font-size: 12px; color: Theme.console-ink; wrap: word-wrap; }
+                            }
+                        }
+                    }
+                    if AppData.network-state == "Offline": Text {
+                        text: "Connect to a network to send this report.";
+                        color: Theme.warn; font-size: 13px;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 10px;
+                        VelruButton { label: "Discard"; clicked => { AppLogic.withdraw-report(); } }
+                        VelruButton {
+                            label: "Send once";
+                            primary: true;
+                            enabled: !AppData.reporting-busy && AppData.network-state != "Offline" && !AppData.network-busy;
+                            clicked => { AppLogic.send-report(); }
+                        }
+                    }
                 }
             }
         }

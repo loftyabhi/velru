@@ -36,16 +36,22 @@ export global FlashData {
     in-out property <string> iso-sha256: "";
     in-out property <string> release-url: "";
     in-out property <bool> confirm-erase: false;
+    in-out property <bool> telemetry-opt-in: true;
     in-out property <bool> can-start: false;
     in-out property <bool> busy: false;
     in-out property <int> progress-percent: 0;
     in-out property <string> status-title: "Ready to provision";
     in-out property <string> status-detail: "Connect a removable USB drive (at least 4 GiB) to begin.";
     in-out property <string> status-tone: "info"; // info | warn | bad | good
+    in-out property <string> version-label: "v0.2.0";
+    in-out property <bool> update-available: false;
+    in-out property <string> update-banner: "";
 }
 
 export global FlashLogic {
     callback toggle-theme();
+    callback check-updates();
+    callback update-now();
     callback refresh-drives();
     callback select-drive(string);
     callback download-iso();
@@ -53,6 +59,7 @@ export global FlashLogic {
     callback update-iso-path(string);
     callback update-iso-sha256(string);
     callback toggle-confirm(bool);
+    callback toggle-telemetry(bool);
     callback start-provision();
 }
 
@@ -221,7 +228,22 @@ export component FlashWindow inherits Window {
                             }
                         }
                     }
+                    Text {
+                        text: FlashData.version-label;
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: FlashTheme.muted;
+                        vertical-alignment: center;
+                    }
                     Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        ActionBtn {
+                            label: "Check updates";
+                            enabled: !FlashData.busy;
+                            clicked => { FlashLogic.check-updates(); }
+                        }
+                    }
                     VerticalLayout {
                         alignment: center;
                         ActionBtn {
@@ -262,6 +284,32 @@ export component FlashWindow inherits Window {
                                 color: FlashTheme.ink;
                                 wrap: word-wrap;
                             }
+                        }
+                    }
+                }
+
+                if FlashData.update-available: Rectangle {
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: FlashTheme.accent;
+                    background: FlashTheme.soft;
+                    HorizontalLayout {
+                        padding: 12px;
+                        spacing: 12px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: FlashData.update-banner;
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: FlashTheme.ink;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        ActionBtn {
+                            label: "Update Flasher & ISO";
+                            primary: true;
+                            enabled: !FlashData.busy;
+                            clicked => { FlashLogic.update-now(); }
                         }
                     }
                 }
@@ -404,6 +452,13 @@ export component FlashWindow inherits Window {
                             font-size: 16px;
                             font-weight: 700;
                             color: FlashTheme.ink;
+                        }
+
+                        CheckBox {
+                            enabled: !FlashData.busy;
+                            text: "Share anonymous hardware specs, flash speeds & error diagnostics (no IP, MAC or serials; applies to Velru USB).";
+                            checked <=> FlashData.telemetry-opt-in;
+                            toggled => { FlashLogic.toggle-telemetry(self.checked); }
                         }
 
                         CheckBox {

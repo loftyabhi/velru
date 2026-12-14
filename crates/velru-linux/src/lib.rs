@@ -18,6 +18,7 @@ pub mod reboot;
 pub mod recovery;
 pub mod store;
 pub mod sysfs;
+pub mod telemetry;
 
 pub use gpgv::LinuxGpgvVerifier;
 pub use http::LinuxHttpAdapter;
@@ -33,3 +34,7 @@ pub use reboot::LinuxRebootAdapter;
 pub use recovery::LinuxRecoveryScanner;
 pub use store::LinuxDurableStore;
 pub use sysfs::LinuxDeviceProbe;
+pub use telemetry::{
+    boot_mode_label, collect_linux_hardware_summary, parse_os_release, parse_proc_cpuinfo,
+    parse_uevent_driver, probe_usb_bus_speed, usb_speed_bucket_from_mbps,
+};

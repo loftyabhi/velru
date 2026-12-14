@@ -21,6 +21,9 @@ url.workspace = true
 ureq.workspace = true
 slint = { version = "=1.8.0", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-winit-software", "software-renderer-systemfonts"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+velru-linux.workspace = true
+
 [build-dependencies]
 slint-build = "=1.8.0"
 

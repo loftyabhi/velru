@@ -5,10 +5,6 @@ on:
     paths: ['site/**', 'telemetry/**', 'tools/p12/**', 'catalogue/catalogue.json', '.github/workflows/pages.yml']
   release:
     types: [published, edited, unpublished]
-  workflow_run:
-    workflows: ["P8 Cross-Platform Release & Packaging"]
-    branches: [main]
-    types: [completed]
   schedule:
     - cron: '27 4 * * *'
   workflow_dispatch:
@@ -20,16 +16,11 @@ concurrency:
 
 jobs:
   build:
-    outputs:
-      preview: ${{ steps.preview.outputs.sha }}
-      deb: ${{ steps.bind.outputs.deb }}
-      zip: ${{ steps.bind.outputs.zip }}
     if: github.ref == 'refs/heads/main' || github.event_name == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
       contents: read
-      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,49 +33,9 @@ jobs:
       - run: python3 -m unittest discover -s tools/p12
       - run: python3 tools/p12/smoke.py
         continue-on-error: true
-      - name: Select a successful launcher and USB creator build from main
-        id: preview
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          releases=$(python3 -c 'from tools.p12.build import published_releases, fetch; print(len(published_releases(fetch)))')
-          if [ "$releases" = 0 ]; then
-            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/p8-release.yml/runs?branch=main&status=success&per_page=30" > "$RUNNER_TEMP/runs.json"
-            jq -er --arg repo "$GITHUB_REPOSITORY" '
-              # Skip the preview with recursive focus during Wi-Fi dialog layout.
-              first(.workflow_runs[] | select(.head_sha != "afc53eb79834bdb52eba4937a2f135649b854893"
-                and .head_repository.full_name == $repo and .head_branch == "main"
-                and (.event == "push" or .event == "workflow_dispatch") and .conclusion == "success"))
-              | "run=\(.id)\nsha=\(.head_sha)"' "$RUNNER_TEMP/runs.json" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/cache@v4
-        if: steps.preview.outputs.run
-        id: packages
-        with:
-          path: build/preview
-          key: velru-iso-preview-${{ steps.preview.outputs.run }}-${{ steps.preview.outputs.sha }}
-      - name: Fetch launcher ISO and both USB creators
-        if: steps.preview.outputs.run && steps.packages.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ steps.preview.outputs.run }}
-        run: |
-          gh run download "$RUN_ID" --name velru-p8-launcher --dir build/preview/launcher
-          gh run download "$RUN_ID" --name velru-linux-packages --dir build/preview
-          gh run download "$RUN_ID" --name velru-windows-provisioner --dir build/preview/windows
       - run: python3 tools/p12/build.py
         env:
           GH_TOKEN: ${{ github.token }}
-          PREVIEW_SHA: ${{ steps.preview.outputs.sha }}
-      - name: Bind post-deployment tests to the exact packaged creators
-        id: bind
-        if: steps.preview.outputs.sha
-        env:
-          PREVIEW_SHA: ${{ steps.preview.outputs.sha }}
-        run: |
-          cd "build/pages/downloads/$PREVIEW_SHA"
-          echo "deb=$(sha256sum *.deb)" >> "$GITHUB_OUTPUT"
-          echo "zip=$(sha256sum *.zip)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-pages-artifact@v4
         with:
           path: build/pages
@@ -114,56 +65,3 @@ jobs:
           persist-credentials: false
           ref: main
       - run: python3 tools/p12/check_site.py
-        env:
-          PREVIEW_SHA: ${{ needs.build.outputs.preview }}
-
-  creator-smoke:
-    needs: [build, deploy]
-    if: needs.build.outputs.preview && github.event_name != 'schedule'
-    permissions: {}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    steps:
-      - name: Test the public creator with an empty cache and a verified cached ISO
-        shell: bash
-        env:
-          PREVIEW_SHA: ${{ needs.build.outputs.preview }}
-          DEB_SUM: ${{ needs.build.outputs.deb }}
-          ZIP_SUM: ${{ needs.build.outputs.zip }}
-        run: |
-          set -euo pipefail
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            expected="$ZIP_SUM"
-          else
-            expected="$DEB_SUM"
-          fi
-          name="${expected##* }"
-          curl --fail --retry 5 --retry-all-errors -o "$name" "https://loftyabhi.github.io/velru/downloads/$PREVIEW_SHA/$name"
-          echo "$expected" | sha256sum -c -
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            python -m zipfile -e "$name" extracted
-            creator=extracted/velru-flasher.exe
-          else
-            dpkg-deb -x "$name" extracted
-            creator=extracted/usr/bin/velru-flasher
-          fi
-          python - "$creator" <<'PYTHON'
-          import hashlib, os, pathlib, subprocess, sys, tempfile
-          with tempfile.TemporaryDirectory() as cache:
-              env = dict(os.environ, XDG_CACHE_HOME=cache, LOCALAPPDATA=cache)
-              cmd = [sys.argv[1], "download-iso"]
-              first = subprocess.check_output(cmd, env=env, text=True).strip()
-              digest, name = first.split("  ", 1)
-              path = pathlib.Path(name)
-              assert path.resolve().is_relative_to(pathlib.Path(cache).resolve())
-              with path.open("rb") as stream:
-                  assert hashlib.file_digest(stream, "sha256").hexdigest() == digest
-              before = path.stat().st_mtime_ns
-              assert subprocess.check_output(cmd, env=env, text=True).strip() == first
-              assert path.stat().st_mtime_ns == before
-              print("Launcher downloaded, verified and reused", digest)
-          PYTHON

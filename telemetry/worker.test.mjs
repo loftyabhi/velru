@@ -182,22 +182,41 @@ test("v2 rejects PII/unknown keys, deduplicates idempotent events, protects admi
     204
   );
 
-  // k < 20 stays null/empty on public /v2/stats; once >= 20 in previous month, exposed cleanly.
+  // k < 20 stays null/empty on public /v2/stats; once >= 20 in rolling 30d window, exposed cleanly.
   const s2 = await getV2(env);
   assert.equal(s2.v, 2);
   assert.equal(s2.flashes, null);
   assert.deepEqual(s2.hardware, {});
+  assert.deepEqual(s2.boot_compatibility, {});
 
-  const prevMonth = s2.start.slice(0, 7);
-  sql.prepare("INSERT INTO totals_v2 VALUES (?,'flasher','flash',25,0,1)").run(s2.start);
-  sql.prepare("INSERT INTO hw_monthly VALUES (?,'gpu_driver','amdgpu',21)").run(prevMonth);
+  const curMonth = s2.end.slice(0, 7);
+  sql.prepare("INSERT OR REPLACE INTO totals_v2 VALUES (?,'flasher','flash',25,0,1)").run(s2.start);
+  sql.prepare("INSERT OR REPLACE INTO hw_monthly VALUES (?,'gpu_driver','amdgpu',21)").run(curMonth);
   sql
-    .prepare("INSERT INTO flash_hist VALUES (?,'usb3','linux',60000,20,840000)")
-    .run(prevMonth);
+    .prepare("INSERT OR REPLACE INTO flash_hist VALUES (?,'usb3','linux',60000,20,840000)")
+    .run(curMonth);
+
+  // Boot compatibility: < 5 stays private on /v2/stats, >= 5 promoted permanently and survives scheduled() cleanup.
+  for (let n = 100; n < 104; n++) {
+    assert.equal(
+      (await sendV2(env, eventV2(n, { kind: "boot", source: "launcher", release_id: "ubuntu-24.04.4-desktop-amd64", durations_ms: undefined }))).status,
+      204
+    );
+  }
+  const belowThreshold = await getV2(env);
+  assert.deepEqual(belowThreshold.boot_compatibility, {});
+
+  assert.equal(
+    (await sendV2(env, eventV2(105, { kind: "boot", source: "launcher", release_id: "ubuntu-24.04.4-desktop-amd64", durations_ms: undefined }))).status,
+    204
+  );
+
   const populated = await getV2(env);
-  assert.equal(populated.flashes, 25);
+  assert.equal(populated.flashes, 26);
   assert.equal(populated.hardware.gpu_driver.amdgpu, 21);
   assert.equal(populated.flash_avg_ms_by_usb.usb3, 42000);
+  assert.equal(populated.boot_compatibility["ubuntu-24.04.4-desktop-amd64"].uefi, 5);
+  assert.equal(populated.boot_compatibility["ubuntu-24.04.4-desktop-amd64"].secure_boot_strict, 5);
 
   // Admin endpoint requires Bearer token.
   assert.equal((await worker.fetch(new Request(baseV2 + "admin/telemetry"), env)).status, 401);
@@ -211,6 +230,14 @@ test("v2 rejects PII/unknown keys, deduplicates idempotent events, protects admi
   const adminJson = await admin.json();
   assert.equal(adminJson.errors.length, 1);
   assert.equal(adminJson.errors[0].signature, "drmSetMaster failed");
+  assert.ok(adminJson.boot_compatibility.some((r) => r.release_id === "ubuntu-24.04.4-desktop-amd64"));
+
+  // Scheduled cleanup 200 days later expires daily/monthly rollups while preserving boot_compatibility permanently.
+  await worker.scheduled({ scheduledTime: Date.now() + 200 * 86400 * 1000 }, env);
+  const afterExpiry = await getV2(env);
+  assert.equal(afterExpiry.flashes, null);
+  assert.deepEqual(afterExpiry.hardware, {});
+  assert.equal(afterExpiry.boot_compatibility["ubuntu-24.04.4-desktop-amd64"].uefi, 5);
 });
 
 test("v2 one-shot and automatic reports share one atomic dedup decision", async () => {

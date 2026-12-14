@@ -833,11 +833,16 @@ fake\n\
     impl SignatureVerifierPort for MockClearsignVerifier {
         fn verify_detached(
             &self,
+            data: &[u8],
             _: &[u8],
             _: &[u8],
-            _: &[u8],
-            _: &[&str],
+            pinned: &[&str],
         ) -> Result<GpgvOutcome, VelruError> {
+            if std::str::from_utf8(data).is_ok_and(|t| t.contains("\"root_key_fingerprints\"")) {
+                return Ok(GpgvOutcome {
+                    signer_fingerprint: pinned[0].to_string(),
+                });
+            }
             Err(VelruError::new(
                 ErrorCode::SignatureInvalid,
                 "unexpected detached",

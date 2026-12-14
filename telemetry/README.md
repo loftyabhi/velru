@@ -15,9 +15,9 @@ Manual and automatic sends use the same opaque per-boot milestone identifiers. T
 Error summaries are derived from typed error codes. The launcher excludes raw logs, network names, credentials, local filenames and custom download URLs. For verified downloads, only catalogue mirror hostnames are eligible. Cloudflare processes connection metadata in transit. The Worker stores separate aggregate counters, never a complete event payload.
 
 - `POST /v1/events` & `GET /v1/stats`: legacy `v1` schema preserved for backward compatibility.
-- `POST /v2/events` & `GET /v2/stats`: ingests PII-free hardware/benchmark/error events and exposes monthly aggregates with strict `count >= 20` suppression on every dimension.
-- `GET /v2/admin/telemetry`: maintainer-only rollup endpoint (`error_aggregates`, `flash_hist`, `totals_v2`, `private_monthly`) gated on `Authorization: Bearer $ADMIN_TOKEN` (returns 404 when `ADMIN_TOKEN` is unset). Never queried by clients or GitHub Pages.
+- `POST /v2/events` & `GET /v2/stats`: ingests PII-free hardware/benchmark/error/boot-compatibility events, exposes rolling 30-day aggregates (`count >= 20`), and exposes permanent `boot_compatibility` (`verified_count >= 5`).
+- `GET /v2/admin/telemetry`: maintainer-only rollup endpoint (`error_aggregates`, `flash_hist`, `totals_v2`, `private_monthly`, `boot_compatibility`) gated on `Authorization: Bearer $ADMIN_TOKEN` (returns 404 when `ADMIN_TOKEN` is unset). Never queried by clients or GitHub Pages.
 
 ## Production deployment
 - Apply updated [schema.sql](schema.sql) in D1 (`wrangler d1 execute velru-telemetry --file=telemetry/schema.sql`), deploy [worker.mjs](worker.mjs), and configure secret `ADMIN_TOKEN` (`wrangler secret put ADMIN_TOKEN`) if using `/v2/admin/telemetry`. Keep Workers Logs disabled.
-- Scheduled cron (`17 0 * * *` UTC) expires `seen` at 29 days, daily/error tables at 3 months, and monthly hardware/histogram rollups at 4 months.
+- Scheduled cron (`17 0 * * *` UTC) expires `seen` at 29 days, daily/error tables at 3 months, and monthly hardware/histogram rollups at 4 months. `boot_compatibility` is retained permanently.

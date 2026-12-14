@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel, Weak};
 use url::Url;
@@ -18,7 +18,7 @@ use velru_core::policy::{validate_url, UrlPolicy};
 use velru_core::verification::{is_valid_sha256_hex, ImageReceipt, TrustTier};
 
 use crate::backend::{SystemSnapshot, VelruBackend};
-use crate::reports::Reports;
+use crate::reports::{live, Activity, TelemetryDispatcher};
 use crate::{AppData, AppLogic, AppWindow, LibraryItem, OsCardItem, SavedJobItem, WifiItem};
 
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +85,7 @@ enum LiveTransferTask {
 }
 
 struct LiveTransferOutcome {
+    catalogue_release: Option<String>,
     label: String,
     result: Result<(JobRecord, ImageReceipt), VelruError>,
 }
@@ -115,7 +116,7 @@ enum SessionOutcome {
 }
 
 struct ControllerState {
-    reports: Reports,
+    telemetry: TelemetryDispatcher,
     backend: Arc<dyn VelruBackend>,
     snapshot: SystemSnapshot,
     page: String,
@@ -139,12 +140,14 @@ struct ControllerState {
     job: Option<ActiveJob>,
     active_job_id: Option<String>,
     transfer_rx: Option<mpsc::Receiver<LiveTransferOutcome>>,
+    transfer_started: Option<Instant>,
     transfer_expected_bytes: Option<u64>,
     progress_poll_ticks: u8,
     poll_timer: Timer,
     operation: &'static str,
     network_rx: Option<mpsc::Receiver<SessionOutcome>>,
     network_timer: Timer,
+    telemetry_timer: Timer,
     demo_library: Vec<SavedLibraryEntry>,
     selected_verify_id: Option<String>,
     pending_remove_id: Option<String>,
@@ -172,11 +175,12 @@ impl AppController {
                 net.wifi_networks.clone(),
             )
         } else {
-            ("Ethernet".to_string(), None, Vec::new())
+            ("Offline".to_string(), None, Vec::new())
         };
 
+        let telemetry = TelemetryDispatcher::init(backend.clone(), &snapshot);
         let state = Rc::new(RefCell::new(ControllerState {
-            reports: Reports::new(),
+            telemetry,
             backend,
             snapshot,
             page: "setup".to_string(),
@@ -200,12 +204,14 @@ impl AppController {
             job: None,
             active_job_id: None,
             transfer_rx: None,
+            transfer_started: None,
             transfer_expected_bytes: None,
             progress_poll_ticks: 0,
             poll_timer: Timer::default(),
             operation: "",
             network_rx: None,
             network_timer: Timer::default(),
+            telemetry_timer: Timer::default(),
             demo_library: Vec::new(),
             selected_verify_id: None,
             pending_remove_id: None,
@@ -217,6 +223,34 @@ impl AppController {
             state: Rc::clone(&state),
         };
         controller.bind_callbacks(window);
+        if live(&state.borrow().snapshot) {
+            let weak_state = Rc::downgrade(&state);
+            let weak_ui = window.as_weak();
+            let mut last = Instant::now();
+            state.borrow().telemetry_timer.start(
+                TimerMode::Repeated,
+                Duration::from_millis(150),
+                move || {
+                    let Some(st) = weak_state.upgrade() else {
+                        return;
+                    };
+                    let mut s = st.borrow_mut();
+                    let settings = s.page == "settings" && live(&s.snapshot);
+                    if s.telemetry.poll(settings) {
+                        if let Some(ui) = weak_ui.upgrade() {
+                            sync_window(&ui, &s);
+                        }
+                    }
+                    if last.elapsed() >= Duration::from_secs(30)
+                        && s.transfer_rx.is_none()
+                        && s.network_rx.is_none()
+                    {
+                        last = Instant::now();
+                        s.telemetry.tick_flush();
+                    }
+                },
+            );
+        }
         controller.sync_ui();
         Ok(controller)
     }
@@ -263,6 +297,18 @@ impl AppController {
         completed
     }
 
+    pub fn poll_telemetry(&self) -> bool {
+        let done = {
+            let mut s = self.state.borrow_mut();
+            let settings = s.page == "settings" && live(&s.snapshot);
+            s.telemetry.poll(settings)
+        };
+        if done {
+            self.sync_ui();
+        }
+        done
+    }
+
     pub fn sync_ui(&self) {
         if let Some(ui) = self.ui.upgrade() {
             sync_window(&ui, &self.state.borrow());
@@ -274,15 +320,23 @@ impl AppController {
         {
             let st = Rc::clone(&self.state);
             let weak = self.ui.clone();
-            logic.on_preview_report(move |download| {
+            logic.on_preview_report(move || {
                 let mut s = st.borrow_mut();
-                if s.page == "settings" && Reports::live(&s.snapshot) {
-                    s.reports.preview(download);
-                    s.toast = if s.reports.body().is_empty() {
-                        "No new report is available. Nothing sent.".into()
-                    } else {
-                        String::new()
-                    };
+                if s.page == "settings" && live(&s.snapshot) {
+                    s.telemetry.preview();
+                }
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_set_reporting(move |enabled| {
+                let mut s = st.borrow_mut();
+                if s.page == "settings" && live(&s.snapshot) {
+                    s.telemetry.set(enabled);
                 }
                 if let Some(ui) = weak.upgrade() {
                     sync_window(&ui, &s);
@@ -294,7 +348,7 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_withdraw_report(move || {
                 let mut s = st.borrow_mut();
-                s.reports.withdraw();
+                s.telemetry.withdraw();
                 if let Some(ui) = weak.upgrade() {
                     sync_window(&ui, &s);
                 }
@@ -305,22 +359,14 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_send_report(move || {
                 let mut s = st.borrow_mut();
-                let sent = s.page == "settings"
-                    && s.network != "Offline"
-                    && Reports::live(&s.snapshot)
-                    && s.reports.send_once();
-                s.reports.withdraw();
-                s.toast = if sent {
-                    "One report requested. Delivery is best effort. Sharing is off.".into()
-                } else {
-                    "Report skipped. Sharing is off.".into()
-                };
+                if s.page == "settings" && live(&s.snapshot) && s.network != "Offline" {
+                    s.telemetry.send_once();
+                }
                 if let Some(ui) = weak.upgrade() {
                     sync_window(&ui, &s);
                 }
             });
         }
-
         {
             let st = Rc::clone(&self.state);
             let weak = self.ui.clone();
@@ -338,7 +384,7 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_navigate(move |target| {
                 let mut s = st.borrow_mut();
-                s.reports.withdraw();
+                s.telemetry.withdraw();
                 s.page = target.to_string();
                 s.toast.clear();
                 if let Some(ui) = weak.upgrade() {
@@ -634,7 +680,6 @@ impl AppController {
                             match s.backend.cancel_job(&id) {
                                 Ok(_) => {
                                     if let Ok(snap) = s.backend.snapshot() {
-                                        s.reports.refresh(&snap);
                                         s.snapshot = snap;
                                     } else {
                                         s.snapshot.jobs.retain(|j| j.job_id != id);
@@ -733,7 +778,6 @@ impl AppController {
                                     s.job = None;
                                 }
                                 if let Ok(snap) = s.backend.snapshot() {
-                                    s.reports.refresh(&snap);
                                     s.snapshot = snap;
                                 } else {
                                     s.snapshot.jobs.retain(|j| j.job_id != id);
@@ -761,7 +805,6 @@ impl AppController {
                 match s.backend.reconcile_usb() {
                     Ok(outcome) => {
                         if let Ok(snap) = s.backend.snapshot() {
-                            s.reports.refresh(&snap);
                             s.snapshot = snap;
                         }
                         s.toast = format!(
@@ -892,6 +935,43 @@ impl AppController {
                 }
                 if let Some(ui) = weak.upgrade() {
                     ui.global::<AppData>().set_active_modal("none".into());
+                    sync_window(&ui, &s);
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_report_boot_worked(move || {
+                let mut s = st.borrow_mut();
+                if live(&s.snapshot) {
+                    if let Some(target_id) = active_handoff_id(&s) {
+                        if let Some(rel) = s
+                            .snapshot
+                            .library
+                            .iter()
+                            .find(|r| r.image_id == target_id)
+                            .map(|r| r.release_id.clone())
+                            .filter(|rid| {
+                                s.snapshot
+                                    .catalogue
+                                    .iter()
+                                    .any(|(e, _)| e.release_id == *rid)
+                            })
+                        {
+                            s.telemetry.record(Activity::BootConfirmed { release: rel });
+                            s.toast =
+                                "Boot compatibility noted for this OS and firmware.".to_string();
+                        } else {
+                            s.toast = "Select a verified catalogue OS to report compatibility."
+                                .to_string();
+                        }
+                    } else {
+                        s.toast = "Select a verified catalogue OS first.".to_string();
+                    }
+                }
+                if let Some(ui) = weak.upgrade() {
                     sync_window(&ui, &s);
                 }
             });
@@ -1151,7 +1231,6 @@ impl AppController {
                 } else {
                     match s.backend.snapshot() {
                         Ok(snap) => {
-                            s.reports.refresh(&snap);
                             s.snapshot = snap;
                             s.toast = "Diagnostics refreshed from live host probes.".to_string();
                         }
@@ -1648,10 +1727,18 @@ fn poll_live_network(s: &mut ControllerState) -> bool {
         SessionOutcome::Power(result) => {
             s.toast = match result {
                 Ok(()) => "Power request accepted. Leave the USB connected.".into(),
-                Err(e) => format!(
-                    "Power request failed: {}. Check system status before retrying.",
-                    e.message
-                ),
+                Err(e) => {
+                    s.telemetry.record(Activity::Error {
+                        stage: "power",
+                        code: e.code,
+                        release: None,
+                        elapsed: None,
+                    });
+                    format!(
+                        "Power request failed: {}. Check system status before retrying.",
+                        e.message
+                    )
+                }
             };
         }
         SessionOutcome::Status(Ok(net)) => {
@@ -1673,6 +1760,12 @@ fn poll_live_network(s: &mut ControllerState) -> bool {
         }
         SessionOutcome::Scan(Err(err)) => {
             s.wifi_networks.clear();
+            s.telemetry.record(Activity::Error {
+                stage: "wifi",
+                code: err.code,
+                release: None,
+                elapsed: None,
+            });
             s.toast = format!("Network scan failed: {}", err.message);
         }
         SessionOutcome::ConnectWifi { ssid, result } => match result {
@@ -1681,6 +1774,12 @@ fn poll_live_network(s: &mut ControllerState) -> bool {
                 s.toast = format!("Connected to Wi-Fi `{ssid}` (non-persistent).");
             }
             Err(err) => {
+                s.telemetry.record(Activity::Error {
+                    stage: "wifi",
+                    code: err.code,
+                    release: None,
+                    elapsed: None,
+                });
                 s.toast = format!("Wi-Fi connect failed: {}", err.message);
             }
         },
@@ -1847,6 +1946,7 @@ fn spawn_live_transfer(
 
     let (tx, rx) = mpsc::channel::<LiveTransferOutcome>();
     s.transfer_rx = Some(rx);
+    s.transfer_started = Some(Instant::now());
     s.progress_poll_ticks = 0;
     s.job = Some(job);
     s.selected_verify_id = None;
@@ -1855,6 +1955,10 @@ fn spawn_live_transfer(
 
     let backend = Arc::clone(&s.backend);
     std::thread::spawn(move || {
+        let catalogue_release = match &task {
+            LiveTransferTask::Embedded { release_id, .. } => Some(release_id.clone()),
+            _ => None,
+        };
         let result = match task {
             LiveTransferTask::Embedded {
                 release_id,
@@ -1873,7 +1977,11 @@ fn spawn_live_transfer(
                 backend.import_local_iso(&managed_rel_path, expected_sha256.as_deref(), acknowledge)
             }
         };
-        let _ = tx.send(LiveTransferOutcome { label, result });
+        let _ = tx.send(LiveTransferOutcome {
+            catalogue_release,
+            label,
+            result,
+        });
     });
 
     let st_poll = Rc::clone(st);
@@ -1924,12 +2032,42 @@ fn poll_live_transfer(s: &mut ControllerState) -> bool {
         }
     };
     s.transfer_rx = None;
+    let elapsed_ms = s
+        .transfer_started
+        .take()
+        .map(|t| t.elapsed().as_millis() as u64)
+        .unwrap_or(0);
     let total_expected = s.transfer_expected_bytes.take();
     match outcome.result {
-        Ok((_job, receipt)) => {
+        Ok((job_rec, receipt)) => {
+            if let Some((release, _)) = s.snapshot.catalogue.iter().find(|(r, _)| {
+                Some(&r.release_id) == outcome.catalogue_release.as_ref()
+                    && r.release_id == receipt.release_id
+                    && job_rec.release_id == r.release_id
+                    && receipt.trust_tier == TrustTier::PublisherVerified
+                    && job_rec.state == JobState::Ready
+                    && job_rec.durable_offset == receipt.size_bytes
+                    && receipt.size_bytes > 0
+                    && job_rec.expected_sha256.as_ref() == Some(&receipt.actual_sha256)
+                    && is_valid_sha256_hex(&receipt.actual_sha256)
+            }) {
+                let mirror =
+                    velru_core::telemetry::sanitize_mirror_host(&job_rec.source_url_redacted)
+                        .filter(|host| {
+                            release.image.mirrors.iter().any(|url| {
+                                velru_core::telemetry::sanitize_mirror_host(url).as_ref()
+                                    == Some(host)
+                            })
+                        });
+                s.telemetry.record(Activity::Download {
+                    release: release.release_id.clone(),
+                    mirror,
+                    elapsed: elapsed_ms,
+                    key: job_rec.job_id.clone(),
+                });
+            }
             match s.backend.snapshot() {
                 Ok(snap) => {
-                    s.reports.refresh(&snap);
                     s.snapshot = snap;
                 }
                 Err(err) => {
@@ -1955,8 +2093,13 @@ fn poll_live_transfer(s: &mut ControllerState) -> bool {
             s.toast = format!("{} saved to USB library. {trust_label}.", outcome.label);
         }
         Err(err) => {
+            s.telemetry.record(Activity::Error {
+                stage: "transfer",
+                code: err.code,
+                release: outcome.catalogue_release,
+                elapsed: Some(elapsed_ms),
+            });
             if let Ok(snap) = s.backend.snapshot() {
-                s.reports.refresh(&snap);
                 if let Some(saved) = find_resumable_job_for_release(&snap.jobs, &s.selected_id) {
                     s.active_job_id = Some(saved.job_id.clone());
                     if let (Some(job), Some(exp)) =
@@ -2459,8 +2602,19 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
 
     data.set_live_helper(s.snapshot.helper_connected);
     data.set_saved_jobs(ModelRc::new(VecModel::from(saved_jobs(&s.snapshot))));
-    data.set_report_preview(s.reports.body().into());
-    data.set_reporting_available(Reports::live(&s.snapshot));
+    let available = live(&s.snapshot);
+    s.telemetry
+        .online(available && s.network != "Offline" && s.network_rx.is_none());
+    data.set_report_preview(if available && s.page == "settings" {
+        s.telemetry.body().into()
+    } else {
+        "".into()
+    });
+    data.set_reporting_available(available);
+    data.set_reporting_busy(s.telemetry.busy);
+    data.set_reporting_status(s.telemetry.status.into());
+    data.set_reporting_known(s.telemetry.enabled.is_some());
+    data.set_telemetry_auto_enabled(s.telemetry.enabled == Some(true));
     data.set_page(s.page.clone().into());
     data.set_setup_step(s.setup_step);
     data.set_mode(s.mode.clone().into());

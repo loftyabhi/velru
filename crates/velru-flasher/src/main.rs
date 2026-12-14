@@ -6,21 +6,28 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use slint::{ComponentHandle, ModelRc, VecModel};
+use velru_core::telemetry::TelemetryDurations;
 #[cfg(not(target_os = "windows"))]
 use velru_flasher::engine::VENTOY_LINUX_URL;
 #[cfg(target_os = "windows")]
 use velru_flasher::engine::VENTOY_WINDOWS_URL;
 use velru_flasher::engine::{
-    embedded_release_trust_bundle, fetch_and_verify_signed_release_manifest, is_safe_usb_target,
-    parse_and_verify_signed_release_manifest, user_private_cache_dir,
-    validate_artifact_url_and_sha, validate_release_manifest, verify_file_sha256,
-    versioned_manifest_sig_url, versioned_manifest_url, FlashUiState, GpgvVerifier,
-    ReleaseManifest, EXPECTED_VENTOY_ARCHIVE_SHA256, VELRU_VERSION,
+    build_flasher_telemetry_event, check_for_updates, download_and_verify_https,
+    embedded_release_trust_bundle, fetch_and_verify_signed_release_manifest,
+    fetch_latest_signed_release, is_safe_usb_target, parse_and_verify_signed_release_manifest,
+    record_and_flush_flasher_telemetry, user_private_cache_dir, validate_artifact_url_and_sha,
+    validate_release_manifest, verify_file_sha256, versioned_manifest_sig_url,
+    versioned_manifest_url, FlashUiState, FlasherUpdateStatus, GpgvVerifier, ReleaseManifest,
+    EXPECTED_VENTOY_ARCHIVE_SHA256, MAX_ARTIFACT_BYTES, VELRU_VERSION,
 };
-use velru_flasher::platform::{discover_usb_drives, execute_usb_provision};
+use velru_flasher::platform::{
+    apply_verified_flasher_update, collect_flasher_hardware_summary, discover_usb_drives,
+    execute_usb_provision_with_telemetry,
+};
 use velru_flasher::{FlashData, FlashLogic, FlashWindow, UsbDriveItem};
 
 #[derive(Debug, Parser)]
@@ -283,11 +290,15 @@ fn sync_flash_ui(ui: &FlashWindow, s: &FlashUiState) {
     data.set_iso_path(s.iso_path.clone().into());
     data.set_iso_sha256(s.iso_sha256.clone().into());
     data.set_confirm_erase(s.confirm_erase);
+    data.set_telemetry_opt_in(s.telemetry_opt_in);
     data.set_busy(s.busy);
     data.set_progress_percent(s.progress);
     data.set_status_title(s.status_title.clone().into());
     data.set_status_detail(s.status_detail.clone().into());
     data.set_status_tone(s.status_tone.clone().into());
+    data.set_version_label(format!("v{VELRU_VERSION}").into());
+    data.set_update_available(s.update_available);
+    data.set_update_banner(s.update_banner.clone().into());
 
     let source_ready = !s.iso_path.trim().is_empty()
         && velru_core::verification::is_valid_sha256_hex(s.iso_sha256.trim());
@@ -382,6 +393,195 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Both operations share one timer, so starting either replaces the previous receiver.
     let worker_timer = Rc::new(slint::Timer::default());
+    let update_timer = Rc::new(slint::Timer::default());
+
+    let run_update_check = {
+        let st = Rc::clone(&state);
+        let weak = window.as_weak();
+        let utimer = Rc::clone(&update_timer);
+        move |manual: bool| {
+            if manual {
+                let mut s = st.borrow_mut();
+                if s.busy {
+                    return;
+                }
+                s.status_title = "Checking for updates".into();
+                s.status_detail = "Checking latest signed GitHub release…".into();
+                s.status_tone = "info".into();
+                if let Some(ui) = weak.upgrade() {
+                    sync_flash_ui(&ui, &s);
+                }
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res = user_private_cache_dir()
+                    .and_then(|cache| check_for_updates(&cache, &GpgvVerifier));
+                let _ = tx.send(res);
+            });
+            let st2 = Rc::clone(&st);
+            let weak2 = weak.clone();
+            let ut2 = Rc::downgrade(&utimer);
+            utimer.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_millis(150),
+                move || {
+                    let Ok(res) = rx.try_recv() else { return };
+                    if let Some(t) = ut2.upgrade() {
+                        t.stop();
+                    }
+                    let mut s = st2.borrow_mut();
+                    match res {
+                        Ok(info) => {
+                            let has_upd =
+                                info.flasher_update_available || info.iso_update_available;
+                            s.update_available = has_upd;
+                            s.update_banner =
+                                match (info.flasher_update_available, info.iso_update_available) {
+                                    (true, true) => format!(
+                                        "Update available: Flasher v{} and newer Launcher ISO v{}.",
+                                        info.latest_version, info.latest_version
+                                    ),
+                                    (true, false) => format!(
+                                        "Flasher update available: v{} (installed v{}).",
+                                        info.latest_version, info.current_version
+                                    ),
+                                    (false, true) => format!(
+                                        "Newer verified Launcher ISO available (v{}).",
+                                        info.latest_version
+                                    ),
+                                    (false, false) => String::new(),
+                                };
+                            if manual {
+                                s.status_title = if has_upd {
+                                    "Updates available".into()
+                                } else {
+                                    "Up to date".into()
+                                };
+                                s.status_detail = if has_upd {
+                                    s.update_banner.clone()
+                                } else {
+                                    format!(
+                                        "Flasher v{} and cached ISO are up to date.",
+                                        info.current_version
+                                    )
+                                };
+                                s.status_tone = if has_upd { "good" } else { "info" }.into();
+                            }
+                            s.cached_update = Some(info);
+                        }
+                        Err(e) if manual => {
+                            s.status_title = "Update check failed".into();
+                            s.status_detail = e.message;
+                            s.status_tone = "warn".into();
+                        }
+                        Err(_) => {}
+                    }
+                    if let Some(ui) = weak2.upgrade() {
+                        sync_flash_ui(&ui, &s);
+                    }
+                },
+            );
+        }
+    };
+    run_update_check(false);
+    {
+        let check = run_update_check.clone();
+        logic.on_check_updates(move || check(true));
+    }
+    {
+        let poll = worker_timer.clone();
+        let st = state.clone();
+        let weak = window.as_weak();
+        logic.on_update_now(move || {
+            let mut s = st.borrow_mut();
+            if s.busy {
+                return;
+            }
+            s.busy = true;
+            s.confirm_erase = false;
+            s.progress = 5;
+            s.status_title = "Updating Flasher & ISO".into();
+            s.status_detail = "Verifying latest signed release…".into();
+            s.status_tone = "info".into();
+            if let Some(ui) = weak.upgrade() {
+                sync_flash_ui(&ui, &s);
+            }
+            let cached = s.cached_update.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res = perform_one_click_update(cached, |n, msg| {
+                    let _ = tx.send(Ok((n, msg)));
+                });
+                let _ = tx.send(Err(res));
+            });
+            let st2 = st.clone();
+            let weak2 = weak.clone();
+            let timer = Rc::downgrade(&poll);
+            poll.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_millis(100),
+                move || {
+                    let mut s = st2.borrow_mut();
+                    let mut relaunched = false;
+                    loop {
+                        let ev = match rx.try_recv() {
+                            Ok(v) => v,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(_) => Err(Err(velru_core::error::VelruError::new(
+                                velru_core::error::ErrorCode::Io,
+                                "Update worker interrupted.",
+                            ))),
+                        };
+                        match ev {
+                            Ok((n, msg)) => {
+                                s.progress = n;
+                                s.status_detail = msg;
+                            }
+                            Err(result) => {
+                                if let Some(t) = timer.upgrade() {
+                                    t.stop();
+                                }
+                                match result {
+                                    Ok((iso_path, iso_sha, did_relaunch, latest_ver)) => {
+                                        s.busy = false;
+                                        s.iso_path = iso_path.to_string_lossy().into_owned();
+                                        s.iso_sha256 = iso_sha;
+                                        s.progress = 100;
+                                        s.update_available = false;
+                                        s.update_banner.clear();
+                                        s.cached_update = None;
+                                        s.status_title = format!("Updated to v{latest_ver}");
+                                        s.status_detail = if did_relaunch {
+                                            "Launching updated Velru USB Creator…".into()
+                                        } else {
+                                            "Verified new launcher ISO is selected.".into()
+                                        };
+                                        s.status_tone = "good".into();
+                                        relaunched = did_relaunch;
+                                    }
+                                    Err(err) => {
+                                        s.busy = false;
+                                        s.progress = 0;
+                                        s.status_title = "Update failed".into();
+                                        s.status_detail = err.message;
+                                        s.status_tone = "bad".into();
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(ui) = weak2.upgrade() {
+                        sync_flash_ui(&ui, &s);
+                        if relaunched {
+                            let _ = ui.hide();
+                            let _ = slint::quit_event_loop();
+                        }
+                    }
+                },
+            );
+        });
+    }
     {
         let poll = worker_timer.clone();
         let st = state.clone();
@@ -400,11 +600,36 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
             }
+            let telemetry_enabled = s.telemetry_opt_in;
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let result = fetch_launcher(|n, message| {
+                let t0 = Instant::now();
+                let mut cache_hit = false;
+                let mut dl_ms = None;
+                let result = fetch_launcher_with_metrics(|n, message| {
                     let _ = tx.send(Ok((n, message)));
+                })
+                .map(|(p, sha, d_ms, hit)| {
+                    cache_hit = hit;
+                    dl_ms = Some(d_ms);
+                    (p, sha)
                 });
+                if let Err(ref err) = result {
+                    if telemetry_enabled {
+                        let hw = collect_flasher_hardware_summary(None);
+                        let (mkey, ev) = build_flasher_telemetry_event(
+                            hw,
+                            cache_hit,
+                            TelemetryDurations {
+                                total_ms: Some(t0.elapsed().as_millis() as u64),
+                                download_ms: dl_ms,
+                                ..TelemetryDurations::default()
+                            },
+                            Some(("launcher_download".to_string(), err)),
+                        );
+                        record_and_flush_flasher_telemetry(true, &mkey, ev);
+                    }
+                }
                 let _ = tx.send(Err(result));
             });
             let st = st.clone();
@@ -491,6 +716,20 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
     {
         let st = Rc::clone(&state);
         let weak = window.as_weak();
+        logic.on_toggle_telemetry(move |enabled| {
+            let mut s = st.borrow_mut();
+            if s.busy {
+                return;
+            }
+            s.telemetry_opt_in = enabled;
+            if let Some(ui) = weak.upgrade() {
+                sync_flash_ui(&ui, &s);
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let weak = window.as_weak();
         let poll = worker_timer;
         let closing = state.clone();
         window.window().on_close_requested(move || {
@@ -526,13 +765,51 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 sync_flash_ui(&ui, &s);
             }
+            let telemetry_enabled = s.telemetry_opt_in;
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let result = provision(drive, source, |n, message| {
+                let t0 = Instant::now();
+                let hw = telemetry_enabled.then(|| collect_flasher_hardware_summary(Some(&drive)));
+                let result = provision(drive, source, telemetry_enabled, |n, message| {
                     let _ = tx.send((n, message));
                 });
+                let total_ms = t0.elapsed().as_millis() as u64;
+                match &result {
+                    Ok((timings, dl_ms, verify_ms, cache_hit)) => {
+                        if let Some(hw) = hw {
+                            let (mkey, ev) = build_flasher_telemetry_event(
+                                hw,
+                                *cache_hit,
+                                TelemetryDurations {
+                                    total_ms: Some(total_ms),
+                                    download_ms: Some(*dl_ms),
+                                    verify_ms: Some(*verify_ms),
+                                    provision_ms: Some(timings.ventoy_provision_ms),
+                                    write_ms: Some(timings.write_ms),
+                                    boot_to_ui_ms: None,
+                                },
+                                None,
+                            );
+                            record_and_flush_flasher_telemetry(true, &mkey, ev);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(hw) = hw {
+                            let (mkey, ev) = build_flasher_telemetry_event(
+                                hw,
+                                false,
+                                TelemetryDurations {
+                                    total_ms: Some(total_ms),
+                                    ..TelemetryDurations::default()
+                                },
+                                Some(("usb_provision".to_string(), err)),
+                            );
+                            record_and_flush_flasher_telemetry(true, &mkey, ev);
+                        }
+                    }
+                }
                 let _ = tx.send(match result {
-                    Ok(()) => (100, "USB written and launcher checksum verified.".into()),
+                    Ok(_) => (100, "USB written and launcher checksum verified.".into()),
                     Err(err) => (-1, err.message),
                 });
             });
@@ -627,38 +904,106 @@ fn browse_iso() -> std::io::Result<Option<String>> {
     Ok((!path.is_empty()).then(|| path.to_string()))
 }
 
+fn perform_one_click_update(
+    cached: Option<FlasherUpdateStatus>,
+    progress: impl Fn(i32, String),
+) -> Result<(PathBuf, String, bool, String), velru_core::error::VelruError> {
+    let cache = user_private_cache_dir()?;
+    let info = match cached {
+        Some(c) => c,
+        None => check_for_updates(&cache, &GpgvVerifier)?,
+    };
+    let iso_path = cache.join(format!("velru-launcher-{}.iso", info.iso_sha256));
+    if verify_file_sha256(&iso_path, &info.iso_sha256).is_err() {
+        download_and_verify_https(
+            &info.iso_url,
+            &info.iso_sha256,
+            &iso_path,
+            MAX_ARTIFACT_BYTES,
+            |done, total| {
+                progress(
+                    (5 + 65 * done / total.max(1)).min(70) as i32,
+                    format!("Updating Launcher ISO · {} MiB", done / 1048576),
+                );
+            },
+        )?;
+    }
+    let mut relaunched = false;
+    if info.flasher_update_available {
+        if let (Some(name), Some(url), Some(sha)) =
+            (info.package_name, info.package_url, info.package_sha256)
+        {
+            progress(75, format!("Downloading {name}…"));
+            let pkg_path = cache.join("updates").join(&name);
+            if verify_file_sha256(&pkg_path, &sha).is_err() {
+                download_and_verify_https(
+                    &url,
+                    &sha,
+                    &pkg_path,
+                    MAX_ARTIFACT_BYTES,
+                    |done, total| {
+                        progress(
+                            (75 + 20 * done / total.max(1)).min(95) as i32,
+                            format!("Downloading Flasher update · {} MiB", done / 1048576),
+                        );
+                    },
+                )?;
+            }
+            progress(98, "Applying verified Flasher update…".into());
+            relaunched = apply_verified_flasher_update(&pkg_path, &name, &info.latest_version)?;
+        }
+    }
+    Ok((iso_path, info.iso_sha256, relaunched, info.latest_version))
+}
+
 fn fetch_launcher(
     progress: impl Fn(i32, String),
 ) -> Result<(PathBuf, String), velru_core::error::VelruError> {
+    fetch_launcher_with_metrics(progress).map(|(p, s, _, _)| (p, s))
+}
+
+fn fetch_launcher_with_metrics(
+    progress: impl Fn(i32, String),
+) -> Result<(PathBuf, String, u64, bool), velru_core::error::VelruError> {
     use velru_core::error::{ErrorCode, VelruError};
-    use velru_flasher::engine::{download_and_verify_https, MAX_ARTIFACT_BYTES};
+    let t_start = Instant::now();
     let cache = user_private_cache_dir()?;
-    let (url, sha) = if let (Some(commit), Some(pin)) = (
+    let (url, sha) = if let Some(trust) = embedded_release_trust_bundle() {
+        progress(2, "Checking latest signed release…".into());
+        if let Ok(bundle) = fetch_latest_signed_release(&GpgvVerifier) {
+            (bundle.manifest.iso_url, bundle.manifest.iso_sha256)
+        } else {
+            progress(4, "Verifying release signature…".into());
+            let pins: Vec<_> = trust
+                .pinned_fingerprints
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let spec = fetch_and_verify_signed_release_manifest(
+                &versioned_manifest_url(VELRU_VERSION),
+                &versioned_manifest_sig_url(VELRU_VERSION),
+                trust.keyring_bytes,
+                &pins,
+                VELRU_VERSION,
+                &GpgvVerifier,
+            )?;
+            (spec.iso_url, spec.iso_sha256)
+        }
+    } else if let (Some(commit), Some(pin)) = (
         option_env!("VELRU_PREVIEW_COMMIT"),
         option_env!("VELRU_PREVIEW_SHA256"),
     ) {
-        (format!("https://loftyabhi.github.io/velru/downloads/{commit}/velru-launcher-{VELRU_VERSION}-amd64.iso"),pin.to_string())
+        (format!("https://loftyabhi.github.io/velru/downloads/{commit}/velru-launcher-{VELRU_VERSION}-amd64.iso"), pin.to_string())
     } else {
-        progress(2, "Verifying release signature…".into());
-        let trust=embedded_release_trust_bundle().ok_or_else(||VelruError::new(ErrorCode::SignatureInvalid,"Release trust unavailable. Check gpgv and the embedded signing keys, or use a verified local ISO."))?;
-        let pins: Vec<_> = trust
-            .pinned_fingerprints
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let spec = fetch_and_verify_signed_release_manifest(
-            &versioned_manifest_url(VELRU_VERSION),
-            &versioned_manifest_sig_url(VELRU_VERSION),
-            trust.keyring_bytes,
-            &pins,
-            VELRU_VERSION,
-            &GpgvVerifier,
-        )?;
-        (spec.iso_url, spec.iso_sha256)
+        return Err(VelruError::new(
+            ErrorCode::SignatureInvalid,
+            "Release trust unavailable. Check gpgv and the embedded signing keys, or use a verified local ISO.",
+        ));
     };
     validate_artifact_url_and_sha(&url, &sha)?;
     let path = cache.join(format!("velru-launcher-{sha}.iso"));
-    if verify_file_sha256(&path, &sha).is_err() {
+    let cache_hit = verify_file_sha256(&path, &sha).is_ok();
+    if !cache_hit {
         download_and_verify_https(&url, &sha, &path, MAX_ARTIFACT_BYTES, |done, total| {
             progress(
                 (99 * done / total.max(1)).min(99) as i32,
@@ -666,15 +1011,18 @@ fn fetch_launcher(
             );
         })?;
     }
-    Ok((path, sha))
+    Ok((path, sha, t_start.elapsed().as_millis() as u64, cache_hit))
 }
 
 fn provision(
     drive: velru_flasher::engine::UsbDrive,
     local: (PathBuf, String),
+    telemetry_enabled: bool,
     progress: impl Fn(i32, String),
-) -> Result<(), velru_core::error::VelruError> {
-    use velru_flasher::engine::{download_and_verify_https, MAX_ARTIFACT_BYTES};
+) -> Result<
+    (velru_flasher::platform::ProvisionTimings, u64, u64, bool),
+    velru_core::error::VelruError,
+> {
     is_safe_usb_target(&drive)?;
     let cache = user_private_cache_dir()?;
     #[cfg(target_os = "windows")]
@@ -682,9 +1030,13 @@ fn provision(
     #[cfg(not(target_os = "windows"))]
     let (url, archive) = (VENTOY_LINUX_URL, cache.join("ventoy-1.1.19-linux.tar.gz"));
     let (iso, sha) = local;
+    let t_verify = Instant::now();
     verify_file_sha256(&iso, &sha)?;
+    let verify_ms = t_verify.elapsed().as_millis() as u64;
     progress(45, "Checking Ventoy archive…".into());
-    if verify_file_sha256(&archive, EXPECTED_VENTOY_ARCHIVE_SHA256).is_err() {
+    let t_dl = Instant::now();
+    let cache_hit = verify_file_sha256(&archive, EXPECTED_VENTOY_ARCHIVE_SHA256).is_ok();
+    if !cache_hit {
         download_and_verify_https(
             url,
             EXPECTED_VENTOY_ARCHIVE_SHA256,
@@ -698,16 +1050,19 @@ fn provision(
             },
         )?;
     }
+    let dl_ms = t_dl.elapsed().as_millis() as u64;
     progress(
         60,
         "Rechecking target and installing Ventoy. Keep the USB connected.".into(),
     );
-    execute_usb_provision(
+    let timings = execute_usb_provision_with_telemetry(
         &drive,
         &archive,
         EXPECTED_VENTOY_ARCHIVE_SHA256,
         &iso,
         &sha,
+        telemetry_enabled,
         &progress,
-    )
+    )?;
+    Ok((timings, dl_ms, verify_ms, cache_hit))
 }

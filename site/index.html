@@ -37,7 +37,7 @@
   </section>
   <section id="support">
     <h2>Boot compatibility</h2>
-    <p>These results cover x86-64 images tested in virtual machines. A dash means the boot mode hasn’t been verified. Secure Boot may require enrolling the Ventoy key on first use.</p>
+    <p>These results combine maintainer virtual-machine verification with permanent launcher-confirmed boot compatibility (&ge; 5 reports per firmware mode). A dash means the boot mode hasn’t been verified yet. Secure Boot may require enrolling the Ventoy key on first use.</p>
     <div class="scroll" tabindex="0" role="region" aria-label="Boot test results"><table>
       <thead><tr><th scope="col">OS image</th><th scope="col">UEFI</th><th scope="col">Legacy BIOS</th><th scope="col">Strict Secure Boot</th></tr></thead>
       <tbody><!-- matrix --></tbody>
@@ -48,17 +48,17 @@
   <section id="stats">
     <h2>Project activity</h2>
     <div id="metrics"><!-- metrics --></div>
-    <p>Package downloads come from GitHub. Monthly activity includes voluntary reports only. Counts below 20 stay private.</p>
+    <p>Package downloads come from GitHub. Rolling 30-day activity includes voluntary reports only. Metrics below 20 remain private, while boot compatibility accumulates permanently once 5 reports pass verification.</p>
     <small id="fresh"><!-- freshness --></small>
     <noscript>Check the snapshot date. Data older than 48 hours is stale.</noscript>
   </section>
   <section id="privacy">
     <h2>Privacy</h2>
-    <p>Velru works without an account. Usage reports are off by default. This site uses no tracking cookies or visitor analytics.</p>
-    <details><summary>What can the launcher send?</summary>
-      <p>In launcher Settings, preview one report, then choose Discard or Send once. A report contains a schema version, an event type (session or verified image download) and a fresh random event ID. No persistent identifiers, hardware details, OS choices, file paths, credentials, terminal text or logs are included. You can decline without losing functionality.</p>
-      <p>Cloudflare handles connection details including IP addresses. Velru keeps a hash of each event ID and the UTC day in private D1 storage for deduplication, with cleanup scheduled within 30 days. Counts are stored separately for up to four months. Cloudflare D1 recovery copies can remain available for up to seven additional days. Published monthly totals may remain public indefinitely. Counts below 20 are withheld.</p>
-      <p>Leaving Settings discards any unsent preview. An in-flight request may finish. There is no account or device ID to identify previous reports for removal. GitHub and Cloudflare process requests under their own policies.</p>
+    <p>Velru works without an account. In the USB creator, anonymous hardware, timing benchmark, and scrubbed error diagnostics are pre-selected and can be unchecked before creating the drive. This site uses no tracking cookies or visitor analytics.</p>
+    <details><summary>What can Velru send?</summary>
+      <p>When automatic reporting is enabled, the USB creator and live launcher send non-identifying events containing hardware classes (CPU model/vendor, GPU driver/PCI ID, motherboard vendor/model, RAM bucket, storage type, USB bus speed), host OS version, step timings, and sanitized error codes/stages. IP addresses, MAC addresses, disk/USB serial numbers, Wi-Fi SSIDs, usernames, home paths, and custom URLs are never collected.</p>
+      <p>Cloudflare handles network routing in transit. Velru stores a SHA-256 event-ID digest with the UTC day in D1 for deduplication (expired within 29 days), aggregate hardware/benchmark rollups, and scrubbed error counts for up to four months. Public stats on this site withhold every count below 20.</p>
+      <p>In the launcher, Settings → Diagnostics lets you change the saved USB preference. Off clears pending automatic reports. Preview full report lets you review current hardware, boot timing, the latest verified download and recent error details when available. Send once shares the preview without changing your preference. Leaving Settings discards the preview. An in-flight request may finish. There is no account or device ID to identify previous reports for removal. GitHub and Cloudflare process requests under their own policies.</p>
       <div class="links"><a href="https://github.com/loftyabhi/velru/tree/main/telemetry">Inspect the collector ↗</a><a href="https://github.com/loftyabhi/velru/blob/main/crates/velru-ui/tests/ui_flows.rs">Inspect telemetry-off tests ↗</a></div>
     </details>
   </section>

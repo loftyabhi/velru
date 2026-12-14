@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "root_version": 1,
+  "published_at_unix": 1797080000,
+  "expires_at_unix": 1830297600,
+  "root_key_fingerprints": ["FDE61A5822FA43F4328042127FA17A1DD98B3E99"],
+  "catalogue_key_fingerprints": ["D252FBA7650F75FBFA1589E802C274B4AFEAEAA1"],
+  "retired_key_fingerprints": []
+}

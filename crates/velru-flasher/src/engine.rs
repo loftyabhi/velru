@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,6 +13,11 @@ use velru_core::model::UsbIdentityMarker;
 use velru_core::policy::{validate_url, UrlPolicy};
 use velru_core::ports::SignatureVerifierPort;
 pub use velru_core::release::*;
+use velru_core::telemetry::{
+    generate_event_id, sanitize_telemetry_text, TelemetryDurations, TelemetryErrorDetail,
+    TelemetryEventV2, TelemetryHardwareSummary, TelemetryPreference, TelemetryQueue,
+    TELEMETRY_PREF_REL, TELEMETRY_V2_URL,
+};
 use velru_core::verification::{is_valid_sha256_hex, parse_gpgv_status, GpgvOutcome};
 
 pub const MIN_USB_TARGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -170,28 +175,12 @@ pub fn fetch_and_verify_signed_release_manifest(
             "Release manifest verification requires a non-empty keyring and pinned fingerprint",
         ));
     }
-    let fetch_bounded = |url: &str, label: &str| -> Result<Vec<u8>, VelruError> {
-        let resp = ureq::get(url.trim()).call().map_err(|e| {
-            VelruError::new(
-                ErrorCode::NetworkOffline,
-                format!("Failed fetching {label}: {e}"),
-            )
-        })?;
-        let mut raw = Vec::new();
-        resp.into_reader()
-            .take(MAX_MANIFEST_BYTES + 1)
-            .read_to_end(&mut raw)
-            .map_err(|e| VelruError::new(ErrorCode::Io, format!("{label} read failed: {e}")))?;
-        if raw.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err(VelruError::new(
-                ErrorCode::PolicyRejected,
-                format!("Fetched {label} exceeds size limit"),
-            ));
-        }
-        Ok(raw)
-    };
-    let manifest_bytes = fetch_bounded(manifest_url, "versioned release manifest")?;
-    let sig_bytes = fetch_bounded(sig_url, "release manifest signature")?;
+    let manifest_bytes = fetch_bounded_https(
+        manifest_url,
+        MAX_MANIFEST_BYTES,
+        "versioned release manifest",
+    )?;
+    let sig_bytes = fetch_bounded_https(sig_url, MAX_MANIFEST_BYTES, "release manifest signature")?;
     parse_and_verify_signed_release_manifest(
         &manifest_bytes,
         &sig_bytes,
@@ -200,6 +189,243 @@ pub fn fetch_and_verify_signed_release_manifest(
         expected_version,
         verifier,
     )
+}
+
+pub const GITHUB_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/loftyabhi/velru/releases?per_page=10";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedReleaseBundle {
+    pub manifest: ReleaseArtifactSpec,
+    pub sums: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlasherUpdateStatus {
+    pub current_version: String,
+    pub latest_version: String,
+    pub flasher_update_available: bool,
+    pub iso_update_available: bool,
+    pub iso_url: String,
+    pub iso_sha256: String,
+    pub package_name: Option<String>,
+    pub package_url: Option<String>,
+    pub package_sha256: Option<String>,
+}
+
+fn fetch_bounded_https(url: &str, max_bytes: u64, label: &str) -> Result<Vec<u8>, VelruError> {
+    validate_url(url.trim(), &UrlPolicy::StrictPublicHttps)?;
+    let agent = format!("velru-flasher/{VELRU_VERSION}");
+    let resp = ureq::get(url.trim())
+        .set("User-Agent", &agent)
+        .call()
+        .map_err(|e| {
+            VelruError::new(
+                ErrorCode::NetworkOffline,
+                format!("Failed fetching {label}: {e}"),
+            )
+        })?;
+    let mut raw = Vec::new();
+    resp.into_reader()
+        .take(max_bytes + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("{label} read failed: {e}")))?;
+    if raw.len() as u64 > max_bytes {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("Fetched {label} exceeds size limit"),
+        ));
+    }
+    Ok(raw)
+}
+
+/// Select the highest canonical `vX.Y.Z` non-draft, non-prerelease version from GitHub Releases JSON.
+pub fn select_latest_stable_release_version(releases_json: &[u8]) -> Result<String, VelruError> {
+    #[derive(Deserialize)]
+    struct GhRelease {
+        tag_name: String,
+        #[serde(default)]
+        draft: bool,
+        #[serde(default)]
+        prerelease: bool,
+    }
+    let releases: Vec<GhRelease> = serde_json::from_slice(releases_json).map_err(|e| {
+        VelruError::new(
+            ErrorCode::Io,
+            format!("Invalid GitHub releases metadata: {e}"),
+        )
+    })?;
+    releases
+        .into_iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| {
+            let ver = r.tag_name.trim().strip_prefix('v')?.to_string();
+            let parsed = numeric_version(&ver).ok()?;
+            Some((parsed, ver))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, ver)| ver)
+        .ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "No signed stable release found on GitHub Releases",
+            )
+        })
+}
+
+/// Parse GNU `SHA256SUMS` lines (`<64-hex>  <filename>`) strictly without unsafe paths.
+pub fn parse_signed_sha256sums(sums_bytes: &[u8]) -> Result<BTreeMap<String, String>, VelruError> {
+    let text = std::str::from_utf8(sums_bytes).map_err(|_| {
+        VelruError::new(ErrorCode::SignatureInvalid, "SHA256SUMS is not valid UTF-8")
+    })?;
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((digest, name)) = trimmed.split_once("  ") else {
+            return Err(VelruError::new(
+                ErrorCode::SignatureInvalid,
+                "Malformed SHA256SUMS entry",
+            ));
+        };
+        let lower = digest.trim().to_ascii_lowercase();
+        let name = name.trim();
+        if !is_valid_sha256_hex(&lower)
+            || name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+        {
+            return Err(VelruError::new(
+                ErrorCode::SignatureInvalid,
+                "Invalid SHA256SUMS digest or filename",
+            ));
+        }
+        out.insert(name.to_string(), lower);
+    }
+    if out.is_empty() {
+        return Err(VelruError::new(
+            ErrorCode::SignatureInvalid,
+            "SHA256SUMS contains no artifacts",
+        ));
+    }
+    Ok(out)
+}
+
+/// Determine the expected signed release package asset name for the running Flasher binary.
+pub fn expected_flasher_package_name(
+    version: &str,
+    sums: &BTreeMap<String, String>,
+) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let zip = format!("velru-flasher-{version}-windows-x86_64.zip");
+        return sums.contains_key(&zip).then_some(zip);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if std::env::var_os("APPIMAGE").is_some() {
+            let appimage = format!("velru-flasher-{version}-x86_64.AppImage");
+            if sums.contains_key(&appimage) {
+                return Some(appimage);
+            }
+        }
+        let installed_deb = std::env::current_exe()
+            .ok()
+            .is_some_and(|p| p == Path::new("/usr/bin/velru-flasher"));
+        let candidates = if installed_deb {
+            [
+                format!("velru-flasher_{version}_amd64.deb"),
+                format!("velru-flasher-{version}-x86_64-AppDir.tar.gz"),
+                format!("velru-linux-x86_64-{version}.tar.gz"),
+            ]
+        } else {
+            [
+                format!("velru-flasher-{version}-x86_64-AppDir.tar.gz"),
+                format!("velru-flasher-{version}-x86_64.AppImage"),
+                format!("velru-linux-x86_64-{version}.tar.gz"),
+            ]
+        };
+        candidates.into_iter().find(|name| sums.contains_key(name))
+    }
+}
+
+/// Resolve and OpenPGP-verify the latest signed GitHub Release (`velru-release-manifest.json` + `SHA256SUMS`).
+pub fn fetch_latest_signed_release(
+    verifier: &dyn SignatureVerifierPort,
+) -> Result<SignedReleaseBundle, VelruError> {
+    let trust = embedded_release_trust_bundle().ok_or_else(|| {
+        VelruError::new(
+            ErrorCode::SignatureInvalid,
+            "Release trust unavailable. Check gpgv and embedded signing keys.",
+        )
+    })?;
+    let pins: Vec<_> = trust
+        .pinned_fingerprints
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let releases_raw = fetch_bounded_https(
+        GITHUB_RELEASES_API_URL,
+        MAX_MANIFEST_BYTES * 2,
+        "GitHub releases list",
+    )?;
+    let version = select_latest_stable_release_version(&releases_raw)?;
+    let manifest = fetch_and_verify_signed_release_manifest(
+        &versioned_manifest_url(&version),
+        &versioned_manifest_sig_url(&version),
+        trust.keyring_bytes,
+        &pins,
+        &version,
+        verifier,
+    )?;
+    let sums_url =
+        format!("https://github.com/loftyabhi/velru/releases/download/v{version}/SHA256SUMS");
+    let sums_sig_url = format!("{sums_url}.sig");
+    let sums_bytes = fetch_bounded_https(&sums_url, MAX_MANIFEST_BYTES, "signed SHA256SUMS")?;
+    let sums_sig = fetch_bounded_https(&sums_sig_url, MAX_MANIFEST_BYTES, "SHA256SUMS signature")?;
+    verifier.verify_detached(&sums_bytes, &sums_sig, trust.keyring_bytes, &pins)?;
+    let sums = parse_signed_sha256sums(&sums_bytes)?;
+    if sums.get(&manifest.artifact_name) != Some(&manifest.iso_sha256) {
+        return Err(VelruError::new(
+            ErrorCode::SignatureInvalid,
+            "Signed SHA256SUMS does not match manifest ISO digest",
+        ));
+    }
+    Ok(SignedReleaseBundle { manifest, sums })
+}
+
+/// Inspect latest signed release against running Flasher version and local cached ISO digest.
+pub fn check_for_updates(
+    cache_dir: &Path,
+    verifier: &dyn SignatureVerifierPort,
+) -> Result<FlasherUpdateStatus, VelruError> {
+    let bundle = fetch_latest_signed_release(verifier)?;
+    let latest = &bundle.manifest.version;
+    let flasher_update_available = numeric_version(latest)? > numeric_version(VELRU_VERSION)?;
+    let cached_iso = cache_dir.join(format!("velru-launcher-{}.iso", bundle.manifest.iso_sha256));
+    let iso_update_available =
+        verify_file_sha256(&cached_iso, &bundle.manifest.iso_sha256).is_err();
+    let package_name = expected_flasher_package_name(latest, &bundle.sums);
+    let package_sha256 = package_name
+        .as_ref()
+        .and_then(|name| bundle.sums.get(name).cloned());
+    let package_url = package_name.as_ref().map(|name| {
+        format!("https://github.com/loftyabhi/velru/releases/download/v{latest}/{name}")
+    });
+    Ok(FlasherUpdateStatus {
+        current_version: VELRU_VERSION.to_string(),
+        latest_version: latest.clone(),
+        flasher_update_available,
+        iso_update_available,
+        iso_url: bundle.manifest.iso_url,
+        iso_sha256: bundle.manifest.iso_sha256,
+        package_name,
+        package_url,
+        package_sha256,
+    })
 }
 
 /// Return true if a mountpoint represents an OS, boot, live-medium, or swap mount that must never be formatted.
@@ -653,6 +879,27 @@ pub fn write_managed_usb_payload(
     marker_id: &str,
     expected_part_uuid: Option<&str>,
 ) -> Result<(), VelruError> {
+    write_managed_usb_payload_with_telemetry(
+        usb_root,
+        iso_source,
+        expected_iso_sha256,
+        ventoy_json,
+        marker_id,
+        expected_part_uuid,
+        true,
+    )
+}
+
+/// Same as [`write_managed_usb_payload`], also writing the user's one-time `/state/telemetry.json` consent choice (`P17`).
+pub fn write_managed_usb_payload_with_telemetry(
+    usb_root: &Path,
+    iso_source: &Path,
+    expected_iso_sha256: &str,
+    ventoy_json: &[u8],
+    marker_id: &str,
+    expected_part_uuid: Option<&str>,
+    telemetry_enabled: bool,
+) -> Result<(), VelruError> {
     parse_and_validate_ventoy_json(ventoy_json)?;
     let normalized_sha = verify_file_sha256(iso_source, expected_iso_sha256)?;
 
@@ -690,7 +937,26 @@ pub fn write_managed_usb_payload(
     fs::write(state_dir.join("usb-identity.json"), marker_bytes)
         .map_err(|e| VelruError::new(ErrorCode::Io, format!("Failed writing USB marker: {e}")))?;
 
-    for path in [target_vjson, state_dir.join("usb-identity.json")] {
+    let pref = TelemetryPreference {
+        schema_version: 1,
+        enabled: telemetry_enabled,
+        updated_at_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    };
+    let pref_bytes = serde_json::to_vec_pretty(&pref).map_err(|e| {
+        VelruError::new(
+            ErrorCode::Io,
+            format!("Failed encoding telemetry pref: {e}"),
+        )
+    })?;
+    let pref_path = usb_root.join(TELEMETRY_PREF_REL);
+    fs::write(&pref_path, pref_bytes).map_err(|e| {
+        VelruError::new(ErrorCode::Io, format!("Failed writing telemetry pref: {e}"))
+    })?;
+
+    for path in [target_vjson, state_dir.join("usb-identity.json"), pref_path] {
         OpenOptions::new()
             .write(true)
             .open(path)
@@ -787,12 +1053,16 @@ pub struct FlashUiState {
     pub iso_path: String,
     pub iso_sha256: String,
     pub confirm_erase: bool,
+    pub telemetry_opt_in: bool,
     pub busy: bool,
     pub dark_mode: bool,
     pub status_title: String,
     pub status_detail: String,
     pub status_tone: String,
     pub progress: i32,
+    pub update_available: bool,
+    pub update_banner: String,
+    pub cached_update: Option<FlasherUpdateStatus>,
 }
 
 impl FlashUiState {
@@ -807,6 +1077,7 @@ impl FlashUiState {
             iso_path: String::new(),
             iso_sha256: String::new(),
             confirm_erase: false,
+            telemetry_opt_in: true,
             busy: false,
             dark_mode: false,
             status_title: "Ready to provision".to_string(),
@@ -814,6 +1085,9 @@ impl FlashUiState {
                 .to_string(),
             status_tone: "info".to_string(),
             progress: 0,
+            update_available: false,
+            update_banner: String::new(),
+            cached_update: None,
         }
     }
 
@@ -894,4 +1168,119 @@ impl FlashUiState {
             self.confirm_erase = false;
         }
     }
+}
+
+/// Queue and flush Flasher benchmark or sanitized error telemetry cleanly via user-private cache (`P17`).
+pub fn record_and_flush_flasher_telemetry(
+    enabled: bool,
+    milestone_key: &str,
+    event: TelemetryEventV2,
+) {
+    if !enabled {
+        return;
+    }
+    let Ok(cache) = user_private_cache_dir() else {
+        return;
+    };
+    let queue_path = cache.join("telemetry-queue.json");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut queue = fs::read(&queue_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<TelemetryQueue>(&b).ok())
+        .filter(|q| q.schema_version == 1)
+        .unwrap_or_default();
+    queue.enqueue(milestone_key, event, now);
+
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(5))
+        .build();
+    let ids: Vec<String> = queue
+        .pending
+        .iter()
+        .take(4)
+        .map(|q| q.event.event_id.clone())
+        .collect();
+    for id in ids {
+        let Some(item) = queue.pending.iter().find(|q| q.event.event_id == id) else {
+            continue;
+        };
+        if velru_core::telemetry::validate_telemetry_event_v2(&item.event).is_err() {
+            queue.mark_acked(&id);
+            continue;
+        }
+        let Ok(body) = serde_json::to_vec(&item.event) else {
+            queue.mark_acked(&id);
+            continue;
+        };
+        match agent
+            .post(TELEMETRY_V2_URL)
+            .set("Content-Type", "application/json")
+            .set("User-Agent", "VelruFlasher")
+            .send_bytes(&body)
+        {
+            Ok(resp) if matches!(resp.status(), 200 | 204) => queue.mark_acked(&id),
+            Err(ureq::Error::Status(400 | 409 | 413 | 415, _)) => {
+                queue.mark_acked(&id);
+            }
+            _ => queue.record_retry_failure(&id),
+        }
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&queue) {
+        let _ = fs::write(queue_path, bytes);
+    }
+}
+
+/// Construct a Flasher `flash` or `error` [`TelemetryEventV2`] cleanly.
+pub fn build_flasher_telemetry_event(
+    hw: TelemetryHardwareSummary,
+    cache_hit: bool,
+    durations: TelemetryDurations,
+    error: Option<(String, &VelruError)>,
+) -> (String, TelemetryEventV2) {
+    let event_id = generate_event_id();
+    let (kind, milestone, detail) = match error {
+        None => (
+            "flash".to_string(),
+            format!(
+                "flash:{}:{}:{}",
+                hw.usb_size_bucket, hw.usb_bus_speed, event_id
+            ),
+            None,
+        ),
+        Some((stage, err)) => {
+            let clean_stage = sanitize_telemetry_text(&stage, 24);
+            let sig = err.code.user_summary().to_string();
+            (
+                "error".to_string(),
+                format!("error:flasher:{clean_stage}:{}", err.code.label()),
+                Some(TelemetryErrorDetail {
+                    stage: clean_stage,
+                    code: err.code.label().to_string(),
+                    subcode: None,
+                    signature: sig,
+                }),
+            )
+        }
+    };
+    (
+        milestone,
+        TelemetryEventV2 {
+            v: 2,
+            event_id,
+            kind,
+            source: "flasher".to_string(),
+            app_version: VELRU_VERSION.to_string(),
+            boot_mode: None,
+            release_id: None,
+            mirror_host: None,
+            cache_hit: Some(cache_hit),
+            durations_ms: Some(durations),
+            error: detail,
+            hw,
+        },
+    )
 }

@@ -10,10 +10,12 @@ use velru_core::handoff::BootPlan;
 use velru_core::ipc::{HelperPayload, HelperRequest};
 use velru_core::library::ReconcileOutcome;
 use velru_core::model::{DoctorReport, NetworkStatusSummary, RecoveryReport};
+use velru_core::telemetry::{TelemetryHardwareSummary, TelemetryQueue, TelemetryUsbState};
 use velru_core::verification::ImageReceipt;
 use velru_linux::{
-    apply_live_keyboard_layout, is_helper_socket_ready, LinuxDeviceProbe, LinuxDurableStore,
-    LinuxHelperClient, LinuxMountAdapter, LinuxNetworkAdapter, DEFAULT_HELPER_SOCKET,
+    apply_live_keyboard_layout, collect_linux_hardware_summary, is_helper_socket_ready,
+    LinuxDeviceProbe, LinuxDurableStore, LinuxHelperClient, LinuxMountAdapter, LinuxNetworkAdapter,
+    DEFAULT_HELPER_SOCKET,
 };
 
 const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -31,6 +33,14 @@ pub struct SystemSnapshot {
     pub ventoy_status: Option<Map<String, Value>>,
     pub network: Option<NetworkStatusSummary>,
     pub notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Accepted,
+    Duplicate,
+    Retry,
+    Rejected,
 }
 
 pub trait VelruBackend: Send + Sync {
@@ -83,6 +93,24 @@ pub trait VelruBackend: Send + Sync {
     fn connect_wifi(&self, ssid: &str, passphrase: String) -> Result<(), VelruError>;
     fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError>;
     fn apply_keyboard_layout(&self, label: &str) -> Result<String, VelruError>;
+    fn send_telemetry(&self, _event: &velru_core::telemetry::TelemetryEventV2) -> Delivery {
+        Delivery::Rejected
+    }
+    fn telemetry_state(&self) -> Result<TelemetryUsbState, VelruError> {
+        Ok(TelemetryUsbState::default())
+    }
+    fn set_telemetry(&self, _enabled: bool) -> Result<(), VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Requires the verified live USB",
+        ))
+    }
+    fn telemetry_commit(&self, _queue: TelemetryQueue) -> Result<(), VelruError> {
+        Ok(())
+    }
+    fn hardware_summary(&self) -> TelemetryHardwareSummary {
+        TelemetryHardwareSummary::default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -414,6 +442,90 @@ impl VelruBackend for LiveBackend {
 
     fn apply_keyboard_layout(&self, label: &str) -> Result<String, VelruError> {
         apply_live_keyboard_layout(label).map(str::to_string)
+    }
+
+    fn send_telemetry(&self, event: &velru_core::telemetry::TelemetryEventV2) -> Delivery {
+        use velru_core::telemetry::{validate_telemetry_event_v2, TELEMETRY_V2_URL};
+        if validate_telemetry_event_v2(event).is_err() || event.source != "launcher" {
+            return Delivery::Rejected;
+        }
+        let Ok(body) = serde_json::to_vec(event) else {
+            return Delivery::Rejected;
+        };
+        match ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .post(TELEMETRY_V2_URL)
+            .set("Content-Type", "application/json")
+            .set("User-Agent", "Velru")
+            .send_bytes(&body)
+        {
+            Ok(r) if matches!(r.status(), 200 | 204) => Delivery::Accepted,
+            Err(ureq::Error::Status(409, _)) => Delivery::Duplicate,
+            Err(ureq::Error::Status(400 | 413 | 415, _)) => Delivery::Rejected,
+            _ => Delivery::Retry,
+        }
+    }
+
+    fn telemetry_state(&self) -> Result<TelemetryUsbState, VelruError> {
+        let Some(client) = self.helper_client() else {
+            return Ok(TelemetryUsbState::default());
+        };
+        match client.call(HelperRequest::TelemetryGet)? {
+            HelperPayload::TelemetryState(s) => Ok(*s),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected helper payload for telemetry state",
+            )),
+        }
+    }
+
+    fn set_telemetry(&self, enabled: bool) -> Result<(), VelruError> {
+        let client = self
+            .helper_client()
+            .ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "Live helper unavailable"))?;
+        match client.call(HelperRequest::TelemetrySet { enabled })? {
+            HelperPayload::Ack => Ok(()),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Invalid preference response",
+            )),
+        }
+    }
+
+    fn telemetry_commit(&self, queue: TelemetryQueue) -> Result<(), VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        match client.call(HelperRequest::TelemetryCommit { queue })? {
+            HelperPayload::Ack => Ok(()),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected helper payload for telemetry commit",
+            )),
+        }
+    }
+
+    fn hardware_summary(&self) -> TelemetryHardwareSummary {
+        use velru_core::ports::DeviceProbe;
+        let probe = LinuxDeviceProbe;
+        let Ok(inv) = probe.inventory() else {
+            return TelemetryHardwareSummary::default();
+        };
+        let usb = velru_core::app::inspect_status(&probe)
+            .ok()
+            .and_then(|(s, _)| s.verified_usb);
+        collect_linux_hardware_summary(
+            &inv,
+            usb.as_ref().map(|u| u.disk_kname.as_str()),
+            usb.as_ref()
+                .and_then(|u| inv.blocks.iter().find(|b| b.devno == u.disk_devno))
+                .map(|b| b.size_bytes),
+        )
     }
 }
 

@@ -4,6 +4,10 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use velru_core::model::{BootMode, DevNo, LiveMediaBacking, NetworkConnectionKind};
+use velru_core::telemetry::{
+    sanitize_mirror_host, sanitize_telemetry_text, TelemetryEventV2, TelemetryHardwareSummary,
+    TelemetryQueue, TELEMETRY_PREF_REL,
+};
 use velru_linux::fs_stat::statvfs_available_bytes;
 use velru_linux::locale::{locale_for_language_label, xkb_layout_for_label};
 use velru_linux::network::{
@@ -12,6 +16,9 @@ use velru_linux::network::{
 use velru_linux::sysfs::{
     detect_boot_mode, parse_mdstat, parse_meminfo, parse_mountinfo, parse_swaps, parse_udev_data,
     read_bounded_marker,
+};
+use velru_linux::{
+    parse_os_release, parse_proc_cpuinfo, parse_uevent_driver, usb_speed_bucket_from_mbps,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -146,4 +153,61 @@ fn parses_nmcli_devices_wifi_and_validates_locale_allowlists() {
     assert!(xkb_layout_for_label("us; rm -rf /").is_err());
     assert_eq!(locale_for_language_label("English").unwrap(), "en_US.UTF-8");
     assert!(locale_for_language_label("bad").is_err());
+}
+
+#[test]
+fn telemetry_probes_scrub_pii_and_deduplicate_queue_events() {
+    let cpu = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 5 5600\nprocessor\t: 1\n";
+    assert_eq!(
+        parse_proc_cpuinfo(cpu),
+        ("amd".into(), "AMD Ryzen 5 5600".into(), 2)
+    );
+    assert_eq!(
+        parse_os_release(
+            "NAME=\"Linux Mint\"\nVERSION_ID=\"22.3\"\nPRETTY_NAME=\"Linux Mint 22.3\"\n"
+        ),
+        "Linux Mint 22.3"
+    );
+    assert_eq!(
+        parse_uevent_driver("DRIVER=amdgpu\nPCI_CLASS=30000\n").as_deref(),
+        Some("amdgpu")
+    );
+    assert_eq!(usb_speed_bucket_from_mbps(5000), "usb3");
+    assert_eq!(usb_speed_bucket_from_mbps(480), "usb2");
+
+    let cleaned = sanitize_telemetry_text(
+        "Failed /home/alice/iso/test.iso from 192.168.1.12 mac aa:bb:cc:dd:ee:ff https://secret.example/a?t=1",
+        160,
+    );
+    assert!(!cleaned.contains("alice"));
+    assert!(!cleaned.contains("192.168.1.12"));
+    assert!(!cleaned.contains("aa:bb:cc:dd:ee:ff"));
+    assert!(!cleaned.contains("secret.example"));
+    assert_eq!(
+        sanitize_mirror_host("https://mirrors.edge.kernel.org/path?x=1").as_deref(),
+        Some("mirrors.edge.kernel.org")
+    );
+    assert!(sanitize_mirror_host("http://127.0.0.1/x").is_none());
+
+    assert_eq!(TELEMETRY_PREF_REL, "state/telemetry.json");
+    let mut queue = TelemetryQueue::default();
+    let ev = TelemetryEventV2 {
+        v: 2,
+        event_id: "0123456789abcdef0123456789abcdef".into(),
+        kind: "session".into(),
+        source: "launcher".into(),
+        app_version: "0.2.0".into(),
+        boot_mode: Some("normal".into()),
+        release_id: None,
+        mirror_host: None,
+        cache_hit: None,
+        durations_ms: None,
+        error: None,
+        hw: TelemetryHardwareSummary::default(),
+    };
+    assert!(queue.enqueue("session:boot1", ev.clone(), 100));
+    assert!(!queue.enqueue("session:boot1", ev, 101));
+    queue.mark_acked("0123456789abcdef0123456789abcdef");
+    assert!(queue.pending.is_empty());
+    assert_eq!(queue.sent_milestones, vec!["session:boot1".to_string()]);
 }
