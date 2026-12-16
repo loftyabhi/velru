@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install VM and exFAT recovery tools
@@ -108,7 +108,7 @@ jobs:
             "mode.env=$PWD/mode.env"
           rm -f serial.log monitor.sock vars.fd
           python3 "$GITHUB_WORKSPACE/tools/p1/p1-deep-probe.py" "$PWD/stick.raw" "$PWD/verify.iso" --ram-mib 4096
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: p1-10-fault-evidence
@@ -126,7 +126,7 @@ jobs:
       matrix:
         source_kind: [ventoy, direct]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install VM and media tools
@@ -219,7 +219,7 @@ jobs:
             --mode verify-installed --source-kind "$SRC" \
             --target "$PWD/target.raw" --proof-cd "$PWD/proof-target.iso" \
             --vars "$PWD/vars-target.fd"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: p1-11-${{ matrix.source_kind }}-evidence
@@ -236,11 +236,11 @@ jobs:
     needs: [p1-11-leakage]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: p1-11-ventoy-evidence
           path: ventoy
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: p1-11-direct-evidence
           path: direct

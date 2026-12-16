@@ -82,6 +82,7 @@ impl VelruBackend for RenderStubBackend {
             helper_connected: false,
             recovery: None,
             jobs: Vec::new(),
+            queue: Default::default(),
             library: Vec::new(),
             ventoy_status: None,
             network: None,
@@ -287,6 +288,27 @@ fn software_renderer_light_dark_1024x768_and_1366x768() {
                 768,
                 &buf,
             );
+        }
+        for dark in [false, true] {
+            if theme.get_dark() != dark {
+                logic.invoke_toggle_theme();
+            }
+            logic.invoke_navigate("handoff".into());
+            let data = app.global::<velru_ui::AppData>();
+            data.set_handoff_name("Fedora Workstation".into());
+            data.set_handoff_version("44".into());
+            data.set_handoff_mark_kind("fedora".into());
+            data.set_handoff_mark_text("F".into());
+            data.set_handoff_menu_file("Fedora-Workstation-Live-44-1.7.x86_64.iso".into());
+            data.set_verify_badge_label("Publisher verified".into());
+            data.set_handoff_eligible(true);
+            sw_window.set_size(PhysicalSize::new(1024, 768));
+            slint::platform::update_timers_and_animations();
+            let mut buf = vec![PremultipliedRgbaColor::default(); 1024 * 768];
+            sw_window.draw_if_needed(|renderer| {
+                renderer.render(&mut buf, 1024);
+            });
+            write_ppm(&d.join(format!("handoff-{dark}.ppm")), 1024, 768, &buf);
         }
     }
 }

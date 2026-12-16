@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Model};
 use velru_core::catalogue::{assess_compatibility, embedded_fixture_catalogue, CatalogueFreshness};
-use velru_core::download::{JobRecord, JobState};
+use velru_core::download::{JobRecord, JobState, TransferProgressSnapshot, TransferStage};
 use velru_core::error::{ErrorCode, VelruError};
 use velru_core::handoff::{BootPlan, BootPlanMode, BootPlanState};
 use velru_core::library::ReconcileOutcome;
@@ -14,7 +14,9 @@ use velru_core::model::{
 };
 use velru_core::verification::{ImageReceipt, TrustTier, VerificationMethod};
 use velru_ui::backend::{SystemSnapshot, VelruBackend};
-use velru_ui::controller::validate_custom_import_inputs;
+use velru_ui::controller::{
+    format_bytes_binary, validate_custom_import_inputs, TransferMetricsTracker,
+};
 use velru_ui::{AppController, AppData, AppLogic, AppWindow, Theme};
 
 struct StubBackend {
@@ -100,6 +102,7 @@ impl StubBackend {
                 helper_connected: false,
                 recovery: None,
                 jobs: Vec::new(),
+                queue: Default::default(),
                 library: Vec::new(),
                 ventoy_status: None,
                 network: Some(NetworkStatusSummary {
@@ -536,6 +539,9 @@ fn persisted_checkpoints_exclude_secrets_and_cannot_simulate_live_success() {
         explicit_acknowledgement: false,
         compatibility_evidence_ids: vec![],
         secure_boot_support: None,
+        restart_reason: None,
+        has_strong_validator: false,
+        resolved_origin: None,
     };
     stub.snapshot.jobs = vec![
         job.clone(),
@@ -733,6 +739,9 @@ impl VelruBackend for RecordingLiveBackend {
             explicit_acknowledgement: false,
             compatibility_evidence_ids: vec!["ev-1".into()],
             secure_boot_support: None,
+            restart_reason: None,
+            has_strong_validator: false,
+            resolved_origin: None,
         };
         Ok((job, receipt))
     }
@@ -795,6 +804,9 @@ impl VelruBackend for RecordingLiveBackend {
             explicit_acknowledgement: ack,
             compatibility_evidence_ids: Vec::new(),
             secure_boot_support: None,
+            restart_reason: None,
+            has_strong_validator: false,
+            resolved_origin: None,
         };
         Ok((job, receipt))
     }
@@ -831,10 +843,16 @@ impl VelruBackend for RecordingLiveBackend {
             explicit_acknowledgement: false,
             compatibility_evidence_ids: Vec::new(),
             secure_boot_support: None,
+            restart_reason: None,
+            has_strong_validator: false,
+            resolved_origin: None,
         })
     }
     fn list_local_isos(&self) -> Result<Vec<String>, VelruError> {
-        Ok(vec!["imports/custom-local.iso".into()])
+        Ok(vec![
+            "imports/custom-local.iso".into(),
+            "imports/second.iso".into(),
+        ])
     }
     fn import_local_iso(
         &self,
@@ -892,11 +910,125 @@ impl VelruBackend for RecordingLiveBackend {
             explicit_acknowledgement: ack,
             compatibility_evidence_ids: Vec::new(),
             secure_boot_support: None,
+            restart_reason: None,
+            has_strong_validator: false,
+            resolved_origin: None,
         };
         Ok((job, receipt))
     }
     fn transfer_progress(&self) -> Result<u64, VelruError> {
         Ok(0)
+    }
+    fn transfer_progress_snapshot(&self) -> Result<TransferProgressSnapshot, VelruError> {
+        Ok(TransferProgressSnapshot::default())
+    }
+    fn queue_enqueue(
+        &self,
+        release_id: &str,
+    ) -> Result<velru_core::download::DownloadQueue, VelruError> {
+        let mut g = self.inner.lock().unwrap();
+        g.calls.push(format!("queue-add:{release_id}"));
+        let snap = g.snapshot.as_mut().unwrap();
+        let seq = snap.queue.items.len() + 1;
+        let display_name = snap
+            .catalogue
+            .iter()
+            .find(|(r, _)| r.release_id == release_id)
+            .map(|(r, _)| r.display_name.clone())
+            .unwrap_or_else(|| release_id.to_string());
+        snap.queue
+            .items
+            .push(velru_core::download::QueuedDownloadItem {
+                item_id: format!("q-{seq}"),
+                release_id: release_id.to_string(),
+                display_name,
+                expected_size: Some(2_000_000_000),
+                durable_offset: 0,
+                job_id: None,
+                status: velru_core::download::QueueItemStatus::Pending,
+                error_message: None,
+                added_at_unix: 100 + seq as u64,
+            });
+        Ok(snap.queue.clone())
+    }
+    fn queue_reorder(
+        &self,
+        item_id: &str,
+        move_up: bool,
+    ) -> Result<velru_core::download::DownloadQueue, VelruError> {
+        let mut g = self.inner.lock().unwrap();
+        g.calls.push(format!("queue-reorder:{item_id}:{move_up}"));
+        let q = &mut g.snapshot.as_mut().unwrap().queue;
+        if let Some(i) = q.items.iter().position(|it| it.item_id == item_id) {
+            if move_up && i > 0 {
+                q.items.swap(i, i - 1);
+            } else if !move_up && i + 1 < q.items.len() {
+                q.items.swap(i, i + 1);
+            }
+        }
+        Ok(q.clone())
+    }
+    fn queue_mutate(
+        &self,
+        item_id: Option<&str>,
+        action: velru_core::download::QueueMutation,
+    ) -> Result<velru_core::download::DownloadQueue, VelruError> {
+        let mut g = self.inner.lock().unwrap();
+        g.calls.push(format!(
+            "queue-mutate:{}:{action:?}",
+            item_id.unwrap_or("all")
+        ));
+        let q = &mut g.snapshot.as_mut().unwrap().queue;
+        match action {
+            velru_core::download::QueueMutation::PauseQueue => q.paused = true,
+            velru_core::download::QueueMutation::ResumeQueue => q.paused = false,
+            velru_core::download::QueueMutation::DiscardItem => {
+                if let Some(id) = item_id {
+                    q.items.retain(|it| it.item_id != id);
+                }
+            }
+            velru_core::download::QueueMutation::SkipItem => {
+                if let Some(id) = item_id {
+                    if let Some(it) = q.items.iter_mut().find(|it| it.item_id == id) {
+                        it.status = velru_core::download::QueueItemStatus::Skipped;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(q.clone())
+    }
+    fn queue_run_next(
+        &self,
+    ) -> Result<
+        (
+            velru_core::download::DownloadQueue,
+            Option<(JobRecord, ImageReceipt)>,
+        ),
+        VelruError,
+    > {
+        std::thread::sleep(Duration::from_millis(20));
+        let (rel_id, item_id) = {
+            let mut g = self.inner.lock().unwrap();
+            let q = &mut g.snapshot.as_mut().unwrap().queue;
+            let Some(idx) = q.next_runnable_index() else {
+                return Ok((q.clone(), None));
+            };
+            q.items[idx].status = velru_core::download::QueueItemStatus::Active;
+            (
+                q.items[idx].release_id.clone(),
+                q.items[idx].item_id.clone(),
+            )
+        };
+        let (job, receipt) = self.transfer_embedded_release(&rel_id, None)?;
+        let mut g = self.inner.lock().unwrap();
+        let snap = g.snapshot.as_mut().unwrap();
+        if let Some(it) = snap.queue.items.iter_mut().find(|it| it.item_id == item_id) {
+            it.status = velru_core::download::QueueItemStatus::Completed;
+            it.job_id = Some(job.job_id.clone());
+            it.durable_offset = job.durable_offset;
+        }
+        Ok((snap.queue.clone(), Some((job, receipt))))
     }
     fn pause_active_transfer(&self) -> Result<(), VelruError> {
         self.inner
@@ -980,6 +1112,17 @@ fn wait_for_network(ctrl: &AppController) {
     panic!("timed out waiting for background network completion");
 }
 
+fn wait_for_queue(ctrl: &AppController) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if ctrl.poll_queue() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for background queue operation");
+}
+
 #[test]
 fn live_helper_embedded_download_resume_and_cancel_work_nonblocking() {
     init_testing();
@@ -1010,6 +1153,9 @@ fn live_helper_embedded_download_resume_and_cancel_work_nonblocking() {
         explicit_acknowledgement: false,
         compatibility_evidence_ids: Vec::new(),
         secure_boot_support: None,
+        restart_reason: None,
+        has_strong_validator: false,
+        resolved_origin: None,
     }];
     let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
     let window = AppWindow::new().expect("AppWindow");
@@ -1069,6 +1215,9 @@ fn live_helper_embedded_download_resume_and_cancel_work_nonblocking() {
             explicit_acknowledgement: false,
             compatibility_evidence_ids: Vec::new(),
             secure_boot_support: None,
+            restart_reason: None,
+            has_strong_validator: false,
+            resolved_origin: None,
         });
     backend.set_fail_transfer(true);
     logic.invoke_start_download();
@@ -1167,7 +1316,18 @@ fn live_helper_wifi_keyboard_and_local_iso_import_work_and_clear_secrets() {
     assert!(backend.calls().iter().any(|c| c == "wifi-offline"));
     logic.invoke_open_local_import_modal();
     assert_eq!(data.get_active_modal().as_str(), "local-import");
+    assert!(data.get_usb_scanning());
+    for _ in 0..100 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(160));
+        slint::platform::update_timers_and_animations();
+        if !data.get_usb_scanning() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(data.get_usb_candidates().row_count(), 2);
     assert_eq!(data.get_modal_input().as_str(), "imports/custom-local.iso");
+    data.set_modal_input(data.get_usb_candidates().row_data(1).unwrap());
     logic.invoke_confirm_local_import();
     wait_for_transfer(&ctrl);
     assert_eq!(data.get_page().as_str(), "verification");
@@ -1175,7 +1335,7 @@ fn live_helper_wifi_keyboard_and_local_iso_import_work_and_clear_secrets() {
     assert!(backend
         .calls()
         .iter()
-        .any(|c| c == "import-local:imports/custom-local.iso:ack=true"));
+        .any(|c| c == "import-local:imports/second.iso:ack=true"));
 }
 
 #[test]
@@ -1255,4 +1415,1307 @@ fn diagnostics_settings_send_the_preview_without_changing_consent() {
     logic.invoke_send_report();
     assert!(!data.get_report_preview().is_empty());
     assert_eq!(events, backend.inner.lock().unwrap().sent);
+}
+
+#[test]
+fn issue_34_ui_resumes_exact_selected_job_and_rejects_stale_rows() {
+    init_testing();
+    let mut stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let release_id = stub.snapshot.catalogue[0].0.release_id.clone();
+    let mk_job = |job_id: &str, durable_offset: u64| JobRecord {
+        schema_version: 1,
+        job_id: job_id.into(),
+        release_id: release_id.clone(),
+        source_url_redacted: "https://example.invalid/os.iso".into(),
+        source_url_fetch: String::new(),
+        expected_size: Some(2_000_000_000),
+        expected_sha256: None,
+        strong_etag: None,
+        durable_offset,
+        state: JobState::Paused,
+        attempts: 1,
+        created_at_unix: 100,
+        updated_at_unix: 100,
+        error_code: None,
+        error_message: Some("network drop".into()),
+        staging_rel_path: format!("downloads/{job_id}.part"),
+        generated_image_name: None,
+        trust_tier: None,
+        verification_method: VerificationMethod::None,
+        signer_fingerprint: None,
+        trusted_catalogue_version: None,
+        explicit_acknowledgement: false,
+        compatibility_evidence_ids: Vec::new(),
+        secure_boot_support: None,
+        restart_reason: None,
+        has_strong_validator: true,
+        resolved_origin: None,
+    };
+    stub.snapshot.jobs = vec![
+        mk_job("job-58pct", 1_160_000_000),
+        mk_job("job-02pct", 40_000_000),
+    ];
+
+    let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
+    let window = AppWindow::new().unwrap();
+    let ctrl = AppController::attach(&window, backend.clone()).unwrap();
+    let logic = window.global::<AppLogic>();
+    let data = window.global::<AppData>();
+
+    // Stale/non-existent row ID must reject cleanly without starting any transfer.
+    logic.invoke_retry_saved_job(
+        "job-does-not-exist".into(),
+        release_id.clone().into(),
+        false,
+    );
+    assert_eq!(data.get_saved_jobs().row_count(), 2);
+    assert!(data.get_global_toast().as_str().contains("stale"));
+
+    // Picking exact 58% partial resumes `job-58pct` and hides it from saved_jobs while active!
+    logic.invoke_retry_saved_job("job-58pct".into(), release_id.clone().into(), false);
+    assert_eq!(
+        data.get_saved_jobs().row_count(),
+        1,
+        "active retry must hide its stale saved card"
+    );
+    wait_for_transfer(&ctrl);
+    let calls = backend.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == &format!("transfer:{release_id}:resume=job-58pct")),
+        "expected exact job-58pct resume call, got {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c.contains("job-02pct")),
+        "must not substitute sibling job-02pct: {calls:?}"
+    );
+}
+
+#[test]
+fn issue_30_transfer_metrics_tracker_computes_accurate_rates_resets_and_eta() {
+    let mut tracker = TransferMetricsTracker::default();
+    let t0 = Duration::from_secs(0);
+
+    // 1. Connecting -> Downloading from 0 (fresh 7%)
+    tracker.on_snapshot(
+        &TransferProgressSnapshot {
+            job_id: Some("job-1".into()),
+            attempt: 1,
+            requested_offset: 0,
+            accepted_offset: Some(0),
+            live_bytes: 0,
+            durable_bytes: 0,
+            expected_total: Some(1_000 * 1024 * 1024),
+            stage: TransferStage::Downloading,
+            restart_reason: None,
+            active_source: Some("cdimage.debian.org".into()),
+        },
+        t0,
+    );
+    assert_eq!(tracker.rate_label(t0), "Measuring speed...");
+
+    tracker.on_snapshot(
+        &TransferProgressSnapshot {
+            job_id: Some("job-1".into()),
+            attempt: 1,
+            requested_offset: 0,
+            accepted_offset: Some(0),
+            live_bytes: 35 * 1024 * 1024,
+            durable_bytes: 16 * 1024 * 1024,
+            expected_total: Some(1_000 * 1024 * 1024),
+            stage: TransferStage::Downloading,
+            restart_reason: None,
+            active_source: Some("cdimage.debian.org".into()),
+        },
+        Duration::from_millis(1_000),
+    );
+    tracker.on_snapshot(
+        &TransferProgressSnapshot {
+            job_id: Some("job-1".into()),
+            attempt: 1,
+            requested_offset: 0,
+            accepted_offset: Some(0),
+            live_bytes: 70 * 1024 * 1024,
+            durable_bytes: 64 * 1024 * 1024,
+            expected_total: Some(1_000 * 1024 * 1024),
+            stage: TransferStage::Downloading,
+            restart_reason: None,
+            active_source: Some("cdimage.debian.org".into()),
+        },
+        Duration::from_millis(2_000),
+    );
+    assert_eq!(tracker.percent(), 7);
+    let label = tracker.rate_label(Duration::from_millis(2_000));
+    assert!(
+        label.contains("35.0 MiB/s") && label.contains("ETA"),
+        "got {label}"
+    );
+
+    // 2. Resume at 70 MiB (7%) -> 50%: rate excludes preexisting 70 MiB bytes!
+    let t_res = Duration::from_secs(10);
+    tracker.on_snapshot(
+        &TransferProgressSnapshot {
+            job_id: Some("job-1".into()),
+            attempt: 2,
+            requested_offset: 70 * 1024 * 1024,
+            accepted_offset: Some(70 * 1024 * 1024),
+            live_bytes: 70 * 1024 * 1024,
+            durable_bytes: 70 * 1024 * 1024,
+            expected_total: Some(1_000 * 1024 * 1024),
+            stage: TransferStage::Downloading,
+            restart_reason: None,
+            active_source: Some("cdimage.debian.org".into()),
+        },
+        t_res,
+    );
+    assert_eq!(tracker.rate_label(t_res), "Measuring speed...");
+    tracker.on_snapshot(
+        &TransferProgressSnapshot {
+            job_id: Some("job-1".into()),
+            attempt: 2,
+            requested_offset: 70 * 1024 * 1024,
+            accepted_offset: Some(70 * 1024 * 1024),
+            live_bytes: 80 * 1024 * 1024,
+            durable_bytes: 70 * 1024 * 1024,
+            expected_total: Some(1_000 * 1024 * 1024),
+            stage: TransferStage::Downloading,
+            restart_reason: None,
+            active_source: Some("cdimage.debian.org".into()),
+        },
+        t_res + Duration::from_secs(1),
+    );
+    let label_res = tracker.rate_label(t_res + Duration::from_secs(1));
+    assert!(
+        label_res.starts_with("10.0 MiB/s"),
+        "expected ~10 MiB/s excluding preexisting 70 MiB, got {label_res}"
+    );
+
+    // 3. Stall detection after 3s without progress
+    tracker.on_snapshot(
+        &TransferProgressSnapshot {
+            job_id: Some("job-1".into()),
+            attempt: 2,
+            requested_offset: 70 * 1024 * 1024,
+            accepted_offset: Some(70 * 1024 * 1024),
+            live_bytes: 80 * 1024 * 1024,
+            durable_bytes: 70 * 1024 * 1024,
+            expected_total: Some(1_000 * 1024 * 1024),
+            stage: TransferStage::Downloading,
+            restart_reason: None,
+            active_source: Some("cdimage.debian.org".into()),
+        },
+        t_res + Duration::from_secs(4),
+    );
+    assert_eq!(
+        tracker.rate_label(t_res + Duration::from_secs(4)),
+        "0.0 MiB/s · stalled"
+    );
+
+    // 4. HTTP 200 fallback resets offset to 0 & preserves restart_reason, then unknown total
+    tracker.on_snapshot(
+        &TransferProgressSnapshot {
+            job_id: Some("job-2-unknown".into()),
+            attempt: 1,
+            requested_offset: 1024,
+            accepted_offset: Some(0),
+            live_bytes: 512 * 1024,
+            durable_bytes: 0,
+            expected_total: None,
+            stage: TransferStage::Downloading,
+            restart_reason: Some("Server restarted at 0 B (HTTP 200).".into()),
+            active_source: Some("mirror.example".into()),
+        },
+        t_res + Duration::from_secs(5),
+    );
+    assert!(!tracker.total_known());
+    assert!(tracker.transferred_label().contains("total unknown"));
+    assert!(tracker.status_note().contains("HTTP 200"));
+    assert_eq!(format_bytes_binary(512), "512 B");
+    assert_eq!(format_bytes_binary(1536), "1.5 KiB");
+    assert_eq!(format_bytes_binary(2 * 1024 * 1024), "2.0 MiB");
+    assert_eq!(format_bytes_binary(3 * 1024 * 1024 * 1024), "3.00 GiB");
+}
+
+#[test]
+fn issue_22_and_27_offline_supersedes_scan_and_wifi_password_reveal_resets_cleanly() {
+    init_testing();
+    let stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
+    let window = AppWindow::new().unwrap();
+    let ctrl = AppController::attach(&window, backend.clone()).unwrap();
+    let logic = window.global::<AppLogic>();
+    let data = window.global::<AppData>();
+
+    // #27: Password reveal resets deterministically on close / reopen / open-AP switch.
+    logic.invoke_open_wifi_modal();
+    assert_eq!(data.get_active_modal().as_str(), "wifi");
+    assert!(!data.get_show_wifi_password());
+    data.set_modal_input("secret-passphrase".into());
+    data.set_show_wifi_password(true);
+    assert!(data.get_show_wifi_password());
+    logic.invoke_close_modal();
+    assert_eq!(data.get_active_modal().as_str(), "none");
+    assert!(data.get_modal_input().is_empty());
+    assert!(
+        !data.get_show_wifi_password(),
+        "reveal state must reset on modal close"
+    );
+
+    logic.invoke_connect_wifi_ssid("LabNet".into());
+    assert!(
+        !data.get_show_wifi_password(),
+        "reopened Wi-Fi modal must default masked"
+    );
+    data.set_show_wifi_password(true);
+    logic.invoke_connect_wifi_ssid("OpenGuest".into());
+    assert_eq!(data.get_wifi_security().as_str(), "open");
+    assert!(!data.get_show_wifi_password());
+    logic.invoke_close_modal();
+
+    // #22: Selecting Offline while a Scan is running immediately marks Offline & drops stale scan.
+    logic.invoke_refresh_network();
+    assert!(data.get_network_busy());
+    logic.invoke_set_network("Offline".into());
+    assert_eq!(data.get_network_state().as_str(), "Offline");
+    wait_for_network(&ctrl);
+    assert_eq!(data.get_network_state().as_str(), "Offline");
+    // Offline blocks starting a download even on verified live USB.
+    logic.invoke_start_download();
+    assert!(data.get_global_toast().as_str().contains("network"));
+    assert_eq!(data.get_page().as_str(), "setup");
+}
+
+#[test]
+fn issue_24_restart_and_power_reject_overlap_and_never_replay_on_failure() {
+    init_testing();
+    let mut stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    stub.snapshot.library.push(ImageReceipt {
+        schema_version: 1,
+        image_id: "img-live-1".into(),
+        release_id: stub.snapshot.catalogue[0].0.release_id.clone(),
+        generated_name: "debian-live-13.6.0-amd64-standard.iso".into(),
+        size_bytes: 2_000_000_000,
+        actual_sha256: "a".repeat(64),
+        trust_tier: TrustTier::PublisherVerified,
+        verification_method: VerificationMethod::OpenPgpChecksumFile,
+        signer_fingerprint: Some("AABB".into()),
+        trusted_catalogue_version: Some(1),
+        verified_at_unix: 100,
+        explicit_acknowledgement: false,
+        compatibility_evidence_ids: Vec::new(),
+        secure_boot_support: None,
+    });
+    let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
+    let window = AppWindow::new().unwrap();
+    let ctrl = AppController::attach(&window, backend.clone()).unwrap();
+    let logic = window.global::<AppLogic>();
+    let data = window.global::<AppData>();
+
+    // Open power modal during active network scan -> must be blocked cleanly.
+    logic.invoke_refresh_network();
+    assert!(data.get_network_busy());
+    logic.invoke_open_restart_modal();
+    assert_eq!(data.get_active_modal().as_str(), "none");
+    logic.invoke_open_power_modal(false);
+    assert_eq!(data.get_active_modal().as_str(), "none");
+    wait_for_network(&ctrl);
+
+    // Trigger poweroff and attempt overlapping second trigger before first finishes -> single helper call, no replay!
+    logic.invoke_open_power_modal(false);
+    assert_eq!(data.get_active_modal().as_str(), "power");
+    logic.invoke_confirm_power();
+    assert_eq!(data.get_operation().as_str(), "Powering off");
+    logic.invoke_open_power_modal(true);
+    assert_eq!(data.get_active_modal().as_str(), "none");
+    logic.invoke_confirm_power();
+    wait_for_network(&ctrl);
+    assert!(data.get_toast_error());
+    assert_eq!(
+        backend
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("power:"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn issue_33_ui_persistent_queue_runs_sequentially_and_supports_reorder_pause_discard() {
+    init_testing();
+    let stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 25_000_000_000);
+    let r1 = stub.snapshot.catalogue[0].0.release_id.clone();
+    let r2 = stub.snapshot.catalogue[1].0.release_id.clone();
+    let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
+    let window = AppWindow::new().unwrap();
+    let ctrl = AppController::attach(&window, backend.clone()).unwrap();
+    let logic = window.global::<AppLogic>();
+    let data = window.global::<AppData>();
+
+    // Start paused so we can queue two items and reorder cleanly before draining sequentially.
+    logic.invoke_queue_pause_toggle();
+    wait_for_queue(&ctrl);
+    assert!(data.get_queue_paused());
+    logic.invoke_queue_add(r1.clone().into());
+    wait_for_queue(&ctrl);
+    logic.invoke_queue_add(r2.clone().into());
+    wait_for_queue(&ctrl);
+    assert_eq!(data.get_queue_items().row_count(), 2);
+
+    // Move second item up before resuming.
+    logic.invoke_queue_move("q-2".into(), true);
+    wait_for_queue(&ctrl);
+    assert_eq!(
+        data.get_queue_items()
+            .row_data(0)
+            .unwrap()
+            .release_id
+            .as_str(),
+        r2.as_str()
+    );
+
+    // Resuming runs q-2 then automatically advances sequentially to q-1!
+    logic.invoke_queue_pause_toggle();
+    wait_for_queue(&ctrl);
+    let start = Instant::now();
+    while !data.get_job_state().is_empty() && data.get_job_state() != "none" {
+        ctrl.poll_transfer();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let transfers: Vec<String> = backend
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("transfer:"))
+        .collect();
+    assert_eq!(
+        transfers,
+        vec![
+            format!("transfer:{r2}:resume=none"),
+            format!("transfer:{r1}:resume=none"),
+        ]
+    );
+    logic.invoke_queue_item_action("q-2".into(), "discard".into());
+    wait_for_queue(&ctrl);
+    assert_eq!(data.get_queue_items().row_count(), 1);
+}
+
+#[test]
+fn issue_24_reboot_deadline_explicit_cancellation_and_unresolved_guard() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Condvar;
+    use velru_ui::controller::UiClock;
+
+    struct FakeClock {
+        ms: AtomicU64,
+    }
+    impl FakeClock {
+        fn new() -> Self {
+            Self {
+                ms: AtomicU64::new(0),
+            }
+        }
+        fn advance(&self, d: Duration) {
+            self.ms.fetch_add(d.as_millis() as u64, Ordering::SeqCst);
+        }
+    }
+    impl UiClock for FakeClock {
+        fn now(&self) -> Duration {
+            Duration::from_millis(self.ms.load(Ordering::SeqCst))
+        }
+    }
+
+    struct Gate {
+        lock: Mutex<bool>,
+        cv: Condvar,
+    }
+    impl Gate {
+        fn new(open: bool) -> Self {
+            Self {
+                lock: Mutex::new(open),
+                cv: Condvar::new(),
+            }
+        }
+        fn wait(&self) {
+            let mut g = self.lock.lock().unwrap();
+            while !*g {
+                g = self.cv.wait(g).unwrap();
+            }
+        }
+        fn open(&self) {
+            *self.lock.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+        fn close(&self) {
+            *self.lock.lock().unwrap() = false;
+        }
+    }
+
+    struct DelayedPowerBackend {
+        inner: StubBackend,
+        prepare_gate: Arc<Gate>,
+        confirm_gate: Arc<Gate>,
+        prepare_calls: Arc<AtomicU64>,
+        confirm_calls: Arc<AtomicU64>,
+    }
+
+    impl VelruBackend for DelayedPowerBackend {
+        fn snapshot(&self) -> Result<SystemSnapshot, VelruError> {
+            self.inner.snapshot()
+        }
+        fn reconcile_usb(&self) -> Result<ReconcileOutcome, VelruError> {
+            self.inner.reconcile_usb()
+        }
+        fn verify_image(&self, id: &str) -> Result<ImageReceipt, VelruError> {
+            self.inner.verify_image(id)
+        }
+        fn prepare_boot_plan(
+            &self,
+            image_id: &str,
+            experimental_default: bool,
+        ) -> Result<BootPlan, VelruError> {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            self.prepare_gate.wait();
+            self.inner.prepare_boot_plan(image_id, experimental_default)
+        }
+        fn confirm_reboot(&self, plan_id: &str, dry_run: bool) -> Result<BootPlan, VelruError> {
+            self.confirm_calls.fetch_add(1, Ordering::SeqCst);
+            self.confirm_gate.wait();
+            self.inner.confirm_reboot(plan_id, dry_run)
+        }
+        fn transfer_embedded_release(
+            &self,
+            r: &str,
+            j: Option<&str>,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            self.inner.transfer_embedded_release(r, j)
+        }
+        fn import_custom_url(
+            &self,
+            u: &str,
+            h: Option<&str>,
+            a: bool,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            self.inner.import_custom_url(u, h, a)
+        }
+        fn list_local_isos(&self) -> Result<Vec<String>, VelruError> {
+            self.inner.list_local_isos()
+        }
+        fn import_local_iso(
+            &self,
+            p: &str,
+            h: Option<&str>,
+            a: bool,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            self.inner.import_local_iso(p, h, a)
+        }
+        fn cancel_job(&self, j: &str) -> Result<JobRecord, VelruError> {
+            self.inner.cancel_job(j)
+        }
+        fn transfer_progress(&self) -> Result<u64, VelruError> {
+            self.inner.transfer_progress()
+        }
+        fn pause_active_transfer(&self) -> Result<(), VelruError> {
+            self.inner.pause_active_transfer()
+        }
+        fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
+            self.inner.network_status()
+        }
+        fn connect_wifi(&self, s: &str, p: String) -> Result<(), VelruError> {
+            self.inner.connect_wifi(s, p)
+        }
+        fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError> {
+            self.inner.disconnect_wifi_or_offline()
+        }
+        fn apply_keyboard_layout(&self, l: &str) -> Result<String, VelruError> {
+            self.inner.apply_keyboard_layout(l)
+        }
+    }
+
+    init_testing();
+    let mut stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    stub.snapshot.library.push(ImageReceipt {
+        schema_version: 1,
+        image_id: "img-live-reboot".into(),
+        release_id: stub.snapshot.catalogue[0].0.release_id.clone(),
+        generated_name: "debian-live.iso".into(),
+        size_bytes: 2_000_000_000,
+        actual_sha256: "a".repeat(64),
+        trust_tier: TrustTier::PublisherVerified,
+        verification_method: VerificationMethod::OpenPgpChecksumFile,
+        signer_fingerprint: Some("AABB".into()),
+        trusted_catalogue_version: Some(1),
+        verified_at_unix: 100,
+        explicit_acknowledgement: false,
+        compatibility_evidence_ids: Vec::new(),
+        secure_boot_support: None,
+    });
+    let prepare_gate = Arc::new(Gate::new(false));
+    let confirm_gate = Arc::new(Gate::new(true));
+    let prepare_calls = Arc::new(AtomicU64::new(0));
+    let confirm_calls = Arc::new(AtomicU64::new(0));
+    let backend = Arc::new(DelayedPowerBackend {
+        inner: stub,
+        prepare_gate: Arc::clone(&prepare_gate),
+        confirm_gate: Arc::clone(&confirm_gate),
+        prepare_calls: Arc::clone(&prepare_calls),
+        confirm_calls: Arc::clone(&confirm_calls),
+    });
+    let clock = Arc::new(FakeClock::new());
+    let window = AppWindow::new().unwrap();
+    let ctrl = AppController::attach_with_clock(&window, backend.clone(), clock.clone()).unwrap();
+    let logic = window.global::<AppLogic>();
+    let data = window.global::<AppData>();
+
+    // Scenario A: prepare_boot_plan stalls past the size-adjusted deadline, UI times out, then prepare_boot_plan returns valid plan.
+    // Assert ZERO confirm_reboot calls!
+    logic.invoke_view_evidence("img-live-reboot".into());
+    logic.invoke_open_restart_modal();
+    assert_eq!(data.get_active_modal().as_str(), "restart");
+    logic.invoke_confirm_restart();
+    let spin = Instant::now();
+    while prepare_calls.load(Ordering::SeqCst) == 0 {
+        assert!(spin.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    clock.advance(Duration::from_secs(36));
+    assert!(
+        !ctrl.poll_network(),
+        "two hashes of a large image need more than the ordinary power timeout"
+    );
+    clock.advance(Duration::from_secs(477));
+    assert!(
+        ctrl.poll_network(),
+        "the 512-second verification budget must expire"
+    );
+    let toast_expired = data.get_global_toast().to_string();
+    assert!(
+        toast_expired.to_lowercase().contains("before submitting")
+            || toast_expired.to_lowercase().contains("preparation"),
+        "must distinguish expired preparation from submitted request: {toast_expired}"
+    );
+    // Unblock delayed prepare_boot_plan (returning a valid BootPlan after deadline).
+    prepare_gate.open();
+    std::thread::sleep(Duration::from_millis(50));
+    ctrl.poll_network();
+    assert_eq!(
+        confirm_calls.load(Ordering::SeqCst),
+        0,
+        "expired preparation must NEVER issue confirm_reboot!"
+    );
+
+    // Scenario B: Expired preparation was safe (not submitted), so retry within 35s succeeds ONCE.
+    confirm_gate.close();
+    // Wait briefly if worker cleanup needed, then start timely retry where prepare succeeds quickly,
+    // and confirm blocks for Scenario B OR let Scenario B test timely success first:
+    confirm_gate.open();
+    logic.invoke_open_restart_modal();
+    assert_eq!(
+        data.get_active_modal().as_str(),
+        "restart",
+        "safe expired preparation should allow retry"
+    );
+    logic.invoke_confirm_restart();
+    wait_for_network(&ctrl);
+    assert_eq!(confirm_calls.load(Ordering::SeqCst), 1);
+    assert!(!data.get_toast_error());
+
+    // Scenario C: Lost acknowledgement during confirm_reboot -> timeout while confirm is in-flight
+    // marks request UNRESOLVED and prevents any duplicate/replay confirm_reboot!
+    confirm_gate.close();
+    logic.invoke_open_restart_modal();
+    assert_eq!(data.get_active_modal().as_str(), "restart");
+    logic.invoke_confirm_restart();
+    let spin2 = Instant::now();
+    while confirm_calls.load(Ordering::SeqCst) < 2 {
+        assert!(spin2.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    clock.advance(Duration::from_secs(513));
+    assert!(ctrl.poll_network());
+    let toast_unknown = data.get_global_toast().to_string().to_lowercase();
+    assert!(
+        toast_unknown.contains("already") || toast_unknown.contains("unknown") || toast_unknown.contains("submitted"),
+        "lost acknowledgement after submit must warn about already submitted/unknown outcome: {toast_unknown}"
+    );
+    // Retrying while unresolved MUST be blocked (no duplicate reboot!).
+    logic.invoke_open_restart_modal();
+    assert_eq!(
+        data.get_active_modal().as_str(),
+        "none",
+        "unresolved submitted power request must block duplicate modal"
+    );
+    logic.invoke_confirm_restart();
+    confirm_gate.open();
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        confirm_calls.load(Ordering::SeqCst),
+        2,
+        "lost acknowledgement must never replay confirm_reboot"
+    );
+}
+
+#[test]
+fn issue_34_and_30_missing_job_shows_stale_without_fallback_and_ignores_other_job_progress() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Condvar;
+
+    struct StaleRaceBackend {
+        snapshot: Mutex<SystemSnapshot>,
+        calls: Mutex<Vec<String>>,
+        transfer_entered: (Mutex<bool>, Condvar),
+        transfer_release: (Mutex<bool>, Condvar),
+        drop_job_a_on_enter: AtomicBool,
+        progress_snap: Mutex<Option<TransferProgressSnapshot>>,
+    }
+
+    impl StaleRaceBackend {
+        fn mk_job(rel: &str, id: &str, off: u64) -> JobRecord {
+            JobRecord {
+                schema_version: 1,
+                job_id: id.into(),
+                release_id: rel.into(),
+                source_url_redacted: "https://example.invalid/os.iso".into(),
+                source_url_fetch: String::new(),
+                expected_size: Some(2_000_000_000),
+                expected_sha256: None,
+                strong_etag: None,
+                durable_offset: off,
+                state: JobState::Paused,
+                attempts: 1,
+                created_at_unix: 100,
+                updated_at_unix: 100,
+                error_code: None,
+                error_message: Some("drop".into()),
+                staging_rel_path: format!("downloads/{id}.part"),
+                generated_image_name: None,
+                trust_tier: None,
+                verification_method: VerificationMethod::None,
+                signer_fingerprint: None,
+                trusted_catalogue_version: None,
+                explicit_acknowledgement: false,
+                compatibility_evidence_ids: Vec::new(),
+                secure_boot_support: None,
+                restart_reason: None,
+                has_strong_validator: true,
+                resolved_origin: Some("https://example.invalid".into()),
+            }
+        }
+    }
+
+    impl VelruBackend for StaleRaceBackend {
+        fn snapshot(&self) -> Result<SystemSnapshot, VelruError> {
+            Ok(self.snapshot.lock().unwrap().clone())
+        }
+        fn reconcile_usb(&self) -> Result<ReconcileOutcome, VelruError> {
+            StubBackend::host_preview().reconcile_usb()
+        }
+        fn verify_image(&self, id: &str) -> Result<ImageReceipt, VelruError> {
+            StubBackend::host_preview().verify_image(id)
+        }
+        fn prepare_boot_plan(&self, id: &str, exp: bool) -> Result<BootPlan, VelruError> {
+            StubBackend::host_preview().prepare_boot_plan(id, exp)
+        }
+        fn confirm_reboot(&self, id: &str, d: bool) -> Result<BootPlan, VelruError> {
+            StubBackend::host_preview().confirm_reboot(id, d)
+        }
+        fn transfer_embedded_release(
+            &self,
+            rel: &str,
+            resume_job_id: Option<&str>,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            self.calls.lock().unwrap().push(format!(
+                "transfer:{rel}:resume={}",
+                resume_job_id.unwrap_or("none")
+            ));
+            if self.drop_job_a_on_enter.swap(false, Ordering::SeqCst) {
+                self.snapshot
+                    .lock()
+                    .unwrap()
+                    .jobs
+                    .retain(|j| j.job_id != "job-A");
+            }
+            {
+                let (m, cv) = &self.transfer_entered;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (m, cv) = &self.transfer_release;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            Err(VelruError::new(
+                ErrorCode::StreamInterrupted,
+                "simulated failure after A deleted",
+            ))
+        }
+        fn transfer_progress(&self) -> Result<u64, VelruError> {
+            Ok(0)
+        }
+        fn transfer_progress_snapshot(&self) -> Result<TransferProgressSnapshot, VelruError> {
+            Ok(self
+                .progress_snap
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default())
+        }
+        fn import_custom_url(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: bool,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            unreachable!()
+        }
+        fn list_local_isos(&self) -> Result<Vec<String>, VelruError> {
+            Ok(vec![])
+        }
+        fn import_local_iso(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: bool,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            unreachable!()
+        }
+        fn cancel_job(&self, _: &str) -> Result<JobRecord, VelruError> {
+            unreachable!()
+        }
+        fn pause_active_transfer(&self) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
+            Ok(NetworkStatusSummary {
+                nm_available: true,
+                kind: NetworkConnectionKind::Ethernet,
+                active_wifi_ssid: None,
+                wifi_networks: vec![],
+            })
+        }
+        fn connect_wifi(&self, _: &str, _: String) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn apply_keyboard_layout(&self, _: &str) -> Result<String, VelruError> {
+            Ok("us".into())
+        }
+    }
+
+    init_testing();
+    let mut stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let rel = stub.snapshot.catalogue[0].0.release_id.clone();
+    stub.snapshot.jobs = vec![
+        StaleRaceBackend::mk_job(&rel, "job-A", 1_160_000_000), // 58%
+        StaleRaceBackend::mk_job(&rel, "job-B", 40_000_000),    // 2%
+    ];
+    let calls_seen = Arc::new(AtomicU64::new(0));
+    let _ = calls_seen;
+    let backend = Arc::new(StaleRaceBackend {
+        snapshot: Mutex::new(stub.snapshot),
+        calls: Mutex::new(Vec::new()),
+        transfer_entered: (Mutex::new(false), Condvar::new()),
+        transfer_release: (Mutex::new(false), Condvar::new()),
+        drop_job_a_on_enter: AtomicBool::new(true),
+        progress_snap: Mutex::new(None),
+    });
+    let window = AppWindow::new().unwrap();
+    let ctrl = AppController::attach(&window, backend.clone()).unwrap();
+    let logic = window.global::<AppLogic>();
+    let data = window.global::<AppData>();
+
+    // 1. Click retry on job-A (58%); backend deletes job-A while transfer is in-flight, then fails!
+    logic.invoke_retry_saved_job("job-A".into(), rel.clone().into(), false);
+    {
+        let (m, cv) = &backend.transfer_entered;
+        let mut g = m.lock().unwrap();
+        while !*g {
+            g = cv.wait(g).unwrap();
+        }
+    }
+    {
+        let (m, cv) = &backend.transfer_release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    wait_for_transfer(&ctrl);
+    // Must show stale state and MUST NOT substitute job-B (2%) onto the active Retry card!
+    let calls_before_retry = backend.calls.lock().unwrap().len();
+    logic.invoke_retry_download();
+    std::thread::sleep(Duration::from_millis(30));
+    let calls_after_retry = backend.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls_after_retry.len(),
+        calls_before_retry,
+        "clicking active Retry after A vanished must require reselection and NEVER target B: {calls_after_retry:?}"
+    );
+    assert!(
+        !calls_after_retry.iter().any(|c| c.contains("job-B")),
+        "active Retry targeted sibling job-B: {calls_after_retry:?}"
+    );
+
+    // 2. #30: Now select job-B (2%), inject delayed progress from job-A (58%), and verify UI ignores job-A!
+    *backend.transfer_entered.0.lock().unwrap() = false;
+    *backend.transfer_release.0.lock().unwrap() = false;
+    *backend.progress_snap.lock().unwrap() = Some(TransferProgressSnapshot {
+        job_id: Some("job-A".into()),
+        attempt: 1,
+        requested_offset: 0,
+        accepted_offset: Some(0),
+        live_bytes: 1_160_000_000,
+        durable_bytes: 1_160_000_000,
+        expected_total: Some(2_000_000_000),
+        stage: TransferStage::Downloading,
+        restart_reason: None,
+        active_source: Some("stale-mirror".into()),
+    });
+    logic.invoke_retry_saved_job("job-B".into(), rel.into(), false);
+    {
+        let (m, cv) = &backend.transfer_entered;
+        let mut g = m.lock().unwrap();
+        while !*g {
+            g = cv.wait(g).unwrap();
+        }
+    }
+    // Pump several poll ticks so background progress poll executes and delivers stale job-A snapshot.
+    for _ in 0..8 {
+        ctrl.poll_transfer();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        data.get_job_percent(),
+        2,
+        "stale progress snapshot from job-A must NEVER overwrite job-B's 2% progress!"
+    );
+    assert!(
+        !data.get_job_transferred_label().contains("1.08 GiB")
+            && !data.get_job_transferred_label().contains("1.1"),
+        "stale bytes from job-A polluted job-B label: {}",
+        data.get_job_transferred_label()
+    );
+    {
+        let (m, cv) = &backend.transfer_release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    wait_for_transfer(&ctrl);
+}
+
+#[test]
+fn issue_22_and_23_abandoned_connect_worker_never_activates_overlaps_or_leaks_traffic() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Condvar;
+    use velru_core::telemetry::TelemetryEventV2;
+    use velru_ui::backend::Delivery;
+
+    struct ConcurrencyTrack {
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        activations: AtomicUsize,
+        link_calls: AtomicUsize,
+        temp_profiles: AtomicUsize,
+        system_links_intact: AtomicBool,
+        outbound_calls: AtomicUsize,
+        power_calls: AtomicUsize,
+        connect_entered: (Mutex<bool>, Condvar),
+        connect_release: (Mutex<bool>, Condvar),
+        snapshot: SystemSnapshot,
+    }
+
+    struct DelayConnectBackend(Arc<ConcurrencyTrack>);
+    impl DelayConnectBackend {
+        fn enter_cmd(&self) {
+            let cur = self.0.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut max = self.0.max_in_flight.load(Ordering::SeqCst);
+            while cur > max {
+                match self.0.max_in_flight.compare_exchange(
+                    max,
+                    cur,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(v) => max = v,
+                }
+            }
+        }
+        fn leave_cmd(&self) {
+            self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl VelruBackend for DelayConnectBackend {
+        fn snapshot(&self) -> Result<SystemSnapshot, VelruError> {
+            Ok(self.0.snapshot.clone())
+        }
+        fn reconcile_usb(&self) -> Result<ReconcileOutcome, VelruError> {
+            StubBackend::host_preview().reconcile_usb()
+        }
+        fn verify_image(&self, id: &str) -> Result<ImageReceipt, VelruError> {
+            StubBackend::host_preview().verify_image(id)
+        }
+        fn prepare_boot_plan(&self, id: &str, exp: bool) -> Result<BootPlan, VelruError> {
+            StubBackend::host_preview().prepare_boot_plan(id, exp)
+        }
+        fn confirm_reboot(&self, id: &str, d: bool) -> Result<BootPlan, VelruError> {
+            StubBackend::host_preview().confirm_reboot(id, d)
+        }
+        fn system_power(&self, _: bool, _: bool) -> Result<(), VelruError> {
+            self.enter_cmd();
+            self.0.power_calls.fetch_add(1, Ordering::SeqCst);
+            self.leave_cmd();
+            Ok(())
+        }
+        fn transfer_embedded_release(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            unreachable!()
+        }
+        fn import_custom_url(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: bool,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            unreachable!()
+        }
+        fn list_local_isos(&self) -> Result<Vec<String>, VelruError> {
+            Ok(vec![])
+        }
+        fn import_local_iso(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: bool,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            unreachable!()
+        }
+        fn cancel_job(&self, _: &str) -> Result<JobRecord, VelruError> {
+            unreachable!()
+        }
+        fn transfer_progress(&self) -> Result<u64, VelruError> {
+            Ok(0)
+        }
+        fn pause_active_transfer(&self) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
+            self.enter_cmd();
+            self.leave_cmd();
+            Ok(NetworkStatusSummary {
+                nm_available: true,
+                kind: NetworkConnectionKind::Ethernet,
+                active_wifi_ssid: None,
+                wifi_networks: vec![WifiAccessPoint {
+                    ssid: "LabNet".into(),
+                    signal: 80,
+                    security: "WPA2".into(),
+                    active: false,
+                }],
+            })
+        }
+        fn link_status(&self) -> Result<NetworkStatusSummary, VelruError> {
+            self.enter_cmd();
+            self.0.link_calls.fetch_add(1, Ordering::SeqCst);
+            self.leave_cmd();
+            self.network_status()
+        }
+        fn connect_wifi(&self, _: &str, _: String) -> Result<(), VelruError> {
+            self.connect_wifi_cancellable("", String::new(), &AtomicBool::new(false))
+        }
+        fn connect_wifi_cancellable(
+            &self,
+            _: &str,
+            _: String,
+            cancel: &AtomicBool,
+        ) -> Result<(), VelruError> {
+            self.enter_cmd();
+            // Allocate attempted temp profile.
+            self.0.temp_profiles.fetch_add(1, Ordering::SeqCst);
+            {
+                let (m, cv) = &self.0.connect_entered;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (m, cv) = &self.0.connect_release;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            if cancel.load(Ordering::SeqCst) {
+                // Clean up only temporary profile while keeping system links intact.
+                self.0.temp_profiles.fetch_sub(1, Ordering::SeqCst);
+                self.leave_cmd();
+                return Err(VelruError::new(
+                    ErrorCode::CommitInterrupted,
+                    "cancelled before activation",
+                ));
+            }
+            self.0.activations.fetch_add(1, Ordering::SeqCst);
+            self.leave_cmd();
+            Ok(())
+        }
+        fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError> {
+            self.enter_cmd();
+            // Existing system links stay intact!
+            assert!(self.0.system_links_intact.load(Ordering::SeqCst));
+            self.leave_cmd();
+            Ok(())
+        }
+        fn apply_keyboard_layout(&self, _: &str) -> Result<String, VelruError> {
+            Ok("us".into())
+        }
+        fn send_telemetry(&self, _: &TelemetryEventV2) -> Delivery {
+            self.0.outbound_calls.fetch_add(1, Ordering::SeqCst);
+            Delivery::Accepted
+        }
+    }
+
+    init_testing();
+    let stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let track = Arc::new(ConcurrencyTrack {
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+        activations: AtomicUsize::new(0),
+        link_calls: AtomicUsize::new(0),
+        temp_profiles: AtomicUsize::new(0),
+        system_links_intact: AtomicBool::new(true),
+        outbound_calls: AtomicUsize::new(0),
+        power_calls: AtomicUsize::new(0),
+        connect_entered: (Mutex::new(false), Condvar::new()),
+        connect_release: (Mutex::new(false), Condvar::new()),
+        snapshot: stub.snapshot,
+    });
+    let backend = Arc::new(DelayConnectBackend(Arc::clone(&track)));
+    let window = AppWindow::new().unwrap();
+    let ctrl = AppController::attach(&window, backend).unwrap();
+    let logic = window.global::<AppLogic>();
+    let data = window.global::<AppData>();
+
+    // Start Wi-Fi connect that stalls before activation.
+    logic.invoke_connect_wifi_ssid("LabNet".into());
+    data.set_modal_input("secret123".into());
+    logic.invoke_confirm_wifi_modal();
+    {
+        let (m, cv) = &track.connect_entered;
+        let mut g = m.lock().unwrap();
+        while !*g {
+            g = cv.wait(g).unwrap();
+        }
+    }
+
+    // Switch Offline, then immediately attempt Retry + Power while delayed worker is winding down.
+    logic.invoke_set_network("Offline".into());
+    assert_eq!(data.get_network_state().as_str(), "Offline");
+    logic.invoke_refresh_network();
+    logic.invoke_open_power_modal(false);
+    assert_eq!(
+        data.get_active_modal().as_str(),
+        "none",
+        "power modal must wait while cancelled network worker is still winding down"
+    );
+
+    // Unblock delayed worker cleanly.
+    {
+        let (m, cv) = &track.connect_release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let spin = Instant::now();
+    while track.in_flight.load(Ordering::SeqCst) > 0 {
+        assert!(spin.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    ctrl.poll_network();
+
+    assert_eq!(
+        track.activations.load(Ordering::SeqCst),
+        0,
+        "abandoned connect worker must NEVER perform late profile activation!"
+    );
+    assert_eq!(
+        track.link_calls.load(Ordering::SeqCst),
+        0,
+        "abandoned connect worker must NEVER call link_status!"
+    );
+    assert_eq!(
+        track.max_in_flight.load(Ordering::SeqCst),
+        1,
+        "network commands must NEVER overlap concurrently!"
+    );
+    assert_eq!(
+        track.temp_profiles.load(Ordering::SeqCst),
+        0,
+        "attempted temporary profile must be cleaned up"
+    );
+    assert_eq!(
+        track.outbound_calls.load(Ordering::SeqCst),
+        0,
+        "Offline state must forbid outbound traffic"
+    );
+
+    // Once cancelled worker has exited cleanly, Power works!
+    logic.invoke_open_power_modal(false);
+    assert_eq!(data.get_active_modal().as_str(), "power");
+    logic.invoke_confirm_power();
+    wait_for_network(&ctrl);
+    assert_eq!(track.power_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn issue_33_ui_async_queue_timeout_and_pause_failure_surface_cleanly() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Condvar;
+    use velru_core::download::{DownloadQueue, QueueMutation};
+    use velru_ui::controller::UiClock;
+
+    struct FakeClock(AtomicU64);
+    impl UiClock for FakeClock {
+        fn now(&self) -> Duration {
+            Duration::from_millis(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    struct FailPauseAndSlowQueueBackend {
+        inner: StubBackend,
+        fail_pause: std::sync::atomic::AtomicBool,
+        slow_gate: (Mutex<bool>, Condvar),
+    }
+    impl VelruBackend for FailPauseAndSlowQueueBackend {
+        fn snapshot(&self) -> Result<SystemSnapshot, VelruError> {
+            self.inner.snapshot()
+        }
+        fn reconcile_usb(&self) -> Result<ReconcileOutcome, VelruError> {
+            self.inner.reconcile_usb()
+        }
+        fn verify_image(&self, id: &str) -> Result<ImageReceipt, VelruError> {
+            self.inner.verify_image(id)
+        }
+        fn prepare_boot_plan(&self, id: &str, exp: bool) -> Result<BootPlan, VelruError> {
+            self.inner.prepare_boot_plan(id, exp)
+        }
+        fn confirm_reboot(&self, id: &str, d: bool) -> Result<BootPlan, VelruError> {
+            self.inner.confirm_reboot(id, d)
+        }
+        fn transfer_embedded_release(
+            &self,
+            r: &str,
+            j: Option<&str>,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            self.inner.transfer_embedded_release(r, j)
+        }
+        fn import_custom_url(
+            &self,
+            u: &str,
+            h: Option<&str>,
+            a: bool,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            self.inner.import_custom_url(u, h, a)
+        }
+        fn list_local_isos(&self) -> Result<Vec<String>, VelruError> {
+            self.inner.list_local_isos()
+        }
+        fn import_local_iso(
+            &self,
+            p: &str,
+            h: Option<&str>,
+            a: bool,
+        ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+            self.inner.import_local_iso(p, h, a)
+        }
+        fn cancel_job(&self, j: &str) -> Result<JobRecord, VelruError> {
+            self.inner.cancel_job(j)
+        }
+        fn transfer_progress(&self) -> Result<u64, VelruError> {
+            Ok(0)
+        }
+        fn pause_active_transfer(&self) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
+            self.inner.network_status()
+        }
+        fn connect_wifi(&self, s: &str, p: String) -> Result<(), VelruError> {
+            self.inner.connect_wifi(s, p)
+        }
+        fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError> {
+            Ok(())
+        }
+        fn apply_keyboard_layout(&self, l: &str) -> Result<String, VelruError> {
+            self.inner.apply_keyboard_layout(l)
+        }
+        fn queue_mutate(
+            &self,
+            _: Option<&str>,
+            action: QueueMutation,
+        ) -> Result<DownloadQueue, VelruError> {
+            if self.fail_pause.load(Ordering::SeqCst) {
+                return Err(VelruError::new(
+                    ErrorCode::Io,
+                    "queue pause control rejected",
+                ));
+            }
+            let (m, cv) = &self.slow_gate;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+            Ok(DownloadQueue {
+                paused: action == QueueMutation::PauseQueue,
+                stop_reason: Some("late response".into()),
+                ..DownloadQueue::default()
+            })
+        }
+    }
+
+    init_testing();
+    let stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let backend = Arc::new(FailPauseAndSlowQueueBackend {
+        inner: stub,
+        fail_pause: std::sync::atomic::AtomicBool::new(true),
+        slow_gate: (Mutex::new(false), Condvar::new()),
+    });
+    let clock = Arc::new(FakeClock(AtomicU64::new(0)));
+    let window = AppWindow::new().unwrap();
+    let ctrl = AppController::attach_with_clock(&window, backend.clone(), clock.clone()).unwrap();
+    let logic = window.global::<AppLogic>();
+    let data = window.global::<AppData>();
+
+    // 1. Pause error MUST surface error toast and NOT pretend "Queue paused cleanly"!
+    logic.invoke_queue_pause_toggle();
+    wait_for_queue(&ctrl);
+    assert!(data.get_toast_error());
+    assert!(data
+        .get_global_toast()
+        .as_str()
+        .contains("queue pause control rejected"));
+    assert!(!data.get_queue_paused());
+
+    // 2. Timeout drops queue_op_rx cleanly and ignores delayed queue response arriving afterwards!
+    backend.fail_pause.store(false, Ordering::SeqCst);
+    logic.invoke_queue_pause_toggle();
+    clock.0.fetch_add(6_000, Ordering::SeqCst);
+    assert!(ctrl.poll_queue());
+    assert!(data.get_global_toast().as_str().contains("timed out"));
+    {
+        let (m, cv) = &backend.slow_gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!ctrl.poll_queue());
+    assert!(
+        !data.get_queue_paused(),
+        "late timed-out queue response must be ignored"
+    );
 }

@@ -1,0 +1,32 @@
+title-text: ""
+desktop-color: "#102127"
+desktop-image: "boot.png"
+desktop-image-scale-method: "stretch"
+terminal-left: "0%"
+terminal-top: "0%"
+terminal-width: "100%"
+terminal-height: "100%"
++ boot_menu {
+    left = 9%
+    top = 31%
+    width = 82%
+    height = 44%
+    item_color = "#e2eff0"
+    selected_item_color = "#102127"
+    selected_item_pixmap_style = "pick_*.png"
+    item_height = 34
+    item_spacing = 5
+    item_padding = 5
+    icon_width = 0
+    icon_height = 0
+    scrollbar = false
+}
++ label {
+    id = "__timeout__"
+    left = 9%
+    top = 88%
+    width = 82%
+    height = 24
+    color = "#83e0c7"
+    text = "Starting in %d s"
+}

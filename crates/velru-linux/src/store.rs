@@ -1,7 +1,7 @@
 //! Durable filesystem store bound strictly to verified USB mounts (`P3-03`, `P3-05`, §8.1).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +16,8 @@ use velru_core::ports::{DownloadSink, DurableUsbStore};
 
 use crate::mount::{safe_open_read_path, safe_open_target_path};
 
-const HASH_BUF_BYTES: usize = 64 * 1024;
+const HASH_BUF_BYTES: usize = 256 * 1024;
+const STAGING_BUF_BYTES: usize = 256 * 1024;
 const MAX_LIST_ENTRIES: usize = 512;
 
 /// Production durable storage implementation with `fsync`, temp-rename, and directory sync checks.
@@ -136,10 +137,96 @@ fn root_dev_id(mount: &VerifiedMount) -> Result<u64, VelruError> {
 /// Active `.part` staging writer on the verified USB mount.
 struct LinuxPartSink {
     path: PathBuf,
-    file: Option<File>,
+    buf_capacity: usize,
+    file: Option<BufWriter<File>>,
     written_pos: u64,
     cancel_flag: Arc<AtomicBool>,
     progress_bytes: Arc<AtomicU64>,
+}
+
+/// Open a production [`LinuxPartSink`] at an already-validated managed staging path.
+pub fn open_part_sink_for_path(
+    path: PathBuf,
+    buf_capacity: usize,
+    cancel_flag: Arc<AtomicBool>,
+    progress_bytes: Arc<AtomicU64>,
+) -> Box<dyn DownloadSink> {
+    Box::new(LinuxPartSink {
+        path,
+        buf_capacity: buf_capacity.max(4096),
+        file: None,
+        written_pos: 0,
+        cancel_flag,
+        progress_bytes,
+    })
+}
+
+/// Atomically write and fsync a file via sibling temp file + `sync_all` + rename + `sync_dir`.
+pub fn write_atomic_file_fsync(target: &Path, bytes: &[u8]) -> Result<(), VelruError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| VelruError::new(ErrorCode::InvalidManagedPath, "Missing parent"))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(".velru-tmp-{}-{nanos}", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("Temp create failed: {e}")))?;
+    f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        VelruError::new(ErrorCode::Io, format!("Temp write/fsync failed: {e}"))
+    })?;
+    drop(f);
+
+    fs::rename(&tmp_path, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        VelruError::new(
+            ErrorCode::Io,
+            format!("Atomic rename to {} failed: {e}", target.display()),
+        )
+    })?;
+    sync_dir(parent)
+}
+
+/// Stream SHA-256 over a regular non-symlink file using the production `HASH_BUF_BYTES` buffer.
+pub fn stream_sha256_file(path: &Path) -> Result<(u64, String), VelruError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("stat failed: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(VelruError::new(
+            ErrorCode::InvalidManagedPath,
+            "Cannot hash symlink or non-file",
+        ));
+    }
+
+    let mut file = File::open(path)
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("open failed: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_BUF_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| VelruError::new(ErrorCode::Io, format!("read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    use std::fmt::Write as _;
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok((total, hex))
 }
 
 impl DownloadSink for LinuxPartSink {
@@ -158,7 +245,10 @@ impl DownloadSink for LinuxPartSink {
         f.sync_all().map_err(|e| {
             VelruError::new(ErrorCode::Io, format!("Initial staging sync failed: {e}"))
         })?;
-        self.file = Some(f);
+        if let Some(parent) = self.path.parent() {
+            sync_dir(parent)?;
+        }
+        self.file = Some(BufWriter::with_capacity(self.buf_capacity, f));
         self.written_pos = 0;
         self.progress_bytes.store(0, Ordering::Relaxed);
         Ok(())
@@ -185,10 +275,16 @@ impl DownloadSink for LinuxPartSink {
                 format!("Failed truncating tail to {offset}: {e}"),
             )
         })?;
+        f.sync_all().map_err(|e| {
+            VelruError::new(
+                ErrorCode::Io,
+                format!("Failed syncing tail truncation: {e}"),
+            )
+        })?;
         f.seek(SeekFrom::Start(offset)).map_err(|e| {
             VelruError::new(ErrorCode::Io, format!("Failed seeking to {offset}: {e}"))
         })?;
-        self.file = Some(f);
+        self.file = Some(BufWriter::with_capacity(self.buf_capacity, f));
         self.written_pos = offset;
         self.progress_bytes.store(offset, Ordering::Relaxed);
         Ok(())
@@ -208,16 +304,13 @@ impl DownloadSink for LinuxPartSink {
     }
 
     fn flush_checkpoint(&mut self) -> Result<u64, VelruError> {
-        let f = self
+        let w = self
             .file
             .as_mut()
             .ok_or_else(|| VelruError::new(ErrorCode::Io, "Staging sink flushed before prepare"))?;
-        f.flush()
-            .and_then(|_| f.sync_all())
+        w.flush()
+            .and_then(|_| w.get_ref().sync_all())
             .map_err(|e| VelruError::new(ErrorCode::Io, format!("USB fsync error: {e}")))?;
-        if let Some(parent) = self.path.parent() {
-            sync_dir(parent)?;
-        }
         Ok(self.written_pos)
     }
 
@@ -304,36 +397,7 @@ impl DurableUsbStore for LinuxDurableStore {
         let target = safe_open_target_path(session, mount, rel)?;
         let root_dev = root_dev_id(mount)?;
         ensure_safe_parent_dir(mount.mountpoint(), root_dev, &target)?;
-
-        let parent = target
-            .parent()
-            .ok_or_else(|| VelruError::new(ErrorCode::InvalidManagedPath, "Missing parent"))?;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp_name = format!(".velru-tmp-{}-{nanos}", std::process::id());
-        let tmp_path = parent.join(tmp_name);
-
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)
-            .map_err(|e| VelruError::new(ErrorCode::Io, format!("Temp create failed: {e}")))?;
-        f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            VelruError::new(ErrorCode::Io, format!("Temp write/fsync failed: {e}"))
-        })?;
-        drop(f);
-
-        fs::rename(&tmp_path, &target).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            VelruError::new(
-                ErrorCode::Io,
-                format!("Atomic rename to {} failed: {e}", target.display()),
-            )
-        })?;
-        sync_dir(parent)
+        write_atomic_file_fsync(&target, bytes)
     }
 
     fn rename_and_sync(
@@ -441,37 +505,7 @@ impl DurableUsbStore for LinuxDurableStore {
         rel: &str,
     ) -> Result<(u64, String), VelruError> {
         let p = safe_open_read_path(session, mount, rel)?;
-        let meta = fs::symlink_metadata(&p)
-            .map_err(|e| VelruError::new(ErrorCode::Io, format!("stat failed: {e}")))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(VelruError::new(
-                ErrorCode::InvalidManagedPath,
-                "Cannot hash symlink or non-file",
-            ));
-        }
-
-        let mut file = File::open(&p)
-            .map_err(|e| VelruError::new(ErrorCode::Io, format!("open failed: {e}")))?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; HASH_BUF_BYTES];
-        let mut total = 0u64;
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| VelruError::new(ErrorCode::Io, format!("read failed: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            total = total.saturating_add(n as u64);
-        }
-        use std::fmt::Write as _;
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for b in digest {
-            let _ = write!(hex, "{b:02x}");
-        }
-        Ok((total, hex))
+        stream_sha256_file(&p)
     }
 
     fn open_staging_sink(
@@ -483,12 +517,11 @@ impl DurableUsbStore for LinuxDurableStore {
         let target = safe_open_target_path(session, mount, staging_rel)?;
         let root_dev = root_dev_id(mount)?;
         ensure_safe_parent_dir(mount.mountpoint(), root_dev, &target)?;
-        Ok(Box::new(LinuxPartSink {
-            path: target,
-            file: None,
-            written_pos: 0,
-            cancel_flag: Arc::clone(&self.cancel_flag),
-            progress_bytes: Arc::clone(&self.progress_bytes),
-        }))
+        Ok(open_part_sink_for_path(
+            target,
+            STAGING_BUF_BYTES,
+            Arc::clone(&self.cancel_flag),
+            Arc::clone(&self.progress_bytes),
+        ))
     }
 }

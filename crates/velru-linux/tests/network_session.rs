@@ -40,6 +40,7 @@ case "$*" in
   "connection up uuid "*)
     grep -q "connection.uuid $4 " profile
     if grep -q Slow profile; then sleep 0.05; exit 124; fi ;;
+  "-g UUID connection show"*) echo unrelated-uuid ;;
   "connection delete uuid "*)
     grep -q "connection.uuid $4 " profile
     echo deleted >> cleanup ;;
@@ -63,4 +64,24 @@ esac
     fs::remove_dir_all(dir).unwrap();
     assert!(result.success());
     assert_eq!(cleanup, "deleted\ndeleted\n");
+}
+
+#[test]
+fn wifi_device_diagnostics_distinguish_missing_unmanaged_unavailable_and_ready() {
+    use velru_linux::network::parse_nmcli_wifi_device_issue;
+    assert!(
+        parse_nmcli_wifi_device_issue("eth0:ethernet:connected:Wired\n")
+            .unwrap()
+            .contains("no Wi-Fi interface")
+    );
+    assert!(parse_nmcli_wifi_device_issue("wlan0:wifi:unmanaged:--\n")
+        .unwrap()
+        .contains("unmanaged"));
+    assert!(parse_nmcli_wifi_device_issue("wlan0:wifi:unavailable:--\n")
+        .unwrap()
+        .contains("unavailable"));
+    assert_eq!(
+        parse_nmcli_wifi_device_issue("wlan0:wifi:disconnected:--\n"),
+        None
+    );
 }

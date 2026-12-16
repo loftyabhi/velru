@@ -461,6 +461,9 @@ fn seed_published_image(
         explicit_acknowledgement: trust_tier == TrustTier::Unverified,
         compatibility_evidence_ids: vec![],
         secure_boot_support: None,
+        restart_reason: None,
+        has_strong_validator: false,
+        resolved_origin: None,
     };
     publish_verified_image(
         store,
@@ -983,4 +986,146 @@ fn removal_rejects_a_mismatched_receipt_and_only_deletes_the_selected_iso() {
     assert!(store.get(&path).is_none());
     assert!(store.get(&meta).is_none());
     assert!(store.get("bootable/velru-launcher.iso").is_some());
+}
+
+#[test]
+fn p16_confirm_once_revalidate_and_export_fixture() {
+    let mut inv = build_inventory(FirmwareMode::Uefi, SecureBootState::Disabled, "11111111-01");
+    // Optional disposable fixture for the QEMU integration harness.
+    let fixture = std::env::var_os("VELRU_P16_FIXTURE").map(std::path::PathBuf::from);
+    let bytes = if let Some(dir) = &fixture {
+        let uuid = std::fs::read_to_string(dir.join("uuid")).unwrap();
+        for b in &mut inv.blocks {
+            if b.fs_uuid.as_deref() == Some("1234-5678") {
+                b.fs_uuid = Some(uuid.trim().to_string());
+            }
+        }
+        std::fs::read(dir.join("installer.iso")).unwrap()
+    } else {
+        b"P16 boot test".to_vec()
+    };
+    let probe = MockProbe(Mutex::new(inv.clone()));
+    let mounter = MockMount::default();
+    let store = MemStore::with_launcher_iso();
+    let (session, mount) = verified_mount(&inv, &mounter);
+    let rec = seed_published_image(
+        &store,
+        &session,
+        &mount,
+        "debian-installer",
+        &bytes,
+        TrustTier::Unverified,
+        1001,
+    );
+    let prepare = || {
+        prepare_boot_plan(
+            &probe,
+            &mounter,
+            &store,
+            &rec.image_id,
+            BootPlanMode::BootOnce,
+        )
+    };
+    let plan = prepare().unwrap();
+    let ticket = "ventoy/velru-once.env";
+    let menu = "ventoy/ventoy_grub.cfg";
+    let config = "ventoy/ventoy.json";
+    let power = MockRebooter::default();
+    assert!(store.get(ticket).is_none());
+    let run = |confirm, dry| {
+        execute_reboot_plan(
+            &probe,
+            &mounter,
+            &store,
+            &power,
+            &plan.plan_id,
+            confirm,
+            dry,
+        )
+    };
+    assert!(run(false, false).is_err());
+    run(true, true).unwrap();
+    assert!(store.get(ticket).is_none());
+    let target = format!("bootable/images/{}", rec.generated_name);
+    store.put(&target, b"changed");
+    assert!(run(true, false).is_err());
+    assert!(store.get(ticket).is_none());
+    store.put(&target, &bytes);
+    run(true, false).unwrap();
+    assert!(power.called.load(Ordering::SeqCst));
+    assert!(run(true, false).is_err());
+    let cfg = String::from_utf8(store.get(config).unwrap()).unwrap();
+    assert!(cfg.contains("F6>0") && !cfg.contains(&rec.generated_name));
+    let raw = store.get(ticket).unwrap();
+    assert_eq!(raw.len(), 1024);
+    let token = std::str::from_utf8(&raw)
+        .unwrap()
+        .lines()
+        .find_map(|s| s.strip_prefix("velru_pending="))
+        .unwrap();
+    assert_eq!(token.len(), 64);
+    let script = String::from_utf8(store.get(menu).unwrap()).unwrap();
+    assert!(script.contains(token) && script.contains(&plan.menu_entry_path));
+    assert!(script.find("save_env").unwrap() < script.find("iso_common_menuentry").unwrap());
+    if let Some(dir) = fixture {
+        for file in [menu, ticket, config] {
+            std::fs::write(
+                dir.join(file.strip_prefix("ventoy/").unwrap()),
+                store.get(file).unwrap(),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("name"), &rec.generated_name).unwrap();
+    }
+    store.put(menu, b"custom menu");
+    assert!(prepare().is_err());
+    assert_eq!(store.get(menu).unwrap(), b"custom menu");
+}
+
+#[test]
+fn p16_cancel_after_unmount_invalidates_ticket() {
+    struct Cancelled;
+    impl RebootPort for Cancelled {
+        fn trigger_reboot(&self) -> Result<(), VelruError> {
+            Err(VelruError::new(ErrorCode::CommitInterrupted, "cancelled"))
+        }
+        fn trigger_poweroff(&self) -> Result<(), VelruError> {
+            unreachable!()
+        }
+    }
+    let inv = build_inventory(FirmwareMode::Uefi, SecureBootState::Disabled, "11111111-01");
+    let probe = MockProbe(Mutex::new(inv.clone()));
+    let mounter = MockMount::default();
+    let store = MemStore::with_launcher_iso();
+    let (session, mount) = verified_mount(&inv, &mounter);
+    let rec = seed_published_image(
+        &store,
+        &session,
+        &mount,
+        "installer",
+        b"iso",
+        TrustTier::PublisherVerified,
+        1001,
+    );
+    let plan = prepare_boot_plan(
+        &probe,
+        &mounter,
+        &store,
+        &rec.image_id,
+        BootPlanMode::BootOnce,
+    )
+    .unwrap();
+    let err = execute_reboot_plan(
+        &probe,
+        &mounter,
+        &store,
+        &Cancelled,
+        &plan.plan_id,
+        true,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CommitInterrupted);
+    let ticket = String::from_utf8(store.get("ventoy/velru-once.env").unwrap()).unwrap();
+    assert!(ticket.contains("velru_pending=spent"));
 }

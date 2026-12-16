@@ -230,6 +230,14 @@ pub fn validate_wifi_ssid(raw: &str) -> Result<String, VelruError> {
     Ok(trimmed.to_string())
 }
 
+/// Return canonical scheme+host+port origin string for validator origin pinning (`#32`).
+pub fn origin_key(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    Some(format!("{}://{host}:{port}", parsed.scheme()))
+}
+
 /// Strip credentials, query strings, and fragments before writing a URL to state or logs (`S-11`).
 pub fn redact_url_for_log(raw: &str) -> String {
     let Ok(mut u) = Url::parse(raw) else {

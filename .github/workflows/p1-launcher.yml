@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Build in Debian trixie
@@ -31,7 +31,7 @@ jobs:
               bash /recipe/build-p1.sh
               chmod a+rx /build/velru-build.*
             '
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: velru-p1-launcher
           path: |

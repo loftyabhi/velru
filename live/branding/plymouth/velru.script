@@ -1,0 +1,28 @@
+Window.SetBackgroundTopColor(0.063, 0.129, 0.153);
+Window.SetBackgroundBottomColor(0.063, 0.129, 0.153);
+cx = Window.GetWidth() / 2;
+cy = Window.GetHeight() / 2;
+brand = Sprite(Image("brand.png"));
+brand.SetPosition(cx - 150, cy - 140, 1);
+status = Sprite(Image("start.png"));
+status.SetPosition(cx - 256, cy + 75, 2);
+hint = Sprite(Image("hint.png"));
+hint.SetPosition(cx - 256, Window.GetHeight() - 66, 2);
+dot = Image("dot.png");
+for (i = 0; i < 3; i++) {
+    lights[i] = Sprite(dot);
+    lights[i].SetPosition(cx - 25 + 20 * i, cy + 49, 2);
+}
+tick = 0;
+fun refresh () {
+    global.tick++;
+    for (i = 0; i < 3; i++) {
+        lights[i].SetOpacity(0.56 + 0.44 * Math.Sin(global.tick / 9 - i * 1.4));
+    }
+}
+fun message (text) {
+    if (text == "velru-ram") status.SetImage(Image("ram.png"));
+    if (text == "velru-desktop") status.SetImage(Image("desktop.png"));
+}
+Plymouth.SetRefreshFunction(refresh);
+Plymouth.SetMessageFunction(message);

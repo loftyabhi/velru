@@ -31,3 +31,4 @@ libpam-systemd
 dbus-user-session
 rfkill
 x11-utils
+plymouth

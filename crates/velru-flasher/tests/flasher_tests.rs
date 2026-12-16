@@ -113,7 +113,14 @@ fn validates_urls_hashes_and_commits_managed_usb_payload_with_readback() {
     assert_eq!(verify_file_sha256(&copied_iso, &digest).unwrap(), digest);
 
     let vjson_bytes = fs::read(usb_root.join("ventoy/ventoy.json")).expect("read ventoy.json");
-    assert!(parse_and_validate_ventoy_json(&vjson_bytes).is_ok());
+    let menu = parse_and_validate_ventoy_json(&vjson_bytes).unwrap();
+    assert_eq!(menu["theme"]["file"], "/ventoy/velru/theme.txt");
+    for asset in ["theme.txt", "boot.png", "pick_c.png"] {
+        assert!(usb_root.join("ventoy/velru").join(asset).is_file());
+    }
+    let rebuilt =
+        velru_core::handoff::build_managed_ventoy_config(Some(&menu), None, None).unwrap();
+    assert_eq!(parse_and_validate_ventoy_json(&rebuilt).unwrap(), menu);
 
     let marker_raw = fs::read(usb_root.join("state/usb-identity.json")).expect("read marker");
     let marker: UsbIdentityMarker = serde_json::from_slice(&marker_raw).expect("parse marker");
@@ -534,4 +541,71 @@ fn p17_flasher_latest_release_selector_and_sha256sums_parser() {
         velru_flasher::engine::parse_signed_sha256sums(format!("{sha_a}  ../evil").as_bytes())
             .is_err()
     );
+}
+
+#[test]
+fn issue_28_flasher_writes_telemetry_preference_atomically_without_leftover_tmp() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = std::env::temp_dir().join("velru-issue-28-atomic-pref");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let iso = tmp.join("velru-launcher.iso");
+    fs::write(&iso, b"velru-iso-fixture").unwrap();
+    let digest = format!("{:x}", Sha256::digest(b"velru-iso-fixture"));
+
+    for enabled in [false, true] {
+        let usb = tmp.join(format!("usb-{enabled}"));
+        fs::create_dir_all(&usb).unwrap();
+        write_managed_usb_payload_with_telemetry(
+            &usb,
+            &iso,
+            &digest,
+            EMBEDDED_VENTOY_JSON,
+            "marker-28",
+            None,
+            enabled,
+        )
+        .unwrap();
+        let pref: velru_core::telemetry::TelemetryPreference =
+            serde_json::from_slice(&fs::read(usb.join("state/telemetry.json")).unwrap()).unwrap();
+        assert_eq!(pref.schema_version, 1);
+        assert_eq!(pref.enabled, enabled);
+        // No leftover temp files in state/
+        let leftovers: Vec<_> = fs::read_dir(usb.join("state"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    // Crash/replacement safety: replacing existing enabled=true with enabled=false leaves no .tmp
+    // and keeps valid JSON on pre-existing leftover .tmp from an earlier interrupted write.
+    let replace_usb = tmp.join("usb-true");
+    fs::write(
+        replace_usb.join("state/.telemetry.json.tmp.99999"),
+        b"{\"broken_partial_crash\":",
+    )
+    .unwrap();
+    let prior_pref: velru_core::telemetry::TelemetryPreference =
+        serde_json::from_slice(&fs::read(replace_usb.join("state/telemetry.json")).unwrap())
+            .unwrap();
+    assert!(prior_pref.enabled);
+    write_managed_usb_payload_with_telemetry(
+        &replace_usb,
+        &iso,
+        &digest,
+        EMBEDDED_VENTOY_JSON,
+        "marker-28",
+        None,
+        false,
+    )
+    .unwrap();
+    let updated_pref: velru_core::telemetry::TelemetryPreference =
+        serde_json::from_slice(&fs::read(replace_usb.join("state/telemetry.json")).unwrap())
+            .unwrap();
+    assert!(!updated_pref.enabled);
+
+    let _ = fs::remove_dir_all(&tmp);
 }

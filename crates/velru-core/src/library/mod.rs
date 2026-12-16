@@ -354,6 +354,13 @@ pub fn reconcile_transactions(
                     }
                 } else {
                     // Safe pre-move state: staging `.part` stays untouched and resumable.
+                    if let Some(job) = maybe_job.as_mut() {
+                        if job.state == JobState::Publishing {
+                            job.state = JobState::Paused;
+                            job.updated_at_unix = now_unix;
+                            persist_job(store, session, mount, job)?;
+                        }
+                    }
                     outcome.pending_resumable.push(intent.job_id);
                 }
             }

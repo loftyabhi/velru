@@ -238,7 +238,8 @@ impl UsbMountPort for LinuxMountAdapter {
 
     fn unmount_data_partition(&self, target_dir: &Path) -> Result<(), VelruError> {
         verify_no_symlink_components(target_dir)?;
-        let out = Command::new("umount")
+        let out = Command::new("/usr/bin/timeout")
+            .args(["--kill-after=2s", "15s", "umount"])
             .arg(target_dir)
             .output()
             .map_err(|e| {
@@ -248,6 +249,15 @@ impl UsbMountPort for LinuxMountAdapter {
                 )
             })?;
         if !out.status.success() {
+            if out.status.code() == Some(124) || out.status.code() == Some(137) {
+                return Err(VelruError::new(
+                    ErrorCode::CommandFailed,
+                    format!(
+                        "Timed out unmounting {} (USB writeback or busy files); check state before retrying.",
+                        target_dir.display()
+                    ),
+                ));
+            }
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(VelruError::new(
                 ErrorCode::CommandFailed,

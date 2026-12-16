@@ -32,6 +32,11 @@ part=${loop}p1
 [[ $(blkid -s TYPE -o value "$part") == exfat ]]
 mount "$part" "$mnt"
 mkdir -p "$mnt"/{bootable,ventoy}
+if grep -q '/ventoy/velru/theme.txt' "$config"; then
+    theme="$(dirname "$config")/../branding/menu"
+    mkdir -p "$mnt/ventoy/velru"
+    cp "$theme"/{boot.png,pick_c.png,theme.txt} "$mnt/ventoy/velru/"
+fi
 cp "$config" "$mnt/ventoy/ventoy.json"
 cp "$iso" "$mnt/bootable/velru-launcher.iso"
 sync -f "$mnt"

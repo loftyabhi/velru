@@ -1,5 +1,7 @@
 //! Ventoy configuration adapter (`P4-01`), guided boot plan (`P4-02`), and safe reboot hand-off (`§9`).
 
+pub(crate) mod once;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -26,6 +28,8 @@ pub const VENTOY_CONFIG_REL_PATH: &str = "ventoy/ventoy.json";
 pub enum BootPlanMode {
     /// Baseline safe flow: preserves launcher as Ventoy default; user selects target ISO manually.
     ManualGuided,
+    /// Consume a ticket before opening the selected installer.
+    BootOnce,
     /// P4-05 experiment only: sets `VTOY_DEFAULT_IMAGE` persistently (requires explicit consent and cleanup tracking).
     ExperimentalPersistentDefault,
 }
@@ -166,13 +170,13 @@ pub fn build_managed_ventoy_config(
         None => VELRU_LAUNCHER_ISO_MENU_PATH.to_string(),
     };
 
-    let timeout = menu_timeout_secs.unwrap_or(10).to_string();
+    let timeout = menu_timeout_secs.unwrap_or(5).to_string();
     let control_entries = vec![
         serde_json::json!({ "VTOY_DEFAULT_SEARCH_ROOT": VELRU_SEARCH_ROOT }),
         serde_json::json!({ "VTOY_DEFAULT_IMAGE": default_image }),
         serde_json::json!({ "VTOY_MENU_TIMEOUT": timeout }),
         serde_json::json!({ "VTOY_SECONDARY_BOOT_MENU": "1" }),
-        serde_json::json!({ "VTOY_SECONDARY_TIMEOUT": "3" }),
+        serde_json::json!({ "VTOY_SECONDARY_TIMEOUT": "1" }),
         serde_json::json!({ "VTOY_SECURE_BOOT_POLICY": "1" }),
         serde_json::json!({ "VTOY_WIN11_BYPASS_CHECK": "0" }),
         serde_json::json!({ "VTOY_WIN11_BYPASS_NRO": "0" }),
@@ -215,7 +219,7 @@ pub fn sync_ventoy_config(
     };
 
     let target_default = match mode {
-        BootPlanMode::ManualGuided => VELRU_LAUNCHER_ISO_MENU_PATH,
+        BootPlanMode::ManualGuided | BootPlanMode::BootOnce => VELRU_LAUNCHER_ISO_MENU_PATH,
         BootPlanMode::ExperimentalPersistentDefault => default_iso_menu_path.ok_or_else(|| {
             VelruError::new(
                 ErrorCode::BootConfigInvalid,
@@ -225,7 +229,7 @@ pub fn sync_ventoy_config(
     };
 
     let rendered =
-        build_managed_ventoy_config(existing_map.0.as_ref(), Some(target_default), Some(10))?;
+        build_managed_ventoy_config(existing_map.0.as_ref(), Some(target_default), None)?;
     // Validate our own output strictly before touching USB.
     let _ = parse_and_validate_ventoy_json(&rendered)?;
     store.write_atomic_fsync(session, mount, VENTOY_CONFIG_REL_PATH, &rendered)?;
@@ -263,7 +267,7 @@ pub fn restore_ventoy_backup(
     let hardened = build_managed_ventoy_config(
         Some(&parsed_backup),
         Some(VELRU_LAUNCHER_ISO_MENU_PATH),
-        Some(10),
+        None,
     )?;
     let _ = parse_and_validate_ventoy_json(&hardened)?;
     store.write_atomic_fsync(session, mount, VENTOY_CONFIG_REL_PATH, &hardened)?;
@@ -326,6 +330,9 @@ pub fn create_boot_plan(
         }
     }
 
+    if mode == BootPlanMode::BootOnce {
+        once::check(store, session, mount, &receipt.generated_name)?;
+    }
     let menu_entry_path = format!("/bootable/images/{}", receipt.generated_name);
     sync_ventoy_config(store, session, mount, mode, Some(&menu_entry_path))?;
 
@@ -338,9 +345,13 @@ pub fn create_boot_plan(
         format!("2. Confirm firmware boots Ventoy (secure_boot={secure_boot:?}, firmware={firmware:?})."),
     ];
     match mode {
+        BootPlanMode::BootOnce => instructions.push(format!(
+            "3. {} will start once. The following USB boot returns to Velru.",
+            receipt.generated_name
+        )),
         BootPlanMode::ManualGuided => {
             instructions.push(format!(
-                "3. In Ventoy menu, manually select `{}` before the 10s launcher default timer expires.",
+                "3. In Ventoy menu, manually select `{}` using the arrow keys to stop the launcher countdown.",
                 receipt.generated_name
             ));
         }
@@ -478,7 +489,18 @@ pub fn prepare_for_reboot(
 
     // Validate `/ventoy/ventoy.json` before rebooting.
     let cfg_raw = store.read_bounded_file(session, mount, VENTOY_CONFIG_REL_PATH, 64 * 1024)?;
-    let _ = parse_and_validate_ventoy_json(&cfg_raw)?;
+    let config = parse_and_validate_ventoy_json(&cfg_raw)?;
+    if plan.mode == BootPlanMode::BootOnce {
+        once::check(store, session, mount, &receipt.generated_name)?;
+        if plan.size_bytes != receipt.size_bytes
+            || plan.menu_entry_path != format!("/bootable/images/{}", receipt.generated_name)
+        {
+            return Err(VelruError::new(
+                ErrorCode::BootConfigInvalid,
+                "Installer path or size changed",
+            ));
+        }
+    }
 
     if !dry_run {
         plan.state = BootPlanState::Executed;
@@ -486,6 +508,9 @@ pub fn prepare_for_reboot(
             VelruError::new(ErrorCode::Io, format!("Serialize BootPlan failed: {e}"))
         })?;
         store.write_atomic_fsync(session, mount, &plan_rel, &updated)?;
+        if plan.mode == BootPlanMode::BootOnce {
+            once::arm(store, session, mount, &plan, config)?;
+        }
     }
 
     Ok(plan)

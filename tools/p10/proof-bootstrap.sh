@@ -1,7 +1,7 @@
 #!/bin/bash
-# Executed by the CI-only copy of build-p8.sh before live-build bootstrap.
+# Executed by the CI-only copy of build-launcher.sh before live-build bootstrap.
 set -euo pipefail
-[[ $PWD == /build/velru-p8-build.* && -f /repo/tools/p10/guest-p10-graphical.sh ]]
+[[ $PWD == /build/velru-launcher-build.* && -f /repo/tools/p10/guest-p10-graphical.sh ]]
 root=config/includes.chroot
 install -m 0755 /repo/tools/p10/guest-p10-graphical.sh "$root/usr/local/bin/p10-guest"
 cat > "$root/etc/systemd/system/velru-test.service" <<'EOF'

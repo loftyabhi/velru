@@ -690,6 +690,9 @@ fn p6_02_ipc_transfer_import_and_cancel_redact_secrets_and_enforce_ports() {
         explicit_acknowledgement: false,
         compatibility_evidence_ids: vec![],
         secure_boot_support: None,
+        restart_reason: None,
+        has_strong_validator: false,
+        resolved_origin: None,
     };
     {
         let mut g = store.0.lock().unwrap();
@@ -964,4 +967,25 @@ fn power_refuses_unverified_or_busy_mount_in_both_modes() {
             .is_err());
         }
     }
+}
+
+#[test]
+fn p16_boot_once_ipc_accepts_only_a_library_id() {
+    let request = HelperRequestEnvelope {
+        schema_version: HELPER_IPC_SCHEMA_VERSION,
+        request: HelperRequest::PrepareBootOnce {
+            image_id: "debian-123".into(),
+        },
+    };
+    let mut raw = serde_json::to_value(request).unwrap();
+    let decode = |v: &serde_json::Value| decode_helper_request(&serde_json::to_vec(v).unwrap());
+    assert!(matches!(
+        decode(&raw).unwrap().request,
+        HelperRequest::PrepareBootOnce { .. }
+    ));
+    raw["request"]["path"] = serde_json::json!("/bootable/arbitrary.iso");
+    assert!(decode(&raw).is_err());
+    raw["request"].as_object_mut().unwrap().remove("path");
+    raw["request"]["image_id"] = serde_json::json!("../not-an-id");
+    assert!(decode(&raw).is_err());
 }

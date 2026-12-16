@@ -1,10 +1,20 @@
 {
+  "theme": {
+    "file": "/ventoy/velru/theme.txt",
+    "gfxmode": "1024x768",
+    "ventoy_left": "9%",
+    "ventoy_top": "94%",
+    "ventoy_color": "#b5cdcf"
+  },
+  "menu_alias": [
+    {"image": "/bootable/velru-launcher.iso", "alias": "Start Velru"}
+  ],
   "control": [
     {"VTOY_DEFAULT_SEARCH_ROOT": "/bootable"},
     {"VTOY_DEFAULT_IMAGE": "/bootable/velru-launcher.iso"},
     {"VTOY_MENU_TIMEOUT": "5"},
     {"VTOY_SECONDARY_BOOT_MENU": "1"},
-    {"VTOY_SECONDARY_TIMEOUT": "3"},
+    {"VTOY_SECONDARY_TIMEOUT": "1"},
     {"VTOY_SECURE_BOOT_POLICY": "1"},
     {"VTOY_WIN11_BYPASS_CHECK": "0"},
     {"VTOY_WIN11_BYPASS_NRO": "0"}

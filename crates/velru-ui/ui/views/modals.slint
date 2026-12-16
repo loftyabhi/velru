@@ -1,11 +1,10 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, ComboBox } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { AppData, AppLogic } from "../state.slint";
 import { VelruButton, PanelCard, VelruTextInput } from "../components/common.slint";
 
 export component ModalOverlay inherits Rectangle {
     background: Theme.backdrop;
-    private property <bool> show-password: false;
 
     // Catch clicks outside the dialog card to dismiss
     TouchArea {
@@ -84,6 +83,7 @@ export component ModalOverlay inherits Rectangle {
                         color: Theme.muted;
                     }
                     VelruTextInput {
+                        autofocus: AppData.wifi-security == "manual";
                         placeholder-text: "Wi-Fi SSID";
                         text <=> AppData.selected-wifi-ssid;
                     }
@@ -102,28 +102,28 @@ export component ModalOverlay inherits Rectangle {
                     VelruTextInput {
                         autofocus: AppData.wifi-security == "protected";
                         horizontal-stretch: 1;
-                        password: !root.show-password;
+                        password: !AppData.show-wifi-password;
                         placeholder-text: "Wi-Fi password";
                         text <=> AppData.modal-input;
                     }
                     VelruButton {
-                        label: root.show-password ? "Hide password" : "Show password";
-                        clicked => { root.show-password = !root.show-password; }
+                        label: AppData.show-wifi-password ? "Hide password" : "Show password";
+                        clicked => { AppData.show-wifi-password = !AppData.show-wifi-password; }
                     }
                 }
             }
 
             if AppData.active-modal == "local-import" && AppData.live-helper: VerticalLayout {
                 spacing: 5px;
-                Text {
-                    text: "USB managed ISO path (`imports/...` or `downloads/...`)";
-                    font-size: 12px;
-                    font-weight: 700;
-                    color: Theme.muted;
+                if AppData.usb-candidates.length > 0: ComboBox {
+                    model: AppData.usb-candidates;
+                    selected(path) => { AppData.modal-input = path; }
                 }
-                VelruTextInput {
-                    placeholder-text: "e.g. imports/custom.iso";
-                    text <=> AppData.modal-input;
+                if AppData.modal-input != "": Text {
+                    text: AppData.modal-input;
+                    font-size: 13px;
+                    color: Theme.ink;
+                    wrap: char-wrap;
                 }
             }
 
@@ -158,7 +158,7 @@ export component ModalOverlay inherits Rectangle {
                 if AppData.active-modal == "restart": HorizontalLayout {
                     spacing: 9px;
                     VelruButton { label: AppData.localized("Cancel", "Abbrechen", "Annuler", "रद्द करें"); clicked => { AppLogic.close-modal(); } }
-                    VelruButton { label: "Confirm hand-off"; primary: true; clicked => { AppLogic.confirm-restart(); } }
+                    VelruButton { label: "Restart"; primary: true; clicked => { AppLogic.confirm-restart(); } }
                 }
 
                 if AppData.active-modal == "power": HorizontalLayout {
@@ -174,7 +174,7 @@ export component ModalOverlay inherits Rectangle {
                 if AppData.active-modal == "local-import": HorizontalLayout {
                     spacing: 9px;
                     VelruButton { label: AppData.localized("Cancel", "Abbrechen", "Annuler", "रद्द करें"); clicked => { AppLogic.close-modal(); } }
-                    VelruButton { label: "Acknowledge and stage"; primary: true; clicked => { AppLogic.confirm-local-import(); } }
+                    VelruButton { label: "Accept and import"; enabled: !AppData.live-helper || (!AppData.usb-scanning && AppData.modal-input != ""); primary: true; clicked => { AppLogic.confirm-local-import(); } }
                 }
 
                 if AppData.active-modal == "report": VelruButton {

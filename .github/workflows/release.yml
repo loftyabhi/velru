@@ -14,8 +14,13 @@ on:
           - minor
           - major
           - none
+      dry_run:
+        description: Dry-run validation only (skip version bump, tag push, and Release publish)
+        required: false
+        default: false
+        type: boolean
   push:
-    branches: ['p8/**', 'main']
+    branches: ['main']
     paths:
       - Cargo.toml
       - Cargo.lock
@@ -32,7 +37,7 @@ on:
       - LICENSE
       - THIRD_PARTY_NOTICES.md
       - live/**
-      - .github/workflows/p8-release.yml
+      - .github/workflows/release.yml
 
 permissions:
   contents: write
@@ -50,7 +55,7 @@ jobs:
       value: ${{ steps.prep.outputs.version }}
       commit: ${{ steps.prep.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: true
@@ -80,6 +85,9 @@ jobs:
             else
               mode="none"
             fi
+          fi
+          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+            mode="none"
           fi
           if [[ "$mode" != "none" && "$GITHUB_REF" == "refs/heads/main" ]]; then
             new_ver=$(python3 - "$cur" "$mode" <<'PY'
@@ -124,7 +132,7 @@ jobs:
     outputs:
       iso_sha256: ${{ steps.launcher.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
@@ -150,22 +158,22 @@ jobs:
         id: launcher
         run: |
           head_sha=$(git rev-parse HEAD)
-          mkdir -p "$RUNNER_TEMP/p8-bin" "$RUNNER_TEMP/p8-build"
+          mkdir -p "$RUNNER_TEMP/launcher-bin" "$RUNNER_TEMP/launcher-build"
           for b in velru velrud velru-ui; do
-            cp "dist/bin/$b" "$RUNNER_TEMP/p8-bin/$b"
-            chmod 0755 "$RUNNER_TEMP/p8-bin/$b"
+            cp "dist/bin/$b" "$RUNNER_TEMP/launcher-bin/$b"
+            chmod 0755 "$RUNNER_TEMP/launcher-bin/$b"
           done
           docker run --rm --privileged \
             -v "$GITHUB_WORKSPACE:/repo:ro" \
-            -v "$RUNNER_TEMP/p8-bin:/velru-bins:ro" \
-            -v "$RUNNER_TEMP/p8-build:/build" \
+            -v "$RUNNER_TEMP/launcher-bin:/velru-bins:ro" \
+            -v "$RUNNER_TEMP/launcher-build:/build" \
             -e TMPDIR=/build debian:trixie-slim bash -ec '
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y live-build ca-certificates
-              bash /repo/live/build-p8.sh --bin-dir /velru-bins
-              chmod a+rx /build/velru-p8-build.*
+              bash /repo/live/build-launcher.sh --bin-dir /velru-bins
+              chmod a+rx /build/velru-launcher-build.*
             '
-          bdir=$(find "$RUNNER_TEMP/p8-build" -maxdepth 1 -type d -name 'velru-p8-build.*' | head -n1)
+          bdir=$(find "$RUNNER_TEMP/launcher-build" -maxdepth 1 -type d -name 'velru-launcher-build.*' | head -n1)
           sudo chown "$(id -u):$(id -g)" "$bdir" "$bdir/SHA256SUMS"
           printf '%s\n' "$head_sha" > "$bdir/velru-launcher.commit"
           cp "$bdir/velru-launcher.iso" "$bdir/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso"
@@ -190,16 +198,16 @@ jobs:
           EOF
           "$flasher" verify-manifest "$bdir/velru-release-manifest.json" --version ${{ needs.version.outputs.value }} --unsafe-allow-unsigned-schema-only
           (cd "$bdir" && sha256sum velru-launcher-${{ needs.version.outputs.value }}-amd64.iso velru-release-manifest.json > SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: velru-p8-launcher
+          name: velru-launcher-iso
           path: |
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-release-manifest.json
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/SHA256SUMS
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/build-tools.txt
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/velru-launcher.commit
-            ${{ runner.temp }}/p8-build/velru-p8-build.*/live-image-amd64.packages
+            ${{ runner.temp }}/launcher-build/velru-launcher-build.*/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso
+            ${{ runner.temp }}/launcher-build/velru-launcher-build.*/velru-release-manifest.json
+            ${{ runner.temp }}/launcher-build/velru-launcher-build.*/SHA256SUMS
+            ${{ runner.temp }}/launcher-build/velru-launcher-build.*/build-tools.txt
+            ${{ runner.temp }}/launcher-build/velru-launcher-build.*/velru-launcher.commit
+            ${{ runner.temp }}/launcher-build/velru-launcher-build.*/live-image-amd64.packages
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -228,7 +236,7 @@ jobs:
             test -x /usr/bin/velru-flasher
             test -f /usr/share/applications/velru-flasher.desktop
           "
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: velru-linux-packages
           path: |
@@ -241,7 +249,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
@@ -263,7 +271,7 @@ jobs:
           Copy-Item THIRD_PARTY_NOTICES.md dist/windows/THIRD_PARTY_NOTICES.md
           Compress-Archive -Path dist/windows/velru-flasher.exe, dist/windows/LICENSE, dist/windows/THIRD_PARTY_NOTICES.md, dist/windows/velru-windows-sbom.cdx.json -DestinationPath dist/windows/velru-flasher-${{ needs.version.outputs.value }}-windows-x86_64.zip
           Get-FileHash dist/windows/velru-flasher.exe, dist/windows/velru-flasher-${{ needs.version.outputs.value }}-windows-x86_64.zip -Algorithm SHA256 | Format-Table -AutoSize > dist/windows/SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: velru-windows-provisioner
           path: dist/windows/*
@@ -271,11 +279,11 @@ jobs:
 
   sign-and-release:
     needs: [version, linux-packages, windows-provisioner]
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !inputs.dry_run
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           fetch-depth: 0
@@ -283,7 +291,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.85.0"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/artifacts
       - name: Assemble, OpenPGP-sign, tag, verify, and publish GitHub Release

@@ -10,15 +10,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::app::{
-    cancel_job, execute_reboot_plan, execute_system_power, import_custom_url, import_local_iso,
-    inspect_doctor, inspect_recovery, inspect_recovery_ephemeral, inspect_status,
-    inspect_ventoy_status, list_jobs, list_library, list_local_import_isos,
-    load_telemetry_usb_state, prepare_boot_plan, reconcile_usb_state, restore_ventoy_backup_cmd,
-    save_telemetry_usb_queue, sync_ventoy_config_cmd, transfer_embedded_release,
-    verify_published_image,
+    cancel_job, enqueue_download_item, execute_reboot_plan, execute_system_power,
+    import_custom_url_with_observer, import_local_iso, inspect_doctor, inspect_recovery,
+    inspect_recovery_ephemeral, inspect_status, inspect_ventoy_status, list_jobs, list_library,
+    list_local_import_isos, load_download_queue, load_telemetry_usb_state, mutate_download_queue,
+    prepare_boot_plan, reconcile_usb_state, reorder_download_item, restore_ventoy_backup_cmd,
+    resume_job_with_observer, run_next_queued_download_with_observer, save_telemetry_usb_queue,
+    sync_ventoy_config_cmd, transfer_embedded_release_with_observer, verify_published_image,
 };
 use crate::catalogue::{CatalogueFreshness, CompatibilityAssessment, ReleaseEntry};
-use crate::download::JobRecord;
+use crate::download::{
+    is_strong_etag, DownloadQueue, JobRecord, QueueMutation, TransferProgressSnapshot,
+};
 use crate::error::{ErrorCode, VelruError};
 use crate::handoff::{BootPlan, BootPlanMode, VentoySyncReport};
 use crate::library::ReconcileOutcome;
@@ -26,7 +29,7 @@ use crate::model::{DoctorReport, RecoveryReport, StatusReport};
 use crate::policy::{validate_local_import_rel_path, validate_url, UrlPolicy};
 use crate::ports::{
     DeviceProbe, DurableUsbStore, HttpDownloadPort, RebootPort, RecoveryStore,
-    SignatureVerifierPort, UsbMountPort,
+    SignatureVerifierPort, TransferProgressObserver, UsbMountPort,
 };
 use crate::telemetry::{validate_telemetry_event_v2, TelemetryQueue, TelemetryUsbState};
 use crate::verification::{is_valid_sha256_hex, ImageReceipt};
@@ -78,6 +81,9 @@ pub enum HelperRequest {
     VentoyStatus,
     VentoySync,
     VentoyRestore,
+    PrepareBootOnce {
+        image_id: String,
+    },
     PrepareBootPlan {
         image_id: String,
         experimental_default: bool,
@@ -87,9 +93,20 @@ pub enum HelperRequest {
         confirm: bool,
         dry_run: bool,
     },
+    ConfirmRebootTimed {
+        plan_id: String,
+        confirm: bool,
+        dry_run: bool,
+        max_wait_ms: u64,
+    },
     SystemPower {
         reboot: bool,
         confirm: bool,
+    },
+    SystemPowerTimed {
+        reboot: bool,
+        confirm: bool,
+        max_wait_ms: u64,
     },
     TransferEmbeddedRelease {
         release_id: String,
@@ -101,6 +118,9 @@ pub enum HelperRequest {
         acknowledge_unverified: bool,
     },
     CancelJob {
+        job_id: String,
+    },
+    ResumeJob {
         job_id: String,
     },
     ListLocalIsos,
@@ -118,6 +138,37 @@ pub enum HelperRequest {
     TelemetryCommit {
         queue: TelemetryQueue,
     },
+    QueueGet,
+    QueueEnqueue {
+        release_id: String,
+    },
+    QueueEnqueueTimed {
+        release_id: String,
+        max_wait_ms: u64,
+    },
+    QueueReorder {
+        item_id: String,
+        move_up: bool,
+    },
+    QueueReorderTimed {
+        item_id: String,
+        move_up: bool,
+        max_wait_ms: u64,
+    },
+    QueueMutate {
+        item_id: Option<String>,
+        action: QueueMutation,
+    },
+    QueueMutateTimed {
+        item_id: Option<String>,
+        action: QueueMutation,
+        max_wait_ms: u64,
+    },
+    QueuePauseControl {
+        expected_job_id: Option<String>,
+        max_wait_ms: u64,
+    },
+    QueueRunNext,
 }
 
 /// Response payload returned by the privileged helper on success.
@@ -148,8 +199,18 @@ pub enum HelperPayload {
     LocalIsos(Vec<String>),
     Progress {
         written_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<TransferProgressSnapshot>,
+        #[serde(default)]
+        heartbeat: u64,
     },
     TelemetryState(Box<TelemetryUsbState>),
+    Queue(Box<DownloadQueue>),
+    QueueStep {
+        queue: Box<DownloadQueue>,
+        job: Option<Box<JobRecord>>,
+        receipt: Option<Box<ImageReceipt>>,
+    },
     Ack,
 }
 
@@ -205,10 +266,12 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
         HelperRequest::LibraryRemove { image_id } | HelperRequest::LibraryVerify { image_id } => {
             validate_opaque_id(image_id, "image_id")?;
         }
-        HelperRequest::PrepareBootPlan { image_id, .. } => {
+        HelperRequest::PrepareBootOnce { image_id }
+        | HelperRequest::PrepareBootPlan { image_id, .. } => {
             validate_opaque_id(image_id, "image_id")?;
         }
-        HelperRequest::ConfirmReboot { plan_id, .. } => {
+        HelperRequest::ConfirmReboot { plan_id, .. }
+        | HelperRequest::ConfirmRebootTimed { plan_id, .. } => {
             validate_opaque_id(plan_id, "plan_id")?;
         }
         HelperRequest::TransferEmbeddedRelease {
@@ -242,8 +305,29 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
                 }
             }
         }
-        HelperRequest::CancelJob { job_id } => {
+        HelperRequest::CancelJob { job_id } | HelperRequest::ResumeJob { job_id } => {
             validate_opaque_id(job_id, "job_id")?;
+        }
+        HelperRequest::QueueEnqueue { release_id }
+        | HelperRequest::QueueEnqueueTimed { release_id, .. } => {
+            validate_opaque_id(release_id, "release_id")?;
+        }
+        HelperRequest::QueueReorder { item_id, .. }
+        | HelperRequest::QueueReorderTimed { item_id, .. } => {
+            validate_opaque_id(item_id, "item_id")?;
+        }
+        HelperRequest::QueueMutate { item_id, .. }
+        | HelperRequest::QueueMutateTimed { item_id, .. } => {
+            if let Some(id) = item_id {
+                validate_opaque_id(id, "item_id")?;
+            }
+        }
+        HelperRequest::QueuePauseControl {
+            expected_job_id, ..
+        } => {
+            if let Some(id) = expected_job_id {
+                validate_opaque_id(id, "job_id")?;
+            }
         }
         HelperRequest::ImportLocalIso {
             managed_rel_path,
@@ -266,6 +350,7 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
         | HelperRequest::RecoverySnapshot
         | HelperRequest::RecoveryReconcile { .. }
         | HelperRequest::SystemPower { .. }
+        | HelperRequest::SystemPowerTimed { .. }
         | HelperRequest::JobsList
         | HelperRequest::CatalogueList
         | HelperRequest::CatalogueSync
@@ -277,7 +362,9 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
         | HelperRequest::TelemetryGet
         | HelperRequest::VentoyStatus
         | HelperRequest::VentoySync
-        | HelperRequest::VentoyRestore => {}
+        | HelperRequest::VentoyRestore
+        | HelperRequest::QueueGet
+        | HelperRequest::QueueRunNext => {}
         HelperRequest::TelemetryCommit { queue } => {
             for item in &queue.pending {
                 validate_telemetry_event_v2(&item.event)?;
@@ -331,16 +418,28 @@ fn reject_unknown_ipc_keys(raw: &[u8]) -> Result<(), VelruError> {
         | "telemetry_get"
         | "ventoy_status"
         | "ventoy_sync"
-        | "ventoy_restore" => &["op"],
+        | "ventoy_restore"
+        | "queue_get"
+        | "queue_run_next"
+        | "cancel_power" => &["op"],
+        "queue_enqueue" => &["op", "release_id"],
+        "queue_enqueue_timed" => &["op", "release_id", "max_wait_ms"],
+        "queue_reorder" => &["op", "item_id", "move_up"],
+        "queue_reorder_timed" => &["op", "item_id", "move_up", "max_wait_ms"],
+        "queue_mutate" => &["op", "item_id", "action"],
+        "queue_mutate_timed" => &["op", "item_id", "action", "max_wait_ms"],
+        "queue_pause_control" => &["op", "expected_job_id", "max_wait_ms"],
         "telemetry_set" => &["op", "enabled"],
         "telemetry_commit" => &["op", "queue"],
         "recovery_status" => &["op", "mount", "read_write"],
         "recovery_reconcile" => &["op", "mount"],
         "stage_launcher" => &["op", "version"],
-        "library_remove" | "library_verify" => &["op", "image_id"],
+        "library_remove" | "library_verify" | "prepare_boot_once" => &["op", "image_id"],
         "prepare_boot_plan" => &["op", "image_id", "experimental_default"],
         "confirm_reboot" => &["op", "plan_id", "confirm", "dry_run"],
+        "confirm_reboot_timed" => &["op", "plan_id", "confirm", "dry_run", "max_wait_ms"],
         "system_power" => &["op", "reboot", "confirm"],
+        "system_power_timed" => &["op", "reboot", "confirm", "max_wait_ms"],
         "transfer_embedded_release" => &["op", "release_id", "resume_job_id"],
         "import_custom_url" => &["op", "url", "expected_sha256", "acknowledge_unverified"],
         "import_local_iso" => &[
@@ -349,7 +448,7 @@ fn reject_unknown_ipc_keys(raw: &[u8]) -> Result<(), VelruError> {
             "expected_sha256",
             "acknowledge_unverified",
         ],
-        "cancel_job" => &["op", "job_id"],
+        "cancel_job" | "resume_job" => &["op", "job_id"],
         other => {
             return Err(VelruError::new(
                 ErrorCode::PolicyRejected,
@@ -429,6 +528,7 @@ pub fn read_framed_bytes(reader: &mut dyn Read) -> Result<Vec<u8>, VelruError> {
 
 fn redact_job_for_ipc(mut job: JobRecord) -> JobRecord {
     // Keep private resume material and untrusted raw error text on the USB.
+    job.has_strong_validator = job.strong_etag.as_deref().is_some_and(is_strong_etag);
     job.source_url_fetch.clear();
     job.source_url_redacted.clear();
     job.error_message = None;
@@ -461,6 +561,24 @@ pub fn dispatch_helper_request_with_ports(
     rebooter: &dyn RebootPort,
     http: Option<&dyn HttpDownloadPort>,
     verifier: Option<&dyn SignatureVerifierPort>,
+) -> HelperResponseEnvelope {
+    dispatch_helper_request_with_observer(
+        env, probe, mounter, scanner, store, rebooter, http, verifier, None,
+    )
+}
+
+/// Execute a validated [`HelperRequestEnvelope`] with optional HTTP, signature-verification, and progress observer ports.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_helper_request_with_observer(
+    env: &HelperRequestEnvelope,
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    scanner: &dyn RecoveryStore,
+    store: &dyn DurableUsbStore,
+    rebooter: &dyn RebootPort,
+    http: Option<&dyn HttpDownloadPort>,
+    verifier: Option<&dyn SignatureVerifierPort>,
+    observer: Option<&dyn TransferProgressObserver>,
 ) -> HelperResponseEnvelope {
     if let Err(err) = validate_helper_request(env) {
         return HelperResponseEnvelope::Err {
@@ -532,6 +650,10 @@ pub fn dispatch_helper_request_with_ports(
         HelperRequest::VentoyRestore => {
             restore_ventoy_backup_cmd(probe, mounter, store).map(HelperPayload::VentoyReport)
         }
+        HelperRequest::PrepareBootOnce { image_id } => {
+            prepare_boot_plan(probe, mounter, store, image_id, BootPlanMode::BootOnce)
+                .map(|plan| HelperPayload::BootPlan(Box::new(plan)))
+        }
         HelperRequest::PrepareBootPlan {
             image_id,
             experimental_default,
@@ -548,17 +670,24 @@ pub fn dispatch_helper_request_with_ports(
             plan_id,
             confirm,
             dry_run,
+        }
+        | HelperRequest::ConfirmRebootTimed {
+            plan_id,
+            confirm,
+            dry_run,
+            ..
         } => execute_reboot_plan(probe, mounter, store, rebooter, plan_id, *confirm, *dry_run)
             .map(|p| HelperPayload::BootPlan(Box::new(p))),
-        HelperRequest::SystemPower { reboot, confirm } => {
-            execute_system_power(probe, mounter, rebooter, *reboot, *confirm)
-                .map(|()| HelperPayload::Ack)
-        }
+        HelperRequest::SystemPower { reboot, confirm }
+        | HelperRequest::SystemPowerTimed {
+            reboot, confirm, ..
+        } => execute_system_power(probe, mounter, rebooter, *reboot, *confirm)
+            .map(|()| HelperPayload::Ack),
         HelperRequest::TransferEmbeddedRelease {
             release_id,
             resume_job_id,
         } => match (http, verifier) {
-            (Some(http_port), Some(sig_port)) => transfer_embedded_release(
+            (Some(http_port), Some(sig_port)) => transfer_embedded_release_with_observer(
                 probe,
                 mounter,
                 http_port,
@@ -566,6 +695,20 @@ pub fn dispatch_helper_request_with_ports(
                 store,
                 release_id,
                 resume_job_id.as_deref(),
+                observer,
+            )
+            .map(|(job, receipt)| HelperPayload::TransferResult {
+                job: Box::new(redact_job_for_ipc(job)),
+                receipt: Box::new(receipt),
+            }),
+            _ => Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Transfer ports unavailable in this helper context",
+            )),
+        },
+        HelperRequest::ResumeJob { job_id } => match (http, verifier) {
+            (Some(http_port), Some(sig_port)) => resume_job_with_observer(
+                probe, mounter, http_port, sig_port, store, job_id, None, observer,
             )
             .map(|(job, receipt)| HelperPayload::TransferResult {
                 job: Box::new(redact_job_for_ipc(job)),
@@ -581,7 +724,7 @@ pub fn dispatch_helper_request_with_ports(
             expected_sha256,
             acknowledge_unverified,
         } => match http {
-            Some(http_port) => import_custom_url(
+            Some(http_port) => import_custom_url_with_observer(
                 probe,
                 mounter,
                 http_port,
@@ -590,6 +733,7 @@ pub fn dispatch_helper_request_with_ports(
                 expected_sha256.as_deref(),
                 *acknowledge_unverified,
                 None,
+                observer,
             )
             .map(|(job, receipt)| HelperPayload::TransferResult {
                 job: Box::new(redact_job_for_ipc(job)),
@@ -621,7 +765,11 @@ pub fn dispatch_helper_request_with_ports(
             job: Box::new(redact_job_for_ipc(job)),
             receipt: Box::new(receipt),
         }),
-        HelperRequest::TransferProgress => Ok(HelperPayload::Progress { written_bytes: 0 }),
+        HelperRequest::TransferProgress => Ok(HelperPayload::Progress {
+            written_bytes: 0,
+            snapshot: None,
+            heartbeat: 0,
+        }),
         HelperRequest::PauseActiveTransfer => Ok(HelperPayload::Ack),
         HelperRequest::TelemetrySet { enabled } => {
             crate::app::set_telemetry_preference(probe, mounter, store, *enabled)
@@ -633,6 +781,60 @@ pub fn dispatch_helper_request_with_ports(
             save_telemetry_usb_queue(probe, mounter, store, queue.clone())
                 .map(|()| HelperPayload::Ack)
         }
+        HelperRequest::QueueGet => {
+            load_download_queue(probe, mounter, store).map(|q| HelperPayload::Queue(Box::new(q)))
+        }
+        HelperRequest::QueueEnqueue { release_id }
+        | HelperRequest::QueueEnqueueTimed { release_id, .. } => match verifier {
+            Some(sig_port) => enqueue_download_item(probe, mounter, sig_port, store, release_id)
+                .map(|q| HelperPayload::Queue(Box::new(q))),
+            None => Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Signature verifier unavailable in this helper context",
+            )),
+        },
+        HelperRequest::QueueReorder { item_id, move_up }
+        | HelperRequest::QueueReorderTimed {
+            item_id, move_up, ..
+        } => reorder_download_item(probe, mounter, store, item_id, *move_up)
+            .map(|q| HelperPayload::Queue(Box::new(q))),
+        HelperRequest::QueueMutate { item_id, action }
+        | HelperRequest::QueueMutateTimed {
+            item_id, action, ..
+        } => mutate_download_queue(probe, mounter, store, item_id.as_deref(), *action)
+            .map(|q| HelperPayload::Queue(Box::new(q))),
+        HelperRequest::QueuePauseControl {
+            expected_job_id, ..
+        } => crate::app::mutate_queue_checked(
+            probe,
+            mounter,
+            store,
+            None,
+            crate::download::QueueMutation::PauseQueue,
+            expected_job_id.as_deref(),
+        )
+        .map(|q| HelperPayload::Queue(Box::new(q))),
+        HelperRequest::QueueRunNext => match (http, verifier) {
+            (Some(http_port), Some(sig_port)) => run_next_queued_download_with_observer(
+                probe, mounter, http_port, sig_port, store, observer,
+            )
+            .map(|opt| match opt {
+                Some((q, job, receipt)) => HelperPayload::QueueStep {
+                    queue: Box::new(q),
+                    job: Some(Box::new(redact_job_for_ipc(job))),
+                    receipt: Some(Box::new(receipt)),
+                },
+                None => HelperPayload::QueueStep {
+                    queue: Box::new(load_download_queue(probe, mounter, store).unwrap_or_default()),
+                    job: None,
+                    receipt: None,
+                },
+            }),
+            _ => Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Transfer ports unavailable in this helper context",
+            )),
+        },
     };
 
     match result {

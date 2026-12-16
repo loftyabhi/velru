@@ -10,7 +10,7 @@ export component HandoffView inherits VerticalLayout {
 
     SectionHeader {
         title: AppData.localized("Prepare installer", "Installation vorbereiten", "Préparer l’installation", "इंस्टॉलर तैयार करें");
-        subtitle: "Review the hand-off before restarting.";
+        subtitle: "Check the image before starting the installer.";
     }
 
     if AppData.handoff-name == "": VerticalLayout {
@@ -28,122 +28,78 @@ export component HandoffView inherits VerticalLayout {
     if AppData.handoff-name != "": VerticalLayout {
         spacing: 14px;
 
-        NoticeBanner {
-            title: "Velru does not partition or format internal disks.";
-            body: "The official installer controls disk selection and changes after hand-off.";
-        }
-
-        if !AppData.handoff-eligible: NoticeBanner {
-            tone: "warn";
-            title: "Managed hand-off blocked.";
-            body: AppData.handoff-block-reason;
-        }
-
         PanelCard {
             VerticalLayout {
                 padding: 18px;
-                spacing: 10px;
-
+                spacing: 16px;
                 HorizontalLayout {
                     spacing: 12px;
-                    OsMark {
-                        text: AppData.handoff-mark-text;
-                        kind: AppData.handoff-mark-kind;
-                        size: 42px;
-                    }
+                    OsMark { text: AppData.handoff-mark-text; kind: AppData.handoff-mark-kind; size: 46px; }
                     VerticalLayout {
                         horizontal-stretch: 1;
-                        spacing: 2px;
+                        alignment: center;
+                        spacing: 4px;
                         Text {
-                            text: AppData.handoff-name + (AppData.handoff-version != "" ? " " + AppData.handoff-version : "");
-                            font-size: 17px;
+                            text: AppData.handoff-name + " " + AppData.handoff-version;
+                            font-size: 19px;
                             font-weight: 700;
                             color: Theme.ink;
                             wrap: word-wrap;
                         }
-                        Text {
-                            text: "Official installer hand-off";
-                            font-size: 14px;
-                            color: Theme.muted;
+                        Text { text: AppData.verify-badge-label; font-size: 13px; color: Theme.muted; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        StatusTag {
+                            label: AppData.handoff-eligible ? "Ready to restart" : "Boot blocked";
+                            tone: AppData.handoff-eligible ? "good" : "warn";
                         }
                     }
                 }
-
-                StageRow {
-                    badge: "1";
-                    title: "Keep the Velru USB connected.";
-                    detail: "Save any work and connect laptop power.";
+                if !AppData.handoff-eligible: NoticeBanner {
+                    title: "This image cannot start";
+                    body: AppData.handoff-block-reason;
+                    tone: "warn";
                 }
-                StageRow {
-                    badge: "2";
-                    title: "Restart into your USB.";
-                    detail: "Select the entry below in Ventoy's boot menu; use the firmware boot menu if needed.";
-                }
-
-                // Simulated / illustrative Ventoy menu preview box matching index.html
-                Rectangle {
-                    border-radius: 5px;
-                    border-width: 1px;
-                    border-color: Theme.line;
-                    background: Theme.console-bg;
-
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 4px;
-                        Text {
-                            text: "Ventoy · boot menu selection";
-                            font-family: "monospace";
-                            font-size: 13px;
-                            color: Theme.console-ink;
-                        }
-                        Text {
-                            text: "velru-launcher.iso";
-                            font-family: "monospace";
-                            font-size: 13px;
-                            color: Theme.console-ink;
-                        }
-                        Rectangle {
-                            border-radius: 3px;
-                            background: Theme.console-pick-bg;
+                if AppData.handoff-eligible: VerticalLayout {
+                    spacing: 12px;
+                    StageRow {
+                        badge: "1";
+                        title: "Restart with the USB connected";
+                        detail: "Save your work. Choose the USB in the firmware menu if prompted.";
+                    }
+                    StageRow {
+                        badge: "2";
+                        title: "Boot the installer once";
+                        detail: "Velru checks the image and opens it automatically.";
+                    }
+                    Rectangle {
+                        background: #102127;
+                        border-radius: 9px;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
                             HorizontalLayout {
-                                padding-left: 6px;
-                                padding-right: 6px;
-                                padding-top: 2px;
-                                padding-bottom: 2px;
-                                Text {
-                                    text: "> " + AppData.handoff-menu-file;
-                                    font-family: "monospace";
-                                    font-size: 13px;
-                                    font-weight: 700;
-                                    color: Theme.console-pick-ink;
+                                spacing: 8px;
+                                Image { source: @image-url("../icons/velru-logo.svg"); width: 18px; height: 18px; colorize: #83e0c7; }
+                                Text { text: "Velru USB   /   Next boot"; color: #eef4f4; font-size: 13px; horizontal-stretch: 1; }
+                            }
+                            Rectangle {
+                                background: #83e0c7;
+                                border-radius: 4px;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    Text { text: AppData.handoff-menu-file; font-family: "monospace"; color: #102127; font-weight: 700; font-size: 14px; wrap: char-wrap; }
                                 }
                             }
-                        }
-                        Text {
-                            text: "Use arrow keys and Enter";
-                            font-family: "monospace";
-                            font-size: 12px;
-                            color: Theme.console-ink;
+                            Text { text: "The following USB boot returns to Velru."; font-size: 12px; color: #c2d6d8; }
                         }
                     }
-                }
-
-                StageRow {
-                    badge: "3";
-                    title: "Choose the target drive in the official installer.";
-                    detail: "Read its erase and partition warnings carefully.";
-                }
-                StageRow {
-                    badge: "4";
-                    title: "Remove the USB only when the installer says it is safe.";
-                    detail: "Then boot the installed OS.";
-                }
-
-                Text {
-                    text: "Return to Velru: If installation fails or you need another image, reboot from the USB and select velru-launcher.iso.";
-                    font-size: 12px;
-                    color: Theme.muted;
-                    wrap: word-wrap;
+                    StageRow {
+                        badge: "3";
+                        title: "Follow the installer";
+                        detail: "The installer controls disk changes. Check the destination drive before you continue.";
+                    }
                 }
             }
         }
@@ -161,7 +117,7 @@ export component HandoffView inherits VerticalLayout {
                 clicked => { AppLogic.report-boot-worked(); }
             }
             VelruButton {
-                label: AppData.localized("Restart now", "Jetzt neu starten", "Redémarrer", "अभी रीस्टार्ट करें");
+                label: AppData.localized("Restart into installer", "Installer starten", "Lancer l’installateur", "इंस्टॉलर शुरू करें");
                 primary: true;
                 enabled: AppData.handoff-eligible;
                 clicked => { AppLogic.open-restart-modal(); }

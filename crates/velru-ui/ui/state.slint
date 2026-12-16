@@ -48,6 +48,19 @@ export struct SavedJobItem {
     is-custom: bool,
 }
 
+export struct QueueCardItem {
+    item-id: string,
+    release-id: string,
+    name: string,
+    status: string,
+    detail: string,
+    tone: string, // info | warn | bad | good
+    can-up: bool,
+    can-down: bool,
+    can-retry: bool,
+    can-skip: bool,
+}
+
 export global AppData {
     in-out property <string> report-preview: "";
     in-out property <bool> reporting-available: false;
@@ -66,6 +79,7 @@ export global AppData {
     in-out property <string> operation;
     in-out property <bool> toast-error;
     in-out property <string> wifi-security: "manual";
+    in-out property <bool> show-wifi-password: false;
     in-out property <bool> network-busy: false;
     in-out property <string> active-wifi-ssid: "";
     in-out property <string> selected-wifi-ssid: "";
@@ -103,6 +117,9 @@ export global AppData {
     // Library & job state
     in-out property <bool> live-helper: false;
     in-out property <[SavedJobItem]> saved-jobs: [];
+    in-out property <[QueueCardItem]> queue-items: [];
+    in-out property <bool> queue-paused: false;
+    in-out property <string> queue-summary: "";
     in-out property <bool> has-job: false;
     in-out property <string> job-name: "";
     in-out property <string> job-version-size: "";
@@ -112,8 +129,10 @@ export global AppData {
     in-out property <string> job-tag-label: "";
     in-out property <string> job-tag-tone: "neutral";
     in-out property <int> job-percent: 0;
+    in-out property <bool> job-total-known: true;
     in-out property <string> job-transferred-label: "";
     in-out property <string> job-rate-label: "";
+    in-out property <string> job-status-note: "";
     in-out property <bool> job-is-demo: false;
     in-out property <[LibraryItem]> library-items: [];
 
@@ -132,6 +151,8 @@ export global AppData {
     in-out property <string> verify-note: "";
 
     // Handoff state
+    in-out property <[string]> usb-candidates;
+    in-out property <bool> usb-scanning: false;
     in-out property <string> handoff-name: "";
     in-out property <string> handoff-version: "";
     in-out property <string> handoff-mark-text: "lm";
@@ -203,6 +224,10 @@ export global AppLogic {
     callback retry-download();
     callback retry-saved-job(string, string, bool);
     callback discard-saved-job(string);
+    callback queue-add(string);
+    callback queue-move(string, bool);
+    callback queue-pause-toggle();
+    callback queue-item-action(string, string);
     callback reconcile-usb();
     callback view-evidence(string);
     callback request-remove-item(string);

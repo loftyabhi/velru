@@ -1,10 +1,13 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 use velru_core::app::{inspect_doctor, list_active_catalogue};
 use velru_core::catalogue::{CatalogueFreshness, CompatibilityAssessment, ReleaseEntry};
-use velru_core::download::JobRecord;
+use velru_core::download::{
+    DownloadQueue, JobRecord, QueueMutation, TransferProgressSnapshot, TransferStage,
+};
 use velru_core::error::{ErrorCode, VelruError};
 use velru_core::handoff::BootPlan;
 use velru_core::ipc::{HelperPayload, HelperRequest};
@@ -29,6 +32,7 @@ pub struct SystemSnapshot {
     pub helper_connected: bool,
     pub recovery: Option<RecoveryReport>,
     pub jobs: Vec<JobRecord>,
+    pub queue: DownloadQueue,
     pub library: Vec<ImageReceipt>,
     pub ventoy_status: Option<Map<String, Value>>,
     pub network: Option<NetworkStatusSummary>,
@@ -58,18 +62,50 @@ pub trait VelruBackend: Send + Sync {
         image_id: &str,
         experimental_default: bool,
     ) -> Result<BootPlan, VelruError>;
+    fn prepare_boot_plan_with_timeout(
+        &self,
+        image_id: &str,
+        experimental_default: bool,
+        _timeout: Duration,
+    ) -> Result<BootPlan, VelruError> {
+        self.prepare_boot_plan(image_id, experimental_default)
+    }
     fn confirm_reboot(&self, plan_id: &str, dry_run: bool) -> Result<BootPlan, VelruError>;
+    fn confirm_reboot_with_timeout(
+        &self,
+        plan_id: &str,
+        dry_run: bool,
+        _timeout: Duration,
+        _cancel: &AtomicBool,
+    ) -> Result<BootPlan, VelruError> {
+        self.confirm_reboot(plan_id, dry_run)
+    }
     fn system_power(&self, _reboot: bool, _confirm: bool) -> Result<(), VelruError> {
         Err(VelruError::new(
             ErrorCode::PolicyRejected,
             "System power control unavailable outside live runtime",
         ))
     }
+    fn system_power_with_timeout(
+        &self,
+        reboot: bool,
+        confirm: bool,
+        _timeout: Duration,
+        _cancel: &AtomicBool,
+    ) -> Result<(), VelruError> {
+        self.system_power(reboot, confirm)
+    }
     fn transfer_embedded_release(
         &self,
         release_id: &str,
         resume_job_id: Option<&str>,
     ) -> Result<(JobRecord, ImageReceipt), VelruError>;
+    fn resume_job(&self, _job_id: &str) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Resume by job ID unavailable in this backend",
+        ))
+    }
     fn import_custom_url(
         &self,
         url: &str,
@@ -85,12 +121,118 @@ pub trait VelruBackend: Send + Sync {
     ) -> Result<(JobRecord, ImageReceipt), VelruError>;
     fn cancel_job(&self, job_id: &str) -> Result<JobRecord, VelruError>;
     fn transfer_progress(&self) -> Result<u64, VelruError>;
+    fn transfer_progress_snapshot(&self) -> Result<TransferProgressSnapshot, VelruError> {
+        let written = self.transfer_progress()?;
+        Ok(TransferProgressSnapshot {
+            live_bytes: written,
+            stage: TransferStage::Downloading,
+            ..TransferProgressSnapshot::default()
+        })
+    }
+    fn queue_enqueue(&self, _release_id: &str) -> Result<DownloadQueue, VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Download queue unavailable in host preview",
+        ))
+    }
+    fn queue_enqueue_with_timeout(
+        &self,
+        release_id: &str,
+        _timeout: Duration,
+    ) -> Result<DownloadQueue, VelruError> {
+        self.queue_enqueue(release_id)
+    }
+    fn queue_reorder(&self, _item_id: &str, _move_up: bool) -> Result<DownloadQueue, VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Download queue unavailable in host preview",
+        ))
+    }
+    fn queue_reorder_with_timeout(
+        &self,
+        item_id: &str,
+        move_up: bool,
+        _timeout: Duration,
+    ) -> Result<DownloadQueue, VelruError> {
+        self.queue_reorder(item_id, move_up)
+    }
+    fn queue_mutate(
+        &self,
+        _item_id: Option<&str>,
+        _action: QueueMutation,
+    ) -> Result<DownloadQueue, VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Download queue unavailable in host preview",
+        ))
+    }
+    fn queue_mutate_with_timeout(
+        &self,
+        item_id: Option<&str>,
+        action: QueueMutation,
+        _timeout: Duration,
+    ) -> Result<DownloadQueue, VelruError> {
+        self.queue_mutate(item_id, action)
+    }
+    fn queue_pause_control(
+        &self,
+        _expected_job_id: Option<&str>,
+        _timeout: Duration,
+    ) -> Result<DownloadQueue, VelruError> {
+        self.queue_mutate(None, QueueMutation::PauseQueue)
+    }
+    fn queue_run_next(
+        &self,
+    ) -> Result<(DownloadQueue, Option<(JobRecord, ImageReceipt)>), VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Download queue unavailable in host preview",
+        ))
+    }
     fn pause_active_transfer(&self) -> Result<(), VelruError>;
     fn network_status(&self) -> Result<NetworkStatusSummary, VelruError>;
+    fn network_status_cancellable(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<NetworkStatusSummary, VelruError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(VelruError::new(
+                ErrorCode::CommitInterrupted,
+                "Network scan cancelled",
+            ));
+        }
+        self.network_status()
+    }
     fn link_status(&self) -> Result<NetworkStatusSummary, VelruError> {
         self.network_status()
     }
+    fn link_status_cancellable(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<NetworkStatusSummary, VelruError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(VelruError::new(
+                ErrorCode::CommitInterrupted,
+                "Link check cancelled",
+            ));
+        }
+        self.link_status()
+    }
     fn connect_wifi(&self, ssid: &str, passphrase: String) -> Result<(), VelruError>;
+    fn connect_wifi_cancellable(
+        &self,
+        ssid: &str,
+        passphrase: String,
+        cancel: &AtomicBool,
+    ) -> Result<(), VelruError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(VelruError::new(
+                ErrorCode::CommitInterrupted,
+                "Wi-Fi connect cancelled",
+            ));
+        }
+        self.connect_wifi(ssid, passphrase)
+    }
     fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError>;
     fn apply_keyboard_layout(&self, label: &str) -> Result<String, VelruError>;
     fn send_telemetry(&self, _event: &velru_core::telemetry::TelemetryEventV2) -> Delivery {
@@ -177,6 +319,10 @@ impl VelruBackend for LiveBackend {
                     Ok(HelperPayload::LibraryList(l)) => l,
                     _ => Vec::new(),
                 };
+                let queue = match client.call(HelperRequest::QueueGet) {
+                    Ok(HelperPayload::Queue(q)) => *q,
+                    _ => DownloadQueue::default(),
+                };
                 let ventoy_status = match client.call(HelperRequest::VentoyStatus) {
                     Ok(HelperPayload::VentoyStatus(v)) => Some(v),
                     _ => None,
@@ -189,6 +335,7 @@ impl VelruBackend for LiveBackend {
                     helper_connected: true,
                     recovery,
                     jobs,
+                    queue,
                     library,
                     ventoy_status,
                     network: None,
@@ -205,6 +352,7 @@ impl VelruBackend for LiveBackend {
             helper_connected: false,
             recovery: None,
             jobs: Vec::new(),
+            queue: DownloadQueue::default(),
             library: Vec::new(),
             ventoy_status: None,
             network: None,
@@ -268,16 +416,34 @@ impl VelruBackend for LiveBackend {
         image_id: &str,
         experimental_default: bool,
     ) -> Result<BootPlan, VelruError> {
+        self.prepare_boot_plan_with_timeout(image_id, experimental_default, Duration::from_secs(35))
+    }
+
+    fn prepare_boot_plan_with_timeout(
+        &self,
+        image_id: &str,
+        experimental_default: bool,
+        timeout: Duration,
+    ) -> Result<BootPlan, VelruError> {
         let client = self.helper_client().ok_or_else(|| {
             VelruError::new(
                 ErrorCode::PolicyRejected,
                 "Privileged velrud helper unavailable; hand-off blocked outside live USB",
             )
         })?;
-        match client.call(HelperRequest::PrepareBootPlan {
-            image_id: image_id.to_string(),
-            experimental_default,
-        })? {
+        match client.call_with_timeout(
+            if experimental_default {
+                HelperRequest::PrepareBootPlan {
+                    image_id: image_id.to_string(),
+                    experimental_default: true,
+                }
+            } else {
+                HelperRequest::PrepareBootOnce {
+                    image_id: image_id.to_string(),
+                }
+            },
+            timeout,
+        )? {
             HelperPayload::BootPlan(plan) => Ok(*plan),
             _ => Err(VelruError::new(
                 ErrorCode::Io,
@@ -287,17 +453,38 @@ impl VelruBackend for LiveBackend {
     }
 
     fn confirm_reboot(&self, plan_id: &str, dry_run: bool) -> Result<BootPlan, VelruError> {
+        self.confirm_reboot_with_timeout(
+            plan_id,
+            dry_run,
+            Duration::from_secs(30),
+            &AtomicBool::new(false),
+        )
+    }
+
+    fn confirm_reboot_with_timeout(
+        &self,
+        plan_id: &str,
+        dry_run: bool,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<BootPlan, VelruError> {
         let client = self.helper_client().ok_or_else(|| {
             VelruError::new(
                 ErrorCode::PolicyRejected,
                 "Privileged velrud helper unavailable",
             )
         })?;
-        match client.call(HelperRequest::ConfirmReboot {
-            plan_id: plan_id.to_string(),
-            confirm: true,
-            dry_run,
-        })? {
+        let max_wait_ms = timeout.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        match client.call_cancellable(
+            HelperRequest::ConfirmRebootTimed {
+                plan_id: plan_id.to_string(),
+                confirm: true,
+                dry_run,
+                max_wait_ms,
+            },
+            timeout,
+            cancel,
+        )? {
             HelperPayload::BootPlan(plan) => Ok(*plan),
             _ => Err(VelruError::new(
                 ErrorCode::Io,
@@ -307,13 +494,37 @@ impl VelruBackend for LiveBackend {
     }
 
     fn system_power(&self, reboot: bool, confirm: bool) -> Result<(), VelruError> {
+        self.system_power_with_timeout(
+            reboot,
+            confirm,
+            Duration::from_secs(30),
+            &AtomicBool::new(false),
+        )
+    }
+
+    fn system_power_with_timeout(
+        &self,
+        reboot: bool,
+        confirm: bool,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), VelruError> {
         let client = self.helper_client().ok_or_else(|| {
             VelruError::new(
                 ErrorCode::PolicyRejected,
                 "Privileged velrud helper unavailable",
             )
         })?;
-        match client.call(HelperRequest::SystemPower { reboot, confirm })? {
+        let max_wait_ms = timeout.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        match client.call_cancellable(
+            HelperRequest::SystemPowerTimed {
+                reboot,
+                confirm,
+                max_wait_ms,
+            },
+            timeout,
+            cancel,
+        )? {
             HelperPayload::Ack => Ok(()),
             _ => Err(VelruError::new(
                 ErrorCode::Io,
@@ -330,6 +541,12 @@ impl VelruBackend for LiveBackend {
         self.run_transfer(HelperRequest::TransferEmbeddedRelease {
             release_id: release_id.to_string(),
             resume_job_id: resume_job_id.map(str::to_string),
+        })
+    }
+
+    fn resume_job(&self, job_id: &str) -> Result<(JobRecord, ImageReceipt), VelruError> {
+        self.run_transfer(HelperRequest::ResumeJob {
+            job_id: job_id.to_string(),
         })
     }
 
@@ -394,6 +611,10 @@ impl VelruBackend for LiveBackend {
     }
 
     fn transfer_progress(&self) -> Result<u64, VelruError> {
+        self.transfer_progress_snapshot().map(|s| s.live_bytes)
+    }
+
+    fn transfer_progress_snapshot(&self) -> Result<TransferProgressSnapshot, VelruError> {
         let client = self.helper_client().ok_or_else(|| {
             VelruError::new(
                 ErrorCode::PolicyRejected,
@@ -401,7 +622,15 @@ impl VelruBackend for LiveBackend {
             )
         })?;
         match client.call_with_timeout(HelperRequest::TransferProgress, FAST_CTRL_TIMEOUT)? {
-            HelperPayload::Progress { written_bytes } => Ok(written_bytes),
+            HelperPayload::Progress {
+                written_bytes,
+                snapshot,
+                ..
+            } => Ok(snapshot.unwrap_or_else(|| TransferProgressSnapshot {
+                live_bytes: written_bytes,
+                stage: TransferStage::Downloading,
+                ..TransferProgressSnapshot::default()
+            })),
             _ => Err(VelruError::new(
                 ErrorCode::Io,
                 "Unexpected helper payload for transfer progress",
@@ -428,12 +657,32 @@ impl VelruBackend for LiveBackend {
     fn network_status(&self) -> Result<NetworkStatusSummary, VelruError> {
         LinuxNetworkAdapter.scan_wifi()
     }
+    fn network_status_cancellable(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<NetworkStatusSummary, VelruError> {
+        LinuxNetworkAdapter.scan_wifi_cancellable(cancel)
+    }
     fn link_status(&self) -> Result<NetworkStatusSummary, VelruError> {
         LinuxNetworkAdapter.status_and_scan()
+    }
+    fn link_status_cancellable(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<NetworkStatusSummary, VelruError> {
+        LinuxNetworkAdapter.status_and_scan_cancellable(cancel)
     }
 
     fn connect_wifi(&self, ssid: &str, passphrase: String) -> Result<(), VelruError> {
         LinuxNetworkAdapter.connect_wifi(ssid, passphrase)
+    }
+    fn connect_wifi_cancellable(
+        &self,
+        ssid: &str,
+        passphrase: String,
+        cancel: &AtomicBool,
+    ) -> Result<(), VelruError> {
+        LinuxNetworkAdapter.connect_wifi_cancellable(ssid, passphrase, cancel)
     }
 
     fn disconnect_wifi_or_offline(&self) -> Result<(), VelruError> {
@@ -506,6 +755,153 @@ impl VelruBackend for LiveBackend {
             _ => Err(VelruError::new(
                 ErrorCode::Io,
                 "Unexpected helper payload for telemetry commit",
+            )),
+        }
+    }
+
+    fn queue_enqueue(&self, release_id: &str) -> Result<DownloadQueue, VelruError> {
+        self.queue_enqueue_with_timeout(release_id, Duration::from_secs(10))
+    }
+
+    fn queue_enqueue_with_timeout(
+        &self,
+        release_id: &str,
+        timeout: Duration,
+    ) -> Result<DownloadQueue, VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        let max_wait_ms = timeout.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        match client.call_with_timeout(
+            HelperRequest::QueueEnqueueTimed {
+                release_id: release_id.to_string(),
+                max_wait_ms,
+            },
+            timeout,
+        )? {
+            HelperPayload::Queue(q) => Ok(*q),
+            _ => Err(VelruError::new(ErrorCode::Io, "Unexpected queue response")),
+        }
+    }
+
+    fn queue_reorder(&self, item_id: &str, move_up: bool) -> Result<DownloadQueue, VelruError> {
+        self.queue_reorder_with_timeout(item_id, move_up, Duration::from_secs(10))
+    }
+
+    fn queue_reorder_with_timeout(
+        &self,
+        item_id: &str,
+        move_up: bool,
+        timeout: Duration,
+    ) -> Result<DownloadQueue, VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        let max_wait_ms = timeout.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        match client.call_with_timeout(
+            HelperRequest::QueueReorderTimed {
+                item_id: item_id.to_string(),
+                move_up,
+                max_wait_ms,
+            },
+            timeout,
+        )? {
+            HelperPayload::Queue(q) => Ok(*q),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected queue reorder response",
+            )),
+        }
+    }
+
+    fn queue_mutate(
+        &self,
+        item_id: Option<&str>,
+        action: QueueMutation,
+    ) -> Result<DownloadQueue, VelruError> {
+        self.queue_mutate_with_timeout(item_id, action, Duration::from_secs(10))
+    }
+
+    fn queue_mutate_with_timeout(
+        &self,
+        item_id: Option<&str>,
+        action: QueueMutation,
+        timeout: Duration,
+    ) -> Result<DownloadQueue, VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        let max_wait_ms = timeout.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        match client.call_with_timeout(
+            HelperRequest::QueueMutateTimed {
+                item_id: item_id.map(str::to_string),
+                action,
+                max_wait_ms,
+            },
+            timeout,
+        )? {
+            HelperPayload::Queue(q) => Ok(*q),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected queue mutate response",
+            )),
+        }
+    }
+
+    fn queue_pause_control(
+        &self,
+        expected_job_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<DownloadQueue, VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        let max_wait_ms = timeout.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        match client.call_with_timeout(
+            HelperRequest::QueuePauseControl {
+                expected_job_id: expected_job_id.map(str::to_string),
+                max_wait_ms,
+            },
+            timeout,
+        )? {
+            HelperPayload::Queue(q) => Ok(*q),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected queue pause response",
+            )),
+        }
+    }
+
+    fn queue_run_next(
+        &self,
+    ) -> Result<(DownloadQueue, Option<(JobRecord, ImageReceipt)>), VelruError> {
+        let client = self.helper_client().ok_or_else(|| {
+            VelruError::new(
+                ErrorCode::PolicyRejected,
+                "Privileged velrud helper unavailable",
+            )
+        })?;
+        match client.call_with_timeout(HelperRequest::QueueRunNext, TRANSFER_IO_TIMEOUT)? {
+            HelperPayload::QueueStep {
+                queue,
+                job,
+                receipt,
+            } => Ok((*queue, job.zip(receipt).map(|(j, r)| (*j, *r)))),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "Unexpected queue step response",
             )),
         }
     }

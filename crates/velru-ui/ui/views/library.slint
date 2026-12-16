@@ -35,6 +35,18 @@ export component LibraryView inherits VerticalLayout {
         }
     }
 
+    if AppData.live-helper: HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 3px;
+            Text { text: "Already have an ISO?"; color: Theme.ink; font-weight: 700; font-size: 15px; }
+            Text { text: "Copy it to /imports on this USB, then scan for images."; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+        }
+        VelruButton { label: "Scan USB"; clicked => { AppLogic.open-local-import-modal(); } }
+    }
+
     for job in AppData.saved-jobs: Rectangle {
         background: job.tone == "bad" ? Theme.bad-bg
             : job.tone == "warn" ? Theme.warn-bg
@@ -162,7 +174,7 @@ export component LibraryView inherits VerticalLayout {
                 spacing: 10px;
 
                 Text {
-                    text: AppData.job-percent + "%";
+                    text: AppData.job-total-known ? AppData.job-percent + "%" : "Streaming";
                     font-size: 28px;
                     font-weight: 700;
                     color: Theme.ink;
@@ -174,16 +186,26 @@ export component LibraryView inherits VerticalLayout {
 
                 HorizontalLayout {
                     alignment: space-between;
+                    spacing: 12px;
                     Text {
                         text: AppData.job-transferred-label;
                         font-size: 12px;
                         color: Theme.muted;
+                        wrap: word-wrap;
                     }
                     Text {
                         text: AppData.job-rate-label;
                         font-size: 12px;
                         color: Theme.muted;
+                        wrap: word-wrap;
                     }
+                }
+
+                if AppData.job-status-note != "": Text {
+                    text: AppData.job-status-note;
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
                 }
 
                 if AppData.job-state == "verify": VerticalLayout {
@@ -226,6 +248,87 @@ export component LibraryView inherits VerticalLayout {
                             enabled: AppData.job-state != "paused";
                             clicked => { AppLogic.advance-demo-download(); }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    if AppData.queue-items.length > 0: VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            alignment: space-between;
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "Download queue";
+                    font-size: 17px;
+                    font-weight: 700;
+                    color: Theme.ink;
+                }
+                Text {
+                    text: AppData.queue-summary;
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+            }
+            VelruButton {
+                label: AppData.queue-paused ? "Resume queue" : "Pause queue";
+                clicked => { AppLogic.queue-pause-toggle(); }
+            }
+        }
+
+        for q in AppData.queue-items: PanelCard {
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: q.name;
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: Theme.ink;
+                        }
+                        StatusTag {
+                            label: q.status;
+                            tone: q.tone;
+                        }
+                    }
+                    if q.detail != "": Text {
+                        text: q.detail;
+                        font-size: 12px;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+                    if q.can-up: VelruButton {
+                        label: "Up";
+                        clicked => { AppLogic.queue-move(q.item-id, true); }
+                    }
+                    if q.can-down: VelruButton {
+                        label: "Down";
+                        clicked => { AppLogic.queue-move(q.item-id, false); }
+                    }
+                    if q.can-retry: VelruButton {
+                        label: "Retry";
+                        primary: true;
+                        clicked => { AppLogic.queue-item-action(q.item-id, "retry"); }
+                    }
+                    if q.can-skip: VelruButton {
+                        label: "Skip";
+                        clicked => { AppLogic.queue-item-action(q.item-id, "skip"); }
+                    }
+                    VelruButton {
+                        label: "Discard";
+                        clicked => { AppLogic.queue-item-action(q.item-id, "discard"); }
                     }
                 }
             }
@@ -294,6 +397,14 @@ export component LibraryView inherits VerticalLayout {
                     VelruButton {
                         label: AppData.localized("Remove", "Entfernen", "Supprimer", "हटाएँ");
                         clicked => { AppLogic.request-remove-item(entry.id); }
+                    }
+                    VelruButton {
+                        label: "Prepare installer";
+                        primary: true;
+                        clicked => {
+                            AppLogic.view-evidence(entry.id);
+                            AppLogic.navigate("handoff");
+                        }
                     }
                 }
             }
@@ -365,7 +476,7 @@ export component VerificationView inherits VerticalLayout {
                             alignment: start;
                             StatusTag {
                                 label: AppData.verify-badge-label;
-                                tone: AppData.verify-passed ? "good" : "bad";
+                                tone: !AppData.verify-passed ? "bad" : AppData.verify-badge-label == "Publisher verified" ? "good" : "warn";
                             }
                         }
                     }

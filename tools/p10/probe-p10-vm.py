@@ -80,16 +80,6 @@ def hmp(cmd):
     sock.sendall(cmd.encode() + b"\n")
     read_prompt()
 
-def key(k):
-    hmp(f"sendkey {k}")
-
-def capture():
-    if screen.exists():
-        screen.unlink()
-    hmp(f"screendump {screen}")
-    res = subprocess.run(["tesseract", str(screen), "stdout", "--psm", "6"], check=False, capture_output=True, text=True)
-    return res.stdout.lower()
-
 def serial_text():
     return serial.read_text(errors="replace") if serial.exists() else ""
 
@@ -104,19 +94,8 @@ try:
         time.sleep(0.1)
     read_prompt()
 
-    ventoy_rets = 0
-    for idx in range(40):
-        time.sleep(1.5)
-        state = capture()
-        in_ventoy = any(tok in state for tok in ("ventoy", "memdisk", "boot in normal", "launcher.iso"))
-        in_grub = (not in_ventoy) and any(tok in state for tok in ("live system", "velru", "toram", "failsafe"))
-        if in_grub:
-            key("ret")
-            break
-        if in_ventoy or idx in (4, 10, 18):
-            key("ret")
-            ventoy_rets += 1
-
+    # An injected Enter could mask a broken default or a missing timeout.
+    print("Waiting for automatic USB startup without keyboard input.", flush=True)
     # Only the disposable CI build carries the serial guest check.
     deadline = time.monotonic() + (300 if accel == "kvm" else 720)
     while time.monotonic() < deadline:
@@ -130,6 +109,7 @@ try:
 
     text = serial_text()
     if "VELRU_P10_OK" not in text:
+        hmp(f"screendump {screen}")
         raise RuntimeError(f"Timed out waiting for VELRU_P10_OK.\nSerial tail:\n{text[-2000:]}")
     print(f"P10 {args.firmware} graphical check passed cleanly.")
 finally:

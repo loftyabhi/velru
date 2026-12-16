@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::download::ResumePlan;
+use crate::download::{ResumePlan, TransferProgressSnapshot, TransferStage};
 use crate::error::VelruError;
 use crate::model::{
     Inventory, RawMountObservation, RecoveryEntry, VerifiedMount, VerifiedUsbSession,
@@ -62,6 +62,21 @@ pub trait DownloadSink {
     fn flush_checkpoint(&mut self) -> Result<u64, VelruError>;
     /// Cooperative cancellation flag polled every chunk.
     fn is_cancelled(&self) -> bool;
+    /// Notify sink of the accepted HTTP response metadata before streaming bytes.
+    fn on_response_accepted(
+        &mut self,
+        _start_offset: u64,
+        _expected_total: Option<u64>,
+        _strong_etag: Option<&str>,
+        _restart_reason: Option<&str>,
+        _active_source: Option<&str>,
+    ) -> Result<(), VelruError> {
+        Ok(())
+    }
+    /// Notify sink of live in-flight byte progress (not yet necessarily fsynced).
+    fn on_bytes_written(&mut self, _total_written: u64) {}
+    /// Notify sink of stage transition for live progress reporting.
+    fn on_stage_change(&mut self, _stage: TransferStage) {}
 }
 
 /// Outcome returned when a streaming HTTP transfer finishes or interrupts cleanly.
@@ -74,6 +89,11 @@ pub struct StreamTransferOutcome {
 
 /// Network HTTP/HTTPS adapter enforcing TLS, redirect validation, identity encoding, and RFC 9110 resume (`P3-02`, `P3-03`).
 pub trait HttpDownloadPort {
+    /// Measure latency/health of reviewed mirrors within a bounded budget, sorted best-first (`#32`).
+    fn rank_mirrors(&self, mirrors: &[String], _policy: &UrlPolicy) -> Vec<String> {
+        mirrors.to_vec()
+    }
+
     /// Fetch bounded metadata (e.g. `sha256sum.txt` / `.gpg`) with a hard byte limit.
     fn fetch_bounded_bytes(
         &self,
@@ -192,4 +212,9 @@ pub trait DurableUsbStore {
 pub trait RebootPort {
     fn trigger_reboot(&self) -> Result<(), VelruError>;
     fn trigger_poweroff(&self) -> Result<(), VelruError>;
+}
+
+/// Optional observer notified of fine-grained transfer stage, accepted offsets, and durability.
+pub trait TransferProgressObserver: Send + Sync {
+    fn update(&self, snapshot: TransferProgressSnapshot);
 }

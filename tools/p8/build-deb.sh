@@ -52,14 +52,17 @@ Categories=System;Utility;
 EOF
 chmod 0644 "$pkg_root/usr/share/applications/velru-flasher.desktop"
 
+installed_kib=$(du -sk "$pkg_root" | awk '{print $1}')
 cat > "$pkg_root/DEBIAN/control" << EOF
 Package: velru-flasher
 Version: ${VERSION}
 Section: utils
 Priority: optional
 Architecture: ${ARCH}
+Installed-Size: ${installed_kib}
+Maintainer: Velru Project <117755801+loftyabhi@users.noreply.github.com>
+Homepage: https://github.com/loftyabhi/velru
 Depends: libc6 (>= 2.34), libx11-6, libx11-xcb1, libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, util-linux, gpgv, tar, gzip, polkitd | policykit-1, pkexec | policykit-1, udisks2, zenity | kdialog
-Maintainer: Velru Project <maintainers@velru.invalid>
 Description: One-click verified USB creator for Velru
  Fetches or loads verified Ventoy and velru-launcher.iso artifacts, enforces
  strict removable-USB safety filters, provisions the USB drive, and performs

@@ -14,7 +14,12 @@ use crate::catalogue::{
     CACHE_TRUST_ROOT_REL, CACHE_TRUST_ROOT_SIG_REL, MAX_CATALOGUE_MANIFEST_BYTES,
     MAX_TRUST_METADATA_BYTES,
 };
-use crate::download::{plan_resume, JobRecord, JobState};
+use crate::download::{
+    is_auto_retryable_stream_error, is_strong_etag, is_transient_transfer_error, plan_resume,
+    DownloadQueue, JobRecord, JobState, QueueItemStatus, QueueMutation, QueuedDownloadItem,
+    ResumePlan, TransferProgressSnapshot, TransferStage, DOWNLOAD_QUEUE_REL,
+    MAX_DOWNLOAD_QUEUE_ITEMS,
+};
 use crate::error::{ErrorCode, VelruError};
 use crate::handoff::{
     create_boot_plan, parse_and_validate_ventoy_json, prepare_for_reboot, restore_ventoy_backup,
@@ -29,14 +34,14 @@ use crate::model::{
     VerifiedUsbSession, REPORT_SCHEMA_VERSION,
 };
 use crate::policy::{
-    build_doctor_report, evaluate_internal_safety, identify_boot_usb, redact_url_for_log,
-    revalidate_usb_session, validate_local_import_rel_path, validate_managed_rel_path,
-    validate_url, UrlPolicy, DEFAULT_USB_RESERVE_BYTES, EXPECTED_DATA_MOUNTPOINT,
-    MAX_CUSTOM_IMAGE_BYTES,
+    build_doctor_report, evaluate_internal_safety, identify_boot_usb, origin_key,
+    redact_url_for_log, revalidate_usb_session, validate_local_import_rel_path,
+    validate_managed_rel_path, validate_url, UrlPolicy, DEFAULT_USB_RESERVE_BYTES,
+    EXPECTED_DATA_MOUNTPOINT, MAX_CUSTOM_IMAGE_BYTES,
 };
 use crate::ports::{
-    DeviceProbe, DurableUsbStore, HttpDownloadPort, RebootPort, RecoveryStore,
-    SignatureVerifierPort, UsbMountPort,
+    DeviceProbe, DownloadSink, DurableUsbStore, HttpDownloadPort, RebootPort, RecoveryStore,
+    SignatureVerifierPort, TransferProgressObserver, UsbMountPort,
 };
 use crate::telemetry::{
     validate_telemetry_event_v2, TelemetryPreference, TelemetryQueue, TelemetryUsbState,
@@ -725,6 +730,40 @@ pub fn transfer_embedded_release(
     release_id: &str,
     resume: Option<&str>,
 ) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    transfer_embedded_release_with_observer(
+        probe, mounter, http, verifier, store, release_id, resume, None,
+    )
+}
+
+/// Resolve helper transfer IDs and optionally emit fine-grained progress snapshots.
+#[allow(clippy::too_many_arguments)]
+pub fn transfer_embedded_release_with_observer(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    verifier: &dyn SignatureVerifierPort,
+    store: &dyn DurableUsbStore,
+    release_id: &str,
+    resume: Option<&str>,
+    observer: Option<&dyn TransferProgressObserver>,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    transfer_embedded_release_internal(
+        probe, mounter, http, verifier, store, release_id, resume, None, observer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transfer_embedded_release_internal(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    verifier: &dyn SignatureVerifierPort,
+    store: &dyn DurableUsbStore,
+    release_id: &str,
+    resume: Option<&str>,
+    preallocated_job_id: Option<&str>,
+    observer: Option<&dyn TransferProgressObserver>,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
     let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
     let release = trusted_releases(store, &session, &mount, verifier, None)?
         .into_iter()
@@ -733,8 +772,9 @@ pub fn transfer_embedded_release(
     let prior = match resume {
         Some(id) => {
             let job = load_checkpoint(store, &session, &mount, id)?;
+            let id_prefix = format!("{release_id}-");
             if job.release_id != release_id
-                || job.job_id != format!("{}-{}", release_id, job.created_at_unix)
+                || !job.job_id.starts_with(&id_prefix)
                 || !matches!(
                     job.state,
                     JobState::Paused
@@ -752,8 +792,20 @@ pub fn transfer_embedded_release(
         }
         None => None,
     };
-    download_release(
-        probe, mounter, http, verifier, store, &session, &mount, release, None, None, prior,
+    download_release_with_observer(
+        probe,
+        mounter,
+        http,
+        verifier,
+        store,
+        &session,
+        &mount,
+        release,
+        None,
+        None,
+        prior,
+        preallocated_job_id,
+        observer,
     )
 }
 
@@ -804,18 +856,39 @@ fn download_release(
     keyring_override: Option<&[u8]>,
     prior: Option<JobRecord>,
 ) -> Result<(JobRecord, ImageReceipt), VelruError> {
-    let url = release
-        .image
-        .mirrors
-        .iter()
-        .find(|url| {
-            prior
-                .as_ref()
-                .map_or(true, |saved| saved.source_url_fetch == **url)
-        })
-        .cloned()
-        .ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "No mirrors configured"))?;
+    download_release_with_observer(
+        probe,
+        mounter,
+        http,
+        verifier,
+        store,
+        session,
+        mount,
+        release,
+        url_policy_override,
+        keyring_override,
+        prior,
+        None,
+        None,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn download_release_with_observer(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    verifier: &dyn SignatureVerifierPort,
+    store: &dyn DurableUsbStore,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+    release: ReleaseEntry,
+    url_policy_override: Option<UrlPolicy>,
+    keyring_override: Option<&[u8]>,
+    prior: Option<JobRecord>,
+    preallocated_job_id: Option<&str>,
+    observer: Option<&dyn TransferProgressObserver>,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
     let policy = url_policy_override.unwrap_or_else(|| {
         let hosts = release
             .image
@@ -831,6 +904,30 @@ fn download_release(
             allowed_hosts: hosts,
         }
     });
+    let ranked_mirrors = if prior.is_none() && release.image.mirrors.len() > 1 {
+        http.rank_mirrors(&release.image.mirrors, &policy)
+    } else {
+        release.image.mirrors.clone()
+    };
+    let url = if let Some(saved) = &prior {
+        release
+            .image
+            .mirrors
+            .iter()
+            .find(|url| saved.source_url_fetch == **url)
+            .cloned()
+            .ok_or_else(|| {
+                VelruError::new(
+                    ErrorCode::PolicyRejected,
+                    "Checkpoint source URL is no longer in trusted catalogue mirrors",
+                )
+            })?
+    } else {
+        ranked_mirrors
+            .first()
+            .cloned()
+            .ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "No mirrors configured"))?
+    };
     validate_url(&url, &policy)?;
 
     let mut expected_sha = release.image.sha256.clone();
@@ -908,6 +1005,7 @@ fn download_release(
     let expected_size = release.image.size_bytes;
     let mut offset = 0;
     let mut validator = None;
+    let mut restart_reason = None;
     if let Some(old) = &prior {
         if old.source_url_fetch != url
             || old.expected_sha256 != expected_sha
@@ -920,14 +1018,25 @@ fn download_release(
         }
         if store.file_exists(session, mount, &old.staging_rel_path)? {
             let len = store.file_len(session, mount, &old.staging_rel_path)?;
-            if let crate::download::ResumePlan::ResumeRange {
-                offset: safe,
-                if_range_etag,
-            } = plan_resume(old, len)
-            {
-                offset = safe;
-                validator = Some(if_range_etag);
+            match plan_resume(old, len) {
+                ResumePlan::ResumeRange {
+                    offset: safe,
+                    if_range_etag,
+                } => {
+                    offset = safe;
+                    validator = Some(if_range_etag);
+                }
+                ResumePlan::FreshStart if old.durable_offset > 0 || len > 0 => {
+                    restart_reason = Some(if old.strong_etag.is_none() {
+                        "Missing strong ETag validator; restarting from 0".to_string()
+                    } else {
+                        "Staged partial size invalidated; restarting from 0".to_string()
+                    });
+                }
+                ResumePlan::FreshStart => {}
             }
+        } else if old.durable_offset > 0 {
+            restart_reason = Some("Partial staging file missing; restarting from 0".to_string());
         }
     }
     if let Some(sz) = expected_size {
@@ -945,16 +1054,22 @@ fn download_release(
 
     let now = now_unix_secs();
     let created = prior.as_ref().map_or(now, |j| j.created_at_unix);
-    let job_id = format!("{}-{}", release.release_id, created);
-    if prior.is_none() && store.file_exists(session, mount, &format!("state/jobs/{job_id}.json"))? {
-        return Err(VelruError::new(
-            ErrorCode::PolicyRejected,
-            "Job ID already exists",
-        ));
-    }
+    let job_id = if let Some(old) = &prior {
+        old.job_id.clone()
+    } else if let Some(pre_id) = preallocated_job_id {
+        crate::ipc::validate_opaque_id(pre_id, "job_id")?;
+        pre_id.to_string()
+    } else {
+        allocate_unique_job_id(store, session, mount, &release.release_id, created)?
+    };
     let staging_rel = format!("downloads/{job_id}.part");
     validate_managed_rel_path(&staging_rel)?;
 
+    let initial_origin = match &prior {
+        Some(old) if old.durable_offset > 0 => old.resolved_origin.clone(),
+        Some(old) => old.resolved_origin.clone().or_else(|| origin_key(&url)),
+        None => origin_key(&url),
+    };
     let mut job = JobRecord {
         schema_version: 1,
         job_id,
@@ -963,10 +1078,10 @@ fn download_release(
         source_url_fetch: url,
         expected_size,
         expected_sha256: expected_sha,
-        strong_etag: validator,
+        strong_etag: validator.clone(),
         durable_offset: offset,
         state: JobState::Preflight,
-        attempts: prior.map_or(0, |j| j.attempts),
+        attempts: prior.as_ref().map_or(0, |j| j.attempts),
         created_at_unix: created,
         updated_at_unix: now,
         error_code: None,
@@ -980,28 +1095,67 @@ fn download_release(
         explicit_acknowledgement: false,
         compatibility_evidence_ids: release.tested_compatibility.evidence_ids,
         secure_boot_support: Some(release.tested_compatibility.secure_boot_strict),
+        restart_reason,
+        has_strong_validator: validator.as_deref().is_some_and(is_strong_etag),
+        resolved_origin: initial_origin,
     };
     persist_job(store, session, mount, &job)?;
 
     // Only try another reviewed mirror when no bytes were committed. A range
     // validator never crosses origins and a verification failure is terminal.
-    let mut result =
-        execute_job_transfer_and_publish(probe, store, http, session, mount, &mut job, &policy);
+    let mut shared_retry_budget = MAX_AUTO_STREAM_RETRIES;
     let first = job.source_url_fetch.clone();
-    for mirror in release.image.mirrors.iter().filter(|m| **m != first) {
-        if !matches!(&result,Err(e) if e.code==ErrorCode::NetworkOffline) || job.durable_offset != 0
-        {
+    let fallback_mirrors: Vec<String> =
+        ranked_mirrors.into_iter().filter(|m| *m != first).collect();
+    let mut result = execute_job_transfer_and_publish_with_budget(
+        probe,
+        store,
+        http,
+        session,
+        mount,
+        &mut job,
+        &policy,
+        observer,
+        &mut shared_retry_budget,
+        !fallback_mirrors.is_empty(),
+    );
+    for (idx, mirror) in fallback_mirrors.iter().enumerate() {
+        let Err(ref err) = result else {
+            break;
+        };
+        if !is_transient_transfer_error(err.code) || job.durable_offset != 0 {
             break;
         }
         validate_url(mirror, &policy)?;
         revalidate_usb_session(session, &probe.inventory()?)?;
+        let prev_source = job.source_url_redacted.clone();
+        let err_label = err.code.label();
         job.source_url_fetch = mirror.clone();
         job.source_url_redacted = redact_url_for_log(mirror);
+        job.resolved_origin = origin_key(mirror);
         job.strong_etag = None;
+        job.has_strong_validator = false;
+        job.restart_reason = Some(format!(
+            "Mirror {} failed ({}); switched to {}",
+            prev_source,
+            err_label,
+            redact_url_for_log(mirror)
+        ));
         job.error_code = None;
         job.error_message = None;
-        result =
-            execute_job_transfer_and_publish(probe, store, http, session, mount, &mut job, &policy);
+        let has_more_mirrors = idx + 1 < fallback_mirrors.len();
+        result = execute_job_transfer_and_publish_with_budget(
+            probe,
+            store,
+            http,
+            session,
+            mount,
+            &mut job,
+            &policy,
+            observer,
+            &mut shared_retry_budget,
+            has_more_mirrors,
+        );
     }
     result
 }
@@ -1017,6 +1171,32 @@ pub fn import_custom_url(
     expected_sha256: Option<&str>,
     acknowledge_unverified: bool,
     url_policy_override: Option<UrlPolicy>,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    import_custom_url_with_observer(
+        probe,
+        mounter,
+        http,
+        store,
+        raw_url,
+        expected_sha256,
+        acknowledge_unverified,
+        url_policy_override,
+        None,
+    )
+}
+
+/// Advanced custom URL import with optional live progress observer.
+#[allow(clippy::too_many_arguments)]
+pub fn import_custom_url_with_observer(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    store: &dyn DurableUsbStore,
+    raw_url: &str,
+    expected_sha256: Option<&str>,
+    acknowledge_unverified: bool,
+    url_policy_override: Option<UrlPolicy>,
+    observer: Option<&dyn TransferProgressObserver>,
 ) -> Result<(JobRecord, ImageReceipt), VelruError> {
     let policy = url_policy_override.unwrap_or(UrlPolicy::StrictPublicHttps);
     validate_url(raw_url, &policy)?;
@@ -1059,7 +1239,20 @@ pub fn import_custom_url(
     };
 
     let now = now_unix_secs();
-    let job_id = format!("custom-{now}");
+    let base = format!("custom-{now}");
+    let job_id = if !store.file_exists(&session, &mount, &format!("state/jobs/{base}.json"))? {
+        base
+    } else {
+        let mut chosen = None;
+        for seq in 1..=99u32 {
+            let candidate = format!("{base}-{seq}");
+            if !store.file_exists(&session, &mount, &format!("state/jobs/{candidate}.json"))? {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        chosen.ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "Job ID already exists"))?
+    };
     let staging_rel = format!("downloads/{job_id}.part");
     validate_managed_rel_path(&staging_rel)?;
 
@@ -1088,10 +1281,15 @@ pub fn import_custom_url(
         explicit_acknowledgement: acknowledge_unverified,
         compatibility_evidence_ids: Vec::new(),
         secure_boot_support: Some(CompatibilitySupport::Untested),
+        restart_reason: None,
+        has_strong_validator: false,
+        resolved_origin: origin_key(raw_url),
     };
     persist_job(store, &session, &mount, &job)?;
 
-    execute_job_transfer_and_publish(probe, store, http, &session, &mount, &mut job, &policy)
+    execute_job_transfer_and_publish_with_observer(
+        probe, store, http, &session, &mount, &mut job, &policy, observer,
+    )
 }
 
 /// Resume an interrupted/paused download job (`velru jobs resume <job-id>`).
@@ -1103,6 +1301,30 @@ pub fn resume_job(
     store: &dyn DurableUsbStore,
     job_id: &str,
     url_policy_override: Option<UrlPolicy>,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    resume_job_with_observer(
+        probe,
+        mounter,
+        http,
+        verifier,
+        store,
+        job_id,
+        url_policy_override,
+        None,
+    )
+}
+
+/// Resume an interrupted/paused download job with optional live progress observer.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_job_with_observer(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    verifier: &dyn SignatureVerifierPort,
+    store: &dyn DurableUsbStore,
+    job_id: &str,
+    url_policy_override: Option<UrlPolicy>,
+    observer: Option<&dyn TransferProgressObserver>,
 ) -> Result<(JobRecord, ImageReceipt), VelruError> {
     let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
     let mut job = load_checkpoint(store, &session, &mount, job_id)?;
@@ -1116,7 +1338,7 @@ pub fn resume_job(
         ));
     }
     if job.trust_tier == Some(TrustTier::PublisherVerified) {
-        return transfer_embedded_release(
+        return transfer_embedded_release_with_observer(
             probe,
             mounter,
             http,
@@ -1124,6 +1346,7 @@ pub fn resume_job(
             store,
             &job.release_id,
             Some(job_id),
+            observer,
         );
     }
     if job.trust_tier == Some(TrustTier::Rejected) {
@@ -1133,7 +1356,13 @@ pub fn resume_job(
         ));
     }
     // Custom downloads remain separate from the curated namespace.
-    if job.job_id != format!("custom-{}", job.created_at_unix)
+    let expected_prefix = format!("custom-{}", job.created_at_unix);
+    let custom_id_ok = job.job_id == expected_prefix
+        || job
+            .job_id
+            .strip_prefix(&format!("{expected_prefix}-"))
+            .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
+    if !custom_id_ok
         || job.release_id != format!("custom-url-{}", job.created_at_unix)
         || !job.explicit_acknowledgement
         || job.expected_size.is_some()
@@ -1166,10 +1395,166 @@ pub fn resume_job(
     let policy = url_policy_override.unwrap_or(UrlPolicy::StrictPublicHttps);
     validate_url(&job.source_url_fetch, &policy)?;
 
-    execute_job_transfer_and_publish(probe, store, http, &session, &mount, &mut job, &policy)
+    execute_job_transfer_and_publish_with_observer(
+        probe, store, http, &session, &mount, &mut job, &policy, observer,
+    )
 }
 
-fn execute_job_transfer_and_publish(
+const MAX_AUTO_STREAM_RETRIES: u32 = 2;
+
+struct DurableCheckpointSink<'a> {
+    inner: Box<dyn DownloadSink>,
+    store: &'a dyn DurableUsbStore,
+    session: &'a VerifiedUsbSession,
+    mount: &'a VerifiedMount,
+    job: &'a mut JobRecord,
+    observer: Option<&'a dyn TransferProgressObserver>,
+    snapshot: TransferProgressSnapshot,
+    response_accepted_this_attempt: bool,
+}
+
+impl DurableCheckpointSink<'_> {
+    fn emit(&self) {
+        if let Some(obs) = self.observer {
+            obs.update(self.snapshot.clone());
+        }
+    }
+}
+
+impl DownloadSink for DurableCheckpointSink<'_> {
+    fn prepare_fresh(&mut self) -> Result<(), VelruError> {
+        // Invalidate stale offset & prior validator durably before truncating staged bytes,
+        // without wiping a new response validator already accepted for this attempt.
+        self.job.durable_offset = 0;
+        if !self.response_accepted_this_attempt {
+            self.job.strong_etag = None;
+            self.job.has_strong_validator = false;
+            self.job.resolved_origin = None;
+        }
+        self.job.updated_at_unix = now_unix_secs();
+        persist_job(self.store, self.session, self.mount, self.job)?;
+        self.snapshot.accepted_offset = Some(0);
+        self.snapshot.live_bytes = 0;
+        self.snapshot.durable_bytes = 0;
+        self.emit();
+        self.inner.prepare_fresh()
+    }
+
+    fn prepare_append(&mut self, offset: u64) -> Result<(), VelruError> {
+        self.inner.prepare_append(offset)?;
+        if self.job.durable_offset > offset {
+            self.job.durable_offset = offset;
+            self.job.updated_at_unix = now_unix_secs();
+            persist_job(self.store, self.session, self.mount, self.job)?;
+        }
+        self.snapshot.accepted_offset = Some(offset);
+        self.snapshot.live_bytes = offset;
+        self.snapshot.durable_bytes = self.job.durable_offset;
+        self.emit();
+        Ok(())
+    }
+
+    fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), VelruError> {
+        self.inner.write_chunk(bytes)?;
+        self.snapshot.live_bytes = self.snapshot.live_bytes.saturating_add(bytes.len() as u64);
+        self.emit();
+        Ok(())
+    }
+
+    fn flush_checkpoint(&mut self) -> Result<u64, VelruError> {
+        // Preserve last proven metadata if data sync fails.
+        let flushed = self.inner.flush_checkpoint()?;
+        self.job.durable_offset = flushed;
+        self.job.updated_at_unix = now_unix_secs();
+        persist_job(self.store, self.session, self.mount, self.job)?;
+        self.snapshot.live_bytes = flushed;
+        self.snapshot.durable_bytes = flushed;
+        self.emit();
+        Ok(flushed)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
+    fn on_response_accepted(
+        &mut self,
+        start_offset: u64,
+        expected_total: Option<u64>,
+        strong_etag: Option<&str>,
+        restart_reason: Option<&str>,
+        active_source: Option<&str>,
+    ) -> Result<(), VelruError> {
+        let next_origin = active_source.and_then(origin_key);
+        if start_offset > 0 {
+            match (self.job.resolved_origin.clone(), next_origin.clone()) {
+                (Some(prev), Some(next)) if prev == next => {}
+                (prev, next) => {
+                    let prev_label = prev.as_deref().unwrap_or("<missing>");
+                    let next_label = next.as_deref().unwrap_or("<missing>");
+                    self.job.durable_offset = 0;
+                    self.job.strong_etag = None;
+                    self.job.has_strong_validator = false;
+                    self.job.resolved_origin = None;
+                    self.job.restart_reason = Some(format!(
+                        "Redirect/origin validation rejected resume ({prev_label} -> {next_label}); restarted safely from 0"
+                    ));
+                    self.job.updated_at_unix = now_unix_secs();
+                    persist_job(self.store, self.session, self.mount, self.job)?;
+                    return Err(VelruError::new(
+                        ErrorCode::HttpRangeInvalid,
+                        format!(
+                            "Mirror origin mismatch or missing prior origin ({prev_label} -> {next_label}); refusing range splice"
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(org) = next_origin {
+            self.job.resolved_origin = Some(org);
+        }
+        self.response_accepted_this_attempt = true;
+        self.job.durable_offset = start_offset;
+        self.job.strong_etag = strong_etag
+            .filter(|e| is_strong_etag(e))
+            .map(str::to_string);
+        self.job.has_strong_validator = self.job.strong_etag.is_some();
+        if let Some(reason) = restart_reason {
+            self.job.restart_reason = Some(reason.to_string());
+        }
+        self.job.updated_at_unix = now_unix_secs();
+        persist_job(self.store, self.session, self.mount, self.job)?;
+
+        self.snapshot.accepted_offset = Some(start_offset);
+        if let Some(total) = expected_total {
+            self.snapshot.expected_total = Some(total);
+        }
+        self.snapshot.live_bytes = start_offset;
+        self.snapshot.durable_bytes = start_offset;
+        self.snapshot.stage = TransferStage::Downloading;
+        if let Some(reason) = restart_reason {
+            self.snapshot.restart_reason = Some(reason.to_string());
+        }
+        if let Some(src) = active_source {
+            self.snapshot.active_source = Some(src.to_string());
+        }
+        self.emit();
+        Ok(())
+    }
+
+    fn on_bytes_written(&mut self, total_written: u64) {
+        self.snapshot.live_bytes = total_written;
+        self.emit();
+    }
+
+    fn on_stage_change(&mut self, stage: TransferStage) {
+        self.snapshot.stage = stage;
+        self.emit();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_job_transfer_and_publish_with_observer(
     probe: &dyn DeviceProbe,
     store: &dyn DurableUsbStore,
     http: &dyn HttpDownloadPort,
@@ -1177,83 +1562,249 @@ fn execute_job_transfer_and_publish(
     mount: &VerifiedMount,
     job: &mut JobRecord,
     policy: &UrlPolicy,
+    observer: Option<&dyn TransferProgressObserver>,
 ) -> Result<(JobRecord, ImageReceipt), VelruError> {
-    let on_disk = if store.file_exists(session, mount, &job.staging_rel_path)? {
-        store.file_len(session, mount, &job.staging_rel_path)?
-    } else {
-        0
-    };
-    let plan = plan_resume(job, on_disk);
-    job.state = JobState::Downloading;
-    job.attempts = job.attempts.saturating_add(1);
-    job.updated_at_unix = now_unix_secs();
-    persist_job(store, session, mount, job)?;
-
-    let mut sink = store.open_staging_sink(session, mount, &job.staging_rel_path)?;
-    let transfer = http.download_stream(
-        &job.source_url_fetch,
+    let mut budget = MAX_AUTO_STREAM_RETRIES;
+    execute_job_transfer_and_publish_with_budget(
+        probe,
+        store,
+        http,
+        session,
+        mount,
+        job,
         policy,
-        &plan,
-        job.expected_size,
-        MAX_CUSTOM_IMAGE_BYTES,
-        on_disk,
-        sink.as_mut(),
-    );
+        observer,
+        &mut budget,
+        false,
+    )
+}
 
-    match transfer {
-        Ok(outcome) => {
-            job.durable_offset = outcome.total_written_bytes;
-            if let Some(et) = outcome.strong_etag {
-                job.strong_etag = Some(et);
-            }
-            if !outcome.completed {
-                job.state = JobState::Paused;
-                job.updated_at_unix = now_unix_secs();
-                persist_job(store, session, mount, job)?;
-                return Err(VelruError::new(
-                    ErrorCode::CommitInterrupted,
-                    format!(
-                        "Download {} paused/interrupted cleanly at {} bytes",
-                        job.job_id, job.durable_offset
-                    ),
-                ));
-            }
-            // Revalidate USB session immediately before cryptographic verification & commit.
-            let fresh_inv = probe.inventory()?;
-            let fresh_session = revalidate_usb_session(session, &fresh_inv)?;
-            job.state = JobState::Verifying;
-            persist_job(store, &fresh_session, mount, job)?;
+#[allow(clippy::too_many_arguments)]
+fn execute_job_transfer_and_publish_with_budget(
+    probe: &dyn DeviceProbe,
+    store: &dyn DurableUsbStore,
+    http: &dyn HttpDownloadPort,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+    job: &mut JobRecord,
+    policy: &UrlPolicy,
+    observer: Option<&dyn TransferProgressObserver>,
+    retry_budget: &mut u32,
+    prefer_mirror_failover_at_zero: bool,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    let mut active_session = session.clone();
+    let mut local_retries: u32 = 0;
 
-            let receipt = publish_verified_image(
-                store,
-                &fresh_session,
-                mount,
-                job,
-                now_unix_secs(),
-                CrashInjectionPoint::None,
-            )?;
-            Ok((job.clone(), receipt))
-        }
-        Err(err) => {
-            let cur_len = store
-                .file_len(session, mount, &job.staging_rel_path)
-                .unwrap_or(0);
-            job.durable_offset = cur_len;
-            job.state = if matches!(
-                err.code,
-                ErrorCode::NetworkOffline | ErrorCode::HttpRangeInvalid
-            ) {
-                JobState::Paused
-            } else {
-                JobState::Failed
-            };
-            job.error_code = Some(err.code);
-            job.error_message = Some(err.message.clone());
+    loop {
+        let on_disk = if store.file_exists(&active_session, mount, &job.staging_rel_path)? {
+            store.file_len(&active_session, mount, &job.staging_rel_path)?
+        } else {
+            0
+        };
+        if on_disk < job.durable_offset {
+            job.durable_offset = on_disk;
             job.updated_at_unix = now_unix_secs();
-            let _ = persist_job(store, session, mount, job);
-            Err(err)
+            persist_job(store, &active_session, mount, job)?;
+        }
+        let plan = plan_resume(job, on_disk);
+        let requested_offset = match &plan {
+            ResumePlan::FreshStart => 0,
+            ResumePlan::ResumeRange { offset, .. } => *offset,
+        };
+        if matches!(plan, ResumePlan::FreshStart)
+            && job.durable_offset > 0
+            && job.restart_reason.is_none()
+        {
+            job.restart_reason = Some(if job.strong_etag.is_none() {
+                "Missing strong ETag validator; restarting from 0".to_string()
+            } else {
+                "Range resume unsafe; restarting from 0".to_string()
+            });
+        }
+        job.state = JobState::Downloading;
+        job.attempts = job.attempts.saturating_add(1);
+        job.updated_at_unix = now_unix_secs();
+        persist_job(store, &active_session, mount, job)?;
+
+        let initial_snap = TransferProgressSnapshot {
+            job_id: Some(job.job_id.clone()),
+            attempt: job.attempts,
+            requested_offset,
+            accepted_offset: None,
+            live_bytes: job.durable_offset,
+            durable_bytes: job.durable_offset,
+            expected_total: job.expected_size,
+            stage: if local_retries > 0 {
+                TransferStage::Retrying
+            } else {
+                TransferStage::Connecting
+            },
+            restart_reason: job.restart_reason.clone(),
+            active_source: Some(job.source_url_redacted.clone()),
+        };
+        if let Some(obs) = observer {
+            obs.update(initial_snap.clone());
+        }
+
+        let raw_sink = store.open_staging_sink(&active_session, mount, &job.staging_rel_path)?;
+        let mut sink = DurableCheckpointSink {
+            inner: raw_sink,
+            store,
+            session: &active_session,
+            mount,
+            job,
+            observer,
+            snapshot: initial_snap,
+            response_accepted_this_attempt: false,
+        };
+
+        let source_url_fetch = sink.job.source_url_fetch.clone();
+        let expected_size = sink.job.expected_size;
+        let transfer = http.download_stream(
+            &source_url_fetch,
+            policy,
+            &plan,
+            expected_size,
+            MAX_CUSTOM_IMAGE_BYTES,
+            on_disk,
+            &mut sink,
+        );
+        let mut snap = sink.snapshot.clone();
+        let cancelled = sink.is_cancelled();
+        drop(sink);
+
+        match transfer {
+            Ok(outcome) => {
+                job.durable_offset = outcome.total_written_bytes;
+                if let Some(et) = outcome.strong_etag.filter(|e| is_strong_etag(e)) {
+                    job.strong_etag = Some(et);
+                    job.has_strong_validator = true;
+                }
+                if !outcome.completed {
+                    job.state = JobState::Paused;
+                    job.updated_at_unix = now_unix_secs();
+                    persist_job(store, &active_session, mount, job)?;
+                    snap.stage = TransferStage::Paused;
+                    snap.live_bytes = job.durable_offset;
+                    snap.durable_bytes = job.durable_offset;
+                    if let Some(obs) = observer {
+                        obs.update(snap.clone());
+                    }
+                    return Err(VelruError::new(
+                        ErrorCode::CommitInterrupted,
+                        format!(
+                            "Download {} paused/interrupted cleanly at {} bytes",
+                            job.job_id, job.durable_offset
+                        ),
+                    ));
+                }
+                // Revalidate USB session immediately before cryptographic verification & commit.
+                let fresh_inv = probe.inventory()?;
+                active_session = revalidate_usb_session(&active_session, &fresh_inv)?;
+                job.state = JobState::Verifying;
+                persist_job(store, &active_session, mount, job)?;
+                snap.stage = TransferStage::Verifying;
+                snap.live_bytes = job.durable_offset;
+                snap.durable_bytes = job.durable_offset;
+                if let Some(obs) = observer {
+                    obs.update(snap.clone());
+                }
+
+                let receipt = publish_verified_image(
+                    store,
+                    &active_session,
+                    mount,
+                    job,
+                    now_unix_secs(),
+                    CrashInjectionPoint::None,
+                )?;
+                snap.stage = TransferStage::Ready;
+                if let Some(obs) = observer {
+                    obs.update(snap);
+                }
+                return Ok((job.clone(), receipt));
+            }
+            Err(err) => {
+                let fail_over_mirror_first =
+                    prefer_mirror_failover_at_zero && job.durable_offset == 0;
+                let can_retry = !cancelled
+                    && !fail_over_mirror_first
+                    && *retry_budget > 0
+                    && is_auto_retryable_stream_error(err.code)
+                    && (job.durable_offset == 0 || job.strong_etag.is_some());
+                if can_retry {
+                    *retry_budget = retry_budget.saturating_sub(1);
+                    local_retries = local_retries.saturating_add(1);
+                    snap.stage = TransferStage::Retrying;
+                    if let Some(obs) = observer {
+                        obs.update(snap.clone());
+                    }
+                    let backoff_ms = 250 * u64::from(local_retries);
+                    let probe_sink =
+                        store.open_staging_sink(&active_session, mount, &job.staging_rel_path)?;
+                    let mut slept = 0u64;
+                    while slept < backoff_ms {
+                        if probe_sink.is_cancelled() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        slept += 50;
+                    }
+                    if !probe_sink.is_cancelled() {
+                        drop(probe_sink);
+                        let fresh_inv = probe.inventory()?;
+                        active_session = revalidate_usb_session(&active_session, &fresh_inv)?;
+                        continue;
+                    }
+                }
+
+                // Never fabricate durable_offset from file_len after an error: keep only
+                // the offset durably persisted by DurableCheckpointSink.
+                job.state = if is_transient_transfer_error(err.code)
+                    || err.code == ErrorCode::HttpRangeInvalid
+                {
+                    JobState::Paused
+                } else {
+                    JobState::Failed
+                };
+                job.error_code = Some(err.code);
+                job.error_message = Some(err.message.clone());
+                job.has_strong_validator = job.strong_etag.as_deref().is_some_and(is_strong_etag);
+                job.updated_at_unix = now_unix_secs();
+                let _ = persist_job(store, &active_session, mount, job);
+                snap.stage = if job.state == JobState::Paused {
+                    TransferStage::Paused
+                } else {
+                    TransferStage::Failed
+                };
+                snap.durable_bytes = job.durable_offset;
+                if let Some(obs) = observer {
+                    obs.update(snap);
+                }
+                return Err(err);
+            }
         }
     }
+}
+
+fn read_json_dir_entries<T: serde::de::DeserializeOwned>(
+    store: &dyn DurableUsbStore,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+    dir_rel: &str,
+) -> Result<Vec<T>, VelruError> {
+    let paths = store.list_managed_rel_paths(session, mount, dir_rel)?;
+    let mut out = Vec::new();
+    for p in paths {
+        if !p.ends_with(".json") {
+            continue;
+        }
+        let bytes = store.read_bounded_file(session, mount, &p, 64 * 1024)?;
+        if let Ok(item) = serde_json::from_slice::<T>(&bytes) {
+            out.push(item);
+        }
+    }
+    Ok(out)
 }
 
 /// List persisted jobs on the verified USB (`velru jobs list`).
@@ -1263,18 +1814,7 @@ pub fn list_jobs(
     store: &dyn DurableUsbStore,
 ) -> Result<Vec<JobRecord>, VelruError> {
     with_ephemeral_ro_mount(probe, mounter, |session, mount| {
-        let paths = store.list_managed_rel_paths(session, mount, "state/jobs")?;
-        let mut jobs = Vec::new();
-        for p in paths {
-            if !p.ends_with(".json") {
-                continue;
-            }
-            let bytes = store.read_bounded_file(session, mount, &p, 64 * 1024)?;
-            if let Ok(job) = serde_json::from_slice::<JobRecord>(&bytes) {
-                jobs.push(job);
-            }
-        }
-        Ok(jobs)
+        read_json_dir_entries(store, session, mount, "state/jobs")
     })
 }
 
@@ -1311,18 +1851,7 @@ pub fn list_library(
     store: &dyn DurableUsbStore,
 ) -> Result<Vec<ImageReceipt>, VelruError> {
     with_ephemeral_ro_mount(probe, mounter, |session, mount| {
-        let paths = store.list_managed_rel_paths(session, mount, "state/receipts")?;
-        let mut receipts = Vec::new();
-        for p in paths {
-            if !p.ends_with(".json") {
-                continue;
-            }
-            let bytes = store.read_bounded_file(session, mount, &p, 64 * 1024)?;
-            if let Ok(rec) = serde_json::from_slice::<ImageReceipt>(&bytes) {
-                receipts.push(rec);
-            }
-        }
-        Ok(receipts)
+        read_json_dir_entries(store, session, mount, "state/receipts")
     })
 }
 
@@ -1457,6 +1986,9 @@ pub fn import_local_iso(
         explicit_acknowledgement: true,
         compatibility_evidence_ids: Vec::new(),
         secure_boot_support: Some(CompatibilitySupport::Untested),
+        restart_reason: None,
+        has_strong_validator: false,
+        resolved_origin: None,
     };
     let receipt = publish_verified_image(
         store,
@@ -1488,7 +2020,30 @@ pub fn reconcile_usb_state(
     mount_if_unmounted: bool,
 ) -> Result<ReconcileOutcome, VelruError> {
     let (session, mount) = ensure_verified_usb_mount(probe, mounter, mount_if_unmounted, true)?;
-    reconcile_transactions(store, &session, &mount, now_unix_secs())
+    let outcome = reconcile_transactions(store, &session, &mount, now_unix_secs())?;
+    if store.file_exists(&session, &mount, DOWNLOAD_QUEUE_REL)? {
+        let mut queue = read_queue_on_mount(store, &session, &mount)?;
+        let jobs: Vec<JobRecord> = read_json_dir_entries(store, &session, &mount, "state/jobs")?;
+        let mut changed = false;
+        for item in &mut queue.items {
+            if item.status == QueueItemStatus::Active {
+                item.status = QueueItemStatus::Pending;
+                changed = true;
+            }
+            if let Some(jid) = &item.job_id {
+                if let Some(j) = jobs.iter().find(|j| j.job_id == *jid) {
+                    if item.durable_offset != j.durable_offset {
+                        item.durable_offset = j.durable_offset;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            save_queue_on_mount(store, &session, &mount, &queue)?;
+        }
+    }
+    Ok(outcome)
 }
 
 /// Read and strictly validate `/ventoy/ventoy.json` on the verified USB (`velru ventoy status`).
@@ -1572,8 +2127,32 @@ pub fn execute_reboot_plan(
     } else {
         let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
         let plan = prepare_for_reboot(store, &session, &mount, plan_id, confirm, false, current)?;
-        mounter.unmount_data_partition(mount.mountpoint())?;
-        rebooter.trigger_reboot()?;
+        let result = mounter
+            .unmount_data_partition(mount.mountpoint())
+            .and_then(|_| rebooter.trigger_reboot());
+        if let Err(error) = result {
+            if plan.mode == BootPlanMode::BootOnce {
+                // Cancellation can arrive during unmount. Never use an old mount
+                // handle or clear a different stick after an unplug/replacement.
+                let rollback = ensure_verified_usb_mount(probe, mounter, true, true).and_then(
+                    |(current, verified)| {
+                        if current.identity().part_uuid != session.identity().part_uuid
+                            || current.identity().fs_uuid != session.identity().fs_uuid
+                        {
+                            return Err(VelruError::new(
+                                ErrorCode::UsbIdentityAmbiguous,
+                                "USB changed during restart",
+                            ));
+                        }
+                        crate::handoff::once::disarm(store, &current, &verified)
+                    },
+                );
+                if rollback.is_err() {
+                    return Err(VelruError::new(ErrorCode::RecoveryRequired,"Restart failed and the installer ticket may still be active. Interrupt startup and choose Start Velru."));
+                }
+            }
+            return Err(error);
+        }
         Ok(plan)
     }
 }
@@ -1728,4 +2307,553 @@ pub fn save_telemetry_usb_queue(
         ));
     }
     store.write_atomic_fsync(&session, &mount, TELEMETRY_QUEUE_REL, &raw)
+}
+
+fn read_queue_on_mount(
+    store: &dyn DurableUsbStore,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+) -> Result<DownloadQueue, VelruError> {
+    if !store.file_exists(session, mount, DOWNLOAD_QUEUE_REL)? {
+        return Ok(DownloadQueue::default());
+    }
+    let raw = store.read_bounded_file(session, mount, DOWNLOAD_QUEUE_REL, 64 * 1024)?;
+    let queue: DownloadQueue = serde_json::from_slice(&raw).map_err(|e| {
+        VelruError::new(
+            ErrorCode::Io,
+            format!("Corrupt download queue state {DOWNLOAD_QUEUE_REL}: {e}"),
+        )
+    })?;
+    if queue.schema_version != 1 {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Unsupported download queue schema_version",
+        ));
+    }
+    Ok(queue)
+}
+
+fn save_queue_on_mount(
+    store: &dyn DurableUsbStore,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+    queue: &DownloadQueue,
+) -> Result<(), VelruError> {
+    let bytes = serde_json::to_vec_pretty(queue)
+        .map_err(|e| VelruError::new(ErrorCode::Io, format!("Encode queue failed: {e}")))?;
+    if bytes.len() > 64 * 1024 {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Download queue exceeds 64 KiB cap",
+        ));
+    }
+    store.write_atomic_fsync(session, mount, DOWNLOAD_QUEUE_REL, &bytes)
+}
+
+/// Inspect the persisted sequential download queue (`state/queue.json`), reconciling any
+/// interrupted `Active` item back to `Pending` when queried outside an active transfer (`#33`).
+pub fn load_download_queue(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+) -> Result<DownloadQueue, VelruError> {
+    with_ephemeral_ro_mount(probe, mounter, |session, mount| {
+        let mut q = read_queue_on_mount(store, session, mount)?;
+        let jobs: Vec<JobRecord> = read_json_dir_entries(store, session, mount, "state/jobs")?;
+        for item in &mut q.items {
+            if item.status == QueueItemStatus::Active {
+                item.status = QueueItemStatus::Pending;
+            }
+            if let Some(jid) = &item.job_id {
+                if let Some(job) = jobs.iter().find(|j| j.job_id == *jid) {
+                    item.durable_offset = job.durable_offset;
+                }
+            }
+        }
+        Ok(q)
+    })
+}
+
+/// Append a curated catalogue release to the persistent sequential USB download queue after
+/// validating duplicate guards and cumulative USB storage capacity (`#33`).
+pub fn enqueue_download_item(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    verifier: &dyn SignatureVerifierPort,
+    store: &dyn DurableUsbStore,
+    release_id: &str,
+) -> Result<DownloadQueue, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let release = trusted_releases(store, &session, &mount, verifier, None)?
+        .into_iter()
+        .find(|r| r.release_id == release_id)
+        .ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "Unknown curated release"))?;
+
+    let mut queue = read_queue_on_mount(store, &session, &mount)?;
+    if queue.items.len() >= MAX_DOWNLOAD_QUEUE_ITEMS {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("Download queue is full (max {MAX_DOWNLOAD_QUEUE_ITEMS} items)"),
+        ));
+    }
+    if queue.items.iter().any(|it| {
+        it.release_id == release_id
+            && matches!(
+                it.status,
+                QueueItemStatus::Pending
+                    | QueueItemStatus::Active
+                    | QueueItemStatus::Paused
+                    | QueueItemStatus::Failed
+            )
+    }) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("{} is already queued", release.display_name),
+        ));
+    }
+
+    let existing_receipts: Vec<ImageReceipt> =
+        read_json_dir_entries(store, &session, &mount, "state/receipts")?;
+    if existing_receipts.iter().any(|r| r.release_id == release_id) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!(
+                "{} is already verified in your USB library",
+                release.display_name
+            ),
+        ));
+    }
+
+    // Account for cumulative queued remaining bytes + newly added release + USB reserve.
+    let jobs: Vec<JobRecord> = read_json_dir_entries(store, &session, &mount, "state/jobs")?;
+    for it in &mut queue.items {
+        if let Some(jid) = &it.job_id {
+            if let Some(j) = jobs.iter().find(|j| j.job_id == *jid) {
+                it.durable_offset = j.durable_offset;
+            }
+        }
+    }
+    let prior_resumable = jobs
+        .iter()
+        .filter(|j| {
+            j.release_id == release_id && matches!(j.state, JobState::Paused | JobState::Failed)
+        })
+        .max_by_key(|j| (j.durable_offset, j.updated_at_unix));
+    let start_offset = prior_resumable.map_or(0, |j| j.durable_offset);
+    let item_size = release.image.size_bytes;
+    let new_remaining = item_size
+        .unwrap_or(0)
+        .saturating_sub(start_offset.min(item_size.unwrap_or(0)));
+    let total_needed = queue
+        .remaining_bytes()
+        .saturating_add(new_remaining)
+        .saturating_add(DEFAULT_USB_RESERVE_BYTES);
+    let free = mounter.free_bytes(mount.mountpoint())?;
+    if free < total_needed {
+        return Err(VelruError::new(
+            ErrorCode::StorageFull,
+            format!(
+                "Insufficient USB free space for queue: need {} GiB, have {:.2} GiB",
+                total_needed / (1024 * 1024 * 1024),
+                (free as f64) / (1024.0 * 1024.0 * 1024.0)
+            ),
+        ));
+    }
+
+    let now = now_unix_secs();
+    let seq = queue.items.len() + 1;
+    let mut item_id = format!("q-{}-{now}-{seq}", release.release_id);
+    while queue.items.iter().any(|it| it.item_id == item_id) {
+        item_id.push('x');
+    }
+    queue.items.push(QueuedDownloadItem {
+        item_id,
+        release_id: release.release_id,
+        display_name: release.display_name,
+        expected_size: item_size,
+        durable_offset: start_offset,
+        job_id: prior_resumable.map(|j| j.job_id.clone()),
+        status: QueueItemStatus::Pending,
+        error_message: None,
+        added_at_unix: now,
+    });
+    save_queue_on_mount(store, &session, &mount, &queue)?;
+    Ok(queue)
+}
+
+/// Reorder a queued item earlier (`move_up = true`) or later (`move_up = false`) cleanly (`#33`).
+pub fn reorder_download_item(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    item_id: &str,
+    move_up: bool,
+) -> Result<DownloadQueue, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let mut queue = read_queue_on_mount(store, &session, &mount)?;
+    let idx = queue
+        .items
+        .iter()
+        .position(|it| it.item_id == item_id)
+        .ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "Queue item not found"))?;
+    if queue.items[idx].status == QueueItemStatus::Active {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Cannot reorder an actively downloading queue item",
+        ));
+    }
+    let target_idx = if move_up {
+        let mut t = idx;
+        while t > 0 {
+            t -= 1;
+            if queue.items[t].status != QueueItemStatus::Active {
+                break;
+            }
+        }
+        t
+    } else {
+        let mut t = idx;
+        while t + 1 < queue.items.len() {
+            t += 1;
+            if queue.items[t].status != QueueItemStatus::Active {
+                break;
+            }
+        }
+        t
+    };
+    if target_idx != idx && queue.items[target_idx].status != QueueItemStatus::Active {
+        queue.items.swap(idx, target_idx);
+        save_queue_on_mount(store, &session, &mount, &queue)?;
+    }
+    Ok(queue)
+}
+
+/// Apply pause/resume/retry/skip/remove/discard mutations to the persistent download queue (`#33`).
+pub fn mutate_download_queue(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    item_id: Option<&str>,
+    action: QueueMutation,
+) -> Result<DownloadQueue, VelruError> {
+    mutate_queue_checked(probe, mounter, store, item_id, action, None)
+}
+
+pub(crate) fn mutate_queue_checked(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    item_id: Option<&str>,
+    action: QueueMutation,
+    expected_job_id: Option<&str>,
+) -> Result<DownloadQueue, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let mut queue = read_queue_on_mount(store, &session, &mount)?;
+    match action {
+        QueueMutation::PauseQueue => {
+            if let Some(id) = expected_job_id {
+                let mut active = queue
+                    .items
+                    .iter()
+                    .filter(|it| it.status == QueueItemStatus::Active);
+                if active.next().and_then(|it| it.job_id.as_deref()) != Some(id)
+                    || active.next().is_some()
+                {
+                    return Err(VelruError::new(
+                        ErrorCode::PolicyRejected,
+                        "Active queue checkpoint does not match pause request",
+                    ));
+                }
+            }
+            queue.paused = true;
+            queue.stop_reason = Some("Paused by user".to_string());
+            for it in &mut queue.items {
+                if it.status == QueueItemStatus::Active {
+                    it.status = QueueItemStatus::Paused;
+                }
+            }
+        }
+        QueueMutation::ResumeQueue => {
+            queue.paused = false;
+            queue.stop_reason = None;
+            for it in &mut queue.items {
+                if it.status == QueueItemStatus::Paused {
+                    it.status = QueueItemStatus::Pending;
+                    it.error_message = None;
+                }
+            }
+        }
+        QueueMutation::RetryItem => {
+            let id = item_id.ok_or_else(|| {
+                VelruError::new(ErrorCode::PolicyRejected, "Queue action requires item_id")
+            })?;
+            let it = queue
+                .items
+                .iter_mut()
+                .find(|it| it.item_id == id)
+                .ok_or_else(|| {
+                    VelruError::new(ErrorCode::PolicyRejected, "Queue item not found")
+                })?;
+            it.status = QueueItemStatus::Pending;
+            it.error_message = None;
+            queue.paused = false;
+            queue.stop_reason = None;
+        }
+        QueueMutation::SkipItem => {
+            let id = item_id.ok_or_else(|| {
+                VelruError::new(ErrorCode::PolicyRejected, "Queue action requires item_id")
+            })?;
+            let it = queue
+                .items
+                .iter_mut()
+                .find(|it| it.item_id == id)
+                .ok_or_else(|| {
+                    VelruError::new(ErrorCode::PolicyRejected, "Queue item not found")
+                })?;
+            it.status = QueueItemStatus::Skipped;
+            queue.stop_reason = None;
+        }
+        QueueMutation::RemoveKeepPartial => {
+            let id = item_id.ok_or_else(|| {
+                VelruError::new(ErrorCode::PolicyRejected, "Queue action requires item_id")
+            })?;
+            queue.items.retain(|it| it.item_id != id);
+        }
+        QueueMutation::DiscardItem => {
+            let id = item_id.ok_or_else(|| {
+                VelruError::new(ErrorCode::PolicyRejected, "Queue action requires item_id")
+            })?;
+            let maybe_job = queue
+                .items
+                .iter()
+                .find(|it| it.item_id == id)
+                .and_then(|it| it.job_id.clone());
+            queue.items.retain(|it| it.item_id != id);
+            if let Some(jid) = maybe_job {
+                let job_rel = format!("state/jobs/{jid}.json");
+                if let Ok(job) = load_checkpoint(store, &session, &mount, &jid) {
+                    if store.file_exists(&session, &mount, &job.staging_rel_path)? {
+                        store.delete_managed_file(&session, &mount, &job.staging_rel_path)?;
+                    }
+                    if store.file_exists(&session, &mount, &job_rel)? {
+                        store.delete_managed_file(&session, &mount, &job_rel)?;
+                    }
+                }
+            }
+        }
+    }
+    save_queue_on_mount(store, &session, &mount, &queue)?;
+    Ok(queue)
+}
+
+fn allocate_unique_job_id(
+    store: &dyn DurableUsbStore,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+    release_id: &str,
+    created: u64,
+) -> Result<String, VelruError> {
+    let base = format!("{release_id}-{created}");
+    if !store.file_exists(session, mount, &format!("state/jobs/{base}.json"))? {
+        return Ok(base);
+    }
+    for seq in 1..=99u32 {
+        let candidate = format!("{base}-{seq}");
+        if !store.file_exists(session, mount, &format!("state/jobs/{candidate}.json"))? {
+            return Ok(candidate);
+        }
+    }
+    Err(VelruError::new(
+        ErrorCode::PolicyRejected,
+        "Job ID already exists",
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedTransferClaim {
+    pub item_id: String,
+    pub release_id: String,
+    pub job_id: String,
+    pub has_existing_checkpoint: bool,
+}
+
+/// Claim the next runnable queued download atomically, binding/persisting an exact `job_id`
+/// before any network transfer starts (`#33`/`#34`).
+pub fn claim_next_queued_download(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    observer: Option<&dyn TransferProgressObserver>,
+) -> Result<Option<QueuedTransferClaim>, VelruError> {
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let mut queue = read_queue_on_mount(store, &session, &mount)?;
+    let Some(idx) = queue.next_runnable_index() else {
+        return Ok(None);
+    };
+    let item_id = queue.items[idx].item_id.clone();
+    let release_id = queue.items[idx].release_id.clone();
+    let expected_size = queue.items[idx].expected_size;
+
+    let (exact_job_id, has_existing_checkpoint) = match queue.items[idx].job_id.clone() {
+        Some(bound_id) => {
+            crate::ipc::validate_opaque_id(&bound_id, "job_id")?;
+            let meta_rel = format!("state/jobs/{bound_id}.json");
+            let exists = store.file_exists(&session, &mount, &meta_rel)?;
+            if exists {
+                (bound_id, true)
+            } else if queue.items[idx].status == QueueItemStatus::Pending
+                && queue.items[idx].durable_offset == 0
+            {
+                (bound_id, false)
+            } else {
+                let msg = format!(
+                    "Bound checkpoint job '{bound_id}' is missing; discard and re-queue to start fresh."
+                );
+                queue.items[idx].status = QueueItemStatus::Failed;
+                queue.items[idx].error_message = Some(msg.clone());
+                queue.paused = true;
+                queue.stop_reason = Some(msg.clone());
+                save_queue_on_mount(store, &session, &mount, &queue)?;
+                return Err(VelruError::new(ErrorCode::RecoveryRequired, msg));
+            }
+        }
+        None => (
+            allocate_unique_job_id(store, &session, &mount, &release_id, now_unix_secs())?,
+            false,
+        ),
+    };
+
+    queue.items[idx].job_id = Some(exact_job_id.clone());
+    queue.items[idx].status = QueueItemStatus::Active;
+    queue.items[idx].error_message = None;
+    queue.stop_reason = None;
+    save_queue_on_mount(store, &session, &mount, &queue)?;
+
+    if let Some(obs) = observer {
+        obs.update(TransferProgressSnapshot {
+            job_id: Some(exact_job_id.clone()),
+            attempt: 1,
+            expected_total: expected_size,
+            stage: TransferStage::Preflight,
+            ..TransferProgressSnapshot::default()
+        });
+    }
+
+    Ok(Some(QueuedTransferClaim {
+        item_id,
+        release_id,
+        job_id: exact_job_id,
+        has_existing_checkpoint,
+    }))
+}
+
+/// Execute the streaming HTTP + verification transfer for a previously claimed queue item.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_claimed_queued_download(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    verifier: &dyn SignatureVerifierPort,
+    store: &dyn DurableUsbStore,
+    claim: &QueuedTransferClaim,
+    observer: Option<&dyn TransferProgressObserver>,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    let resume = claim
+        .has_existing_checkpoint
+        .then_some(claim.job_id.as_str());
+    let prealloc = (!claim.has_existing_checkpoint).then_some(claim.job_id.as_str());
+    transfer_embedded_release_internal(
+        probe,
+        mounter,
+        http,
+        verifier,
+        store,
+        &claim.release_id,
+        resume,
+        prealloc,
+        observer,
+    )
+}
+
+/// Reconcile exact `claim.job_id` result back into `/state/queue.json`, preserving user pause
+/// state and surfacing any failed queue write (`#33`/`#34`).
+pub fn finish_queued_job_step(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    store: &dyn DurableUsbStore,
+    claim: &QueuedTransferClaim,
+    res: Result<(JobRecord, ImageReceipt), VelruError>,
+) -> Result<(DownloadQueue, JobRecord, ImageReceipt), VelruError> {
+    let (fresh_session, fresh_mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let mut latest = read_queue_on_mount(store, &fresh_session, &fresh_mount)?;
+    let cur_idx = latest
+        .items
+        .iter()
+        .position(|it| it.item_id == claim.item_id);
+
+    match res {
+        Ok((job, receipt)) => {
+            if let Some(i) = cur_idx {
+                latest.items[i].status = QueueItemStatus::Completed;
+                latest.items[i].job_id = Some(job.job_id.clone());
+                latest.items[i].durable_offset = job.durable_offset;
+                latest.items[i].error_message = None;
+            }
+            save_queue_on_mount(store, &fresh_session, &fresh_mount, &latest)?;
+            Ok((latest, job, receipt))
+        }
+        Err(err) => {
+            let jobs: Vec<JobRecord> =
+                read_json_dir_entries(store, &fresh_session, &fresh_mount, "state/jobs")
+                    .unwrap_or_default();
+            // Look up ONLY the exact bound job_id — never fall back to a sibling job for the same release.
+            let matching_job = jobs.iter().find(|j| j.job_id == claim.job_id);
+            if let Some(i) = cur_idx {
+                latest.items[i].status = if err.code == ErrorCode::CommitInterrupted {
+                    QueueItemStatus::Paused
+                } else {
+                    QueueItemStatus::Failed
+                };
+                latest.items[i].job_id = Some(claim.job_id.clone());
+                if let Some(mj) = matching_job {
+                    latest.items[i].durable_offset = mj.durable_offset;
+                }
+                latest.items[i].error_message = Some(err.message.clone());
+            }
+            latest.paused = true;
+            latest.stop_reason = Some(err.message.clone());
+            if let Err(save_err) = save_queue_on_mount(store, &fresh_session, &fresh_mount, &latest)
+            {
+                return Err(VelruError::new(
+                    ErrorCode::Io,
+                    format!(
+                        "{}; failed persisting queue state on USB: {}",
+                        err.message, save_err.message
+                    ),
+                ));
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Execute the next runnable item in the persisted sequential download queue (`#33`).
+///
+/// Only one item executes at a time. On error or user pause/cancel, the queue records the
+/// checkpoint job ID + failure reason and pauses advancement cleanly.
+#[allow(clippy::type_complexity)]
+pub fn run_next_queued_download_with_observer(
+    probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
+    http: &dyn HttpDownloadPort,
+    verifier: &dyn SignatureVerifierPort,
+    store: &dyn DurableUsbStore,
+    observer: Option<&dyn TransferProgressObserver>,
+) -> Result<Option<(DownloadQueue, JobRecord, ImageReceipt)>, VelruError> {
+    let Some(claim) = claim_next_queued_download(probe, mounter, store, observer)? else {
+        return Ok(None);
+    };
+    let res =
+        execute_claimed_queued_download(probe, mounter, http, verifier, store, &claim, observer);
+    finish_queued_job_step(probe, mounter, store, &claim, res).map(Some)
 }

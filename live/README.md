@@ -3,14 +3,14 @@
 This directory holds the Debian 13 (`trixie`) `live-build` configurations used to construct `velru-launcher.iso`:
 
 - **`build-p1.sh`**: Minimal console/recovery baseline ISO used for early QEMU boot, Secure Boot, `toram`, and storage-safety harness tests ([P1 tracker](../docs/testing/P1.md)).
-- **`build-p8.sh`**: Graphical desktop launcher ISO bundling `velru`, `velrud.service`, and `velru-ui` inside a locked-down X11/Openbox live session (used for graphical VM checks and published in signed GitHub Releases via [`.github/workflows/p8-release.yml`](../.github/workflows/p8-release.yml)).
+- **`build-launcher.sh`**: Graphical desktop launcher ISO bundling `velru`, `velrud.service`, and `velru-ui` inside a locked-down X11/Openbox live session (used for graphical VM checks and published in signed GitHub Releases via [`.github/workflows/release.yml`](../.github/workflows/release.yml)).
 
 ## Local build instructions
 
 Run from a clean repository checkout on a Debian 13 (`trixie`) amd64 build host/container with `live-build` and `ca-certificates` installed, providing pre-built release binaries for `velru`, `velrud`, and `velru-ui`:
 
 ```bash
-bash live/build-p8.sh --bin-dir /path/to/release-bins
+bash live/build-launcher.sh --bin-dir /path/to/release-bins
 ```
 
 To build only the P1 console baseline image:

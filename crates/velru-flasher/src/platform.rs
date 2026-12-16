@@ -532,6 +532,8 @@ pub fn apply_verified_flasher_update(
     pkg_name: &str,
     version: &str,
 ) -> Result<bool, VelruError> {
+    #[cfg(target_os = "windows")]
+    let _ = pkg_name;
     velru_core::release::numeric_version(version)?;
     let update_dir = crate::engine::user_private_cache_dir()?
         .join("updates")

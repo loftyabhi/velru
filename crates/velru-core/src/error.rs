@@ -17,6 +17,9 @@ pub enum ErrorCode {
     InvalidManagedPath,
     RecoveryRequired,
     NetworkOffline,
+    NetworkTimeout,
+    StreamInterrupted,
+    HttpError,
     TlsInvalid,
     HttpRangeInvalid,
     ImageHashMismatch,
@@ -43,6 +46,9 @@ impl ErrorCode {
             Self::InvalidManagedPath => "INVALID_MANAGED_PATH",
             Self::RecoveryRequired => "RECOVERY_REQUIRED",
             Self::NetworkOffline => "NETWORK_OFFLINE",
+            Self::NetworkTimeout => "NETWORK_TIMEOUT",
+            Self::StreamInterrupted => "STREAM_INTERRUPTED",
+            Self::HttpError => "HTTP_ERROR",
             Self::TlsInvalid => "TLS_INVALID",
             Self::HttpRangeInvalid => "HTTP_RANGE_INVALID",
             Self::ImageHashMismatch => "IMAGE_HASH_MISMATCH",
@@ -70,9 +76,12 @@ impl ErrorCode {
             Self::StorageFull => "Not enough free space left on the USB data partition.",
             Self::InvalidManagedPath => "Invalid target filename or managed path on USB.",
             Self::RecoveryRequired => "USB state requires recovery cleanup before continuing.",
-            Self::NetworkOffline => {
-                "Network unreachable, timed out, or mirror returned an HTTP error."
+            Self::NetworkOffline => "Network unreachable or DNS lookup failed.",
+            Self::NetworkTimeout => "Connection or stream read timed out.",
+            Self::StreamInterrupted => {
+                "Transfer stream closed prematurely before all bytes arrived."
             }
+            Self::HttpError => "Mirror returned an unexpected HTTP error status.",
             Self::TlsInvalid => "TLS/HTTPS connection or certificate check failed.",
             Self::HttpRangeInvalid => "Mirror refused resume range or returned mismatched bytes.",
             Self::ImageHashMismatch => "Downloaded file SHA-256 did not match expected checksum.",
@@ -129,7 +138,12 @@ impl VelruError {
                 5
             }
             ErrorCode::ImageHashMismatch | ErrorCode::SignatureInvalid => 6,
-            ErrorCode::NetworkOffline | ErrorCode::TlsInvalid | ErrorCode::HttpRangeInvalid => 7,
+            ErrorCode::NetworkOffline
+            | ErrorCode::NetworkTimeout
+            | ErrorCode::StreamInterrupted
+            | ErrorCode::HttpError
+            | ErrorCode::TlsInvalid
+            | ErrorCode::HttpRangeInvalid => 7,
             ErrorCode::BootConfigInvalid | ErrorCode::CommandFailed | ErrorCode::Io => 1,
         }
     }

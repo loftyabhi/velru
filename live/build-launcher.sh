@@ -30,13 +30,14 @@ done
 
 source_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$source_dir/.." && pwd)
-work=$(mktemp -d "${TMPDIR:-/var/tmp}/velru-p8-build.XXXXXXXX")
+work=$(mktemp -d "${TMPDIR:-/var/tmp}/velru-launcher-build.XXXXXXXX")
 echo "Build directory: $work"
 cd "$work"
 
 export SOURCE_DATE_EPOCH=1796860800
 snapshot=https://snapshot.debian.org/archive/debian/20261210T000000Z/
-boot_args='boot=live components live-config.noroot nopersistence noresume systemd.gpt_auto=0'
+verbose_args='boot=live components live-config.noroot nopersistence noresume noprompt systemd.gpt_auto=0'
+boot_args="$verbose_args quiet splash fbcon=nodefer loglevel=3 systemd.show_status=auto"
 
 lb config --distribution trixie --architecture amd64 --binary-image iso-hybrid \
     --bootloaders 'syslinux grub-efi' --uefi-secure-boot enable \
@@ -94,7 +95,7 @@ needs_root_rights=yes
 EOF
 
 # Keep Debian Live SquashFS root layers mounted until final systemd-shutdown halt/reboot.
-for unit in run-live-rootfs-filesystem.squashfs.mount run-live-medium.mount; do
+for unit in run-live-rootfs-filesystem.squashfs.mount run-live-medium.mount run-live-findiso.mount; do
     mkdir -p "config/includes.chroot/etc/systemd/system/${unit}.d"
     cat > "config/includes.chroot/etc/systemd/system/${unit}.d/keep-mounted.conf" << 'EOF'
 [Unit]
@@ -143,55 +144,14 @@ fi
 EOF
 chmod 0644 config/includes.chroot/etc/skel/.bash_profile
 
+bash "$source_dir/branding/splash.sh"
 dpkg-query -W live-build debootstrap > build-tools.txt
 
 {
     lb bootstrap
     lb chroot
 
-    mapfile -t kernels < <(ls -1 chroot/boot/vmlinuz-* | sort -V)
-    mapfile -t initrds < <(ls -1 chroot/boot/initrd.img-* | sort -V)
-    [[ ${#kernels[@]} -ge 1 && ${#initrds[@]} -ge 1 ]] || {
-        echo "Missing chroot kernel/initrd under chroot/boot" >&2
-        exit 1
-    }
-    kfile=$(basename "${kernels[-1]}")
-    ifile=$(basename "${initrds[-1]}")
-
-    mkdir -p config/bootloaders
-    cp -r /usr/share/live/build/bootloaders/grub-pc config/bootloaders/grub-pc
-    grub_tpl=config/bootloaders/grub-pc/grub.cfg
-    grep -Fq '@LINUX_LIVE@' "$grub_tpl" || { echo "Expected @LINUX_LIVE@ in $grub_tpl" >&2; exit 1; }
-    awk -v k="/live/$kfile" -v i="/live/$ifile" -v args="$boot_args" '
-    /@LINUX_LIVE@/ {
-        print "set timeout_style=menu"
-        print "set timeout=5"
-    }
-    { print }
-    /@LINUX_LIVE@/ {
-        print ""
-        print "menuentry \"Velru launcher (RAM mode - toram)\" --hotkey=r {"
-        print "\tlinux\t" k " " args " findiso=${iso_path} toram"
-        print "\tinitrd\t" i
-        print "}"
-    }
-    ' "$grub_tpl" > "${grub_tpl}.tmp"
-    mv "${grub_tpl}.tmp" "$grub_tpl"
-
-    # Keep the original fail-safe entry and a visible interruptible BIOS menu.
-    bios=/usr/share/live/build/bootloaders/isolinux
-    if [[ -f "$bios/isolinux.cfg" && -f "$bios/live.cfg" ]]; then
-        cp -r "$bios" config/bootloaders/isolinux
-        sed -i 's/^timeout 0$/timeout 50/' config/bootloaders/isolinux/isolinux.cfg
-        cat >> config/bootloaders/isolinux/live.cfg <<EOF
-
-label velru-ram
-    menu label Velru launcher (^RAM mode - toram)
-    linux /live/vmlinuz
-    initrd /live/initrd.img
-    append $boot_args toram
-EOF
-    fi
+    bash "$source_dir/branding/menus.sh" /usr/share/live/build/bootloaders config/bootloaders "$verbose_args"
     lb installer
     lb binary
 } 2>&1 | tee build.log
@@ -200,7 +160,11 @@ grep -Fq 'Velru launcher (RAM mode - toram)' binary/boot/grub/grub.cfg || {
     echo "Generated binary/boot/grub/grub.cfg lacks toram menuentry" >&2
     exit 1
 }
+grep -q '^timeout 30$' binary/isolinux/isolinux.cfg
+grep -q '^label velru-ram' binary/isolinux/live.cfg
+grep -q '^label velru-verbose' binary/isolinux/live.cfg
+test -s binary/boot/grub/velru/boot.png
 mv live-image-amd64.hybrid.iso velru-launcher.iso
 sha256sum velru-launcher.iso | tee SHA256SUMS
 stat -c 'ISO size: %s bytes' velru-launcher.iso
-echo "P8 launcher ISO: $work/velru-launcher.iso"
+echo "Launcher ISO: $work/velru-launcher.iso"

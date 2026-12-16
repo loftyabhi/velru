@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -80,25 +80,25 @@ jobs:
           ./dist/bin/velru-flasher verify-manifest sample-manifest.json --sig sample-manifest.json.sig --keyring test-ring.gpg --fingerprint "$ci_fpr" --version ${version}
           rm -rf "$gpghome" test-ring.gpg sample-manifest.json.sig
           ./dist/bin/velru-flasher verify-iso dummy-iso.iso --sha256 "$iso_sha"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: velru-p10-bins
           path: dist/bin/*
           retention-days: 3
 
-  build-p8-iso-under-1gib:
+  build-launcher-iso-under-1gib:
     needs: [flasher-package-and-manifest-check]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: velru-p10-bins
           path: p10-bins
-      - name: Build P8 graphical ISO and enforce < 1 GiB size cap
+      - name: Build launcher graphical ISO and enforce < 1 GiB size cap
         run: |
           mkdir -p "$RUNNER_TEMP/p10-bin" "$RUNNER_TEMP/p10-build"
           cp p10-bins/velru p10-bins/velrud p10-bins/velru-ui "$RUNNER_TEMP/p10-bin/"
@@ -110,25 +110,25 @@ jobs:
             -e TMPDIR=/build debian:trixie-slim bash -ec '
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y live-build ca-certificates
-              # Instrument only this disposable build. The P8 release recipe has no test service.
-              cp /repo/live/build-p8.sh /tmp/p10-build.sh
+              # Instrument only this disposable build. The launcher release recipe has no test service.
+              cp /repo/live/build-launcher.sh /tmp/p10-build.sh
               sed -i "s|^source_dir=.*|source_dir=/repo/live|; /^    lb bootstrap$/i\\    bash /repo/tools/p10/proof-bootstrap.sh" /tmp/p10-build.sh
               bash /tmp/p10-build.sh --bin-dir /velru-bins
-              chmod a+rx /build/velru-p8-build.*
+              chmod a+rx /build/velru-launcher-build.*
             '
           iso=$(find "$RUNNER_TEMP/p10-build" -name velru-launcher.iso -type f | head -n1)
           sz=$(stat -c '%s' "$iso")
-          echo "Built P8 graphical ISO: $sz bytes"
+          echo "Built launcher graphical ISO: $sz bytes"
           test "$sz" -lt 1073741824
           cp "$iso" "$RUNNER_TEMP/velru-p10-test-amd64.iso"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: velru-p10-graphical-iso
           path: ${{ runner.temp }}/velru-p10-test-amd64.iso
           retention-days: 3
 
   p10-graphical-vm:
-    needs: [build-p8-iso-under-1gib]
+    needs: [build-launcher-iso-under-1gib]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -136,14 +136,14 @@ jobs:
       matrix:
         firmware: [uefi, bios]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install QEMU & virtual USB tools
         run: |
           sudo apt-get update -qq || (sleep 5 && sudo apt-get update -qq)
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs e2fsprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: velru-p10-graphical-iso
           path: ${{ runner.temp }}/iso

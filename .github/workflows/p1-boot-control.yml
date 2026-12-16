@@ -34,7 +34,7 @@ jobs:
           - image: unsigned-efi
             profile: bios
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install VM tools
@@ -88,7 +88,7 @@ jobs:
           if [[ $PROFILE == secure ]]; then flags+=(--secure); fi
           if [[ $PROFILE == bios ]]; then flags+=(--bios); fi
           python3 "$GITHUB_WORKSPACE/tools/p1/boot-control.py" "$PWD/stick.raw" "$PWD/proof.iso" "$CASE" "${flags[@]}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: p1-${{ matrix.profile }}-${{ matrix.image }}-evidence

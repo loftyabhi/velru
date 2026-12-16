@@ -314,7 +314,13 @@ export component CatalogueView inherits VerticalLayout {
 
                         HorizontalLayout {
                             alignment: end;
+                            spacing: 9px;
                             padding-top: 4px;
+                            if AppData.live-helper: VelruButton {
+                                label: "Add to queue";
+                                enabled: AppData.can-download;
+                                clicked => { AppLogic.queue-add(AppData.selected-os.id); }
+                            }
                             VelruButton {
                                 label: AppData.localized("Download image", "Abbild laden", "Télécharger l’image", "इमेज डाउनलोड करें");
                                 primary: true;

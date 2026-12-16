@@ -869,6 +869,48 @@ pub fn download_and_verify_https(
     Ok(total)
 }
 
+fn write_atomic_file_with_sync(path: &Path, bytes: &[u8]) -> Result<(), VelruError> {
+    let parent = path.parent().ok_or_else(|| {
+        VelruError::new(
+            ErrorCode::Io,
+            format!("Missing parent directory for {}", path.display()),
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| VelruError::new(ErrorCode::Io, "Invalid destination file name"))?;
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VelruError::new(
+            ErrorCode::Io,
+            format!("Failed writing temp {}: {e}", tmp_path.display()),
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VelruError::new(
+            ErrorCode::Io,
+            format!("Atomic rename to {} failed: {e}", path.display()),
+        ));
+    }
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 /// Validates and copies `velru-launcher.iso`, `/ventoy/ventoy.json`, and `/state/usb-identity.json`
 /// into `usb_root`, then performs full SHA-256 readback verification from the written ISO.
 pub fn write_managed_usb_payload(
@@ -923,9 +965,30 @@ pub fn write_managed_usb_payload_with_telemetry(
         .and_then(|f| f.sync_all())
         .map_err(|e| VelruError::new(ErrorCode::Io, format!("Launcher flush failed: {e}")))?;
 
+    // Install assets before referencing them. Never replace a third-party theme.
+    if ventoy_json == EMBEDDED_VENTOY_JSON {
+        let theme = ventoy_dir.join("velru");
+        fs::create_dir_all(&theme)
+            .map_err(|e| VelruError::new(ErrorCode::Io, format!("Boot theme directory: {e}")))?;
+        for (name, bytes) in [
+            (
+                "theme.txt",
+                include_bytes!("../../../live/branding/menu/theme.txt").as_slice(),
+            ),
+            (
+                "boot.png",
+                include_bytes!("../../../live/branding/menu/boot.png").as_slice(),
+            ),
+            (
+                "pick_c.png",
+                include_bytes!("../../../live/branding/menu/pick_c.png").as_slice(),
+            ),
+        ] {
+            write_atomic_file_with_sync(&theme.join(name), bytes)?;
+        }
+    }
     let target_vjson = ventoy_dir.join("ventoy.json");
-    fs::write(&target_vjson, ventoy_json)
-        .map_err(|e| VelruError::new(ErrorCode::Io, format!("Failed writing ventoy.json: {e}")))?;
+    write_atomic_file_with_sync(&target_vjson, ventoy_json)?;
 
     let marker = UsbIdentityMarker {
         schema_version: 1,
@@ -934,8 +997,7 @@ pub fn write_managed_usb_payload_with_telemetry(
     };
     let marker_bytes = serde_json::to_vec_pretty(&marker)
         .map_err(|e| VelruError::new(ErrorCode::Io, format!("Failed encoding USB marker: {e}")))?;
-    fs::write(state_dir.join("usb-identity.json"), marker_bytes)
-        .map_err(|e| VelruError::new(ErrorCode::Io, format!("Failed writing USB marker: {e}")))?;
+    write_atomic_file_with_sync(&state_dir.join("usb-identity.json"), &marker_bytes)?;
 
     let pref = TelemetryPreference {
         schema_version: 1,
@@ -952,19 +1014,29 @@ pub fn write_managed_usb_payload_with_telemetry(
         )
     })?;
     let pref_path = usb_root.join(TELEMETRY_PREF_REL);
-    fs::write(&pref_path, pref_bytes).map_err(|e| {
-        VelruError::new(ErrorCode::Io, format!("Failed writing telemetry pref: {e}"))
-    })?;
+    write_atomic_file_with_sync(&pref_path, &pref_bytes)?;
 
-    for path in [target_vjson, state_dir.join("usb-identity.json"), pref_path] {
-        OpenOptions::new()
-            .write(true)
-            .open(path)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| VelruError::new(ErrorCode::Io, format!("Metadata flush failed: {e}")))?;
-    }
-    // Mandatory post-write readback verification
+    // Mandatory post-write readback verification (launcher ISO SHA-256 + telemetry pref readback)
     verify_file_sha256(&target_iso, &normalized_sha)?;
+    let pref_readback = fs::read(&pref_path).map_err(|e| {
+        VelruError::new(
+            ErrorCode::Io,
+            format!("Failed reading back telemetry pref: {e}"),
+        )
+    })?;
+    let decoded_pref: TelemetryPreference =
+        serde_json::from_slice(&pref_readback).map_err(|e| {
+            VelruError::new(
+                ErrorCode::Io,
+                format!("Corrupt telemetry preference after readback: {e}"),
+            )
+        })?;
+    if decoded_pref.schema_version != 1 || decoded_pref.enabled != telemetry_enabled {
+        return Err(VelruError::new(
+            ErrorCode::Io,
+            "Telemetry preference readback mismatch",
+        ));
+    }
     Ok(())
 }
 

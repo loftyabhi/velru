@@ -1,6 +1,8 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -9,7 +11,10 @@ use url::Url;
 use velru_core::catalogue::{
     CatalogueFreshness, CompatibilityAssessment, CompatibilitySupport, ReleaseEntry,
 };
-use velru_core::download::{JobRecord, JobState};
+use velru_core::download::{
+    DownloadQueue, JobRecord, JobState, QueueItemStatus, QueueMutation, TransferProgressSnapshot,
+    TransferStage,
+};
 use velru_core::error::{ErrorCode, VelruError};
 use velru_core::model::{
     BootMode, FirmwareMode, NetworkConnectionKind, SecureBootState, WifiAccessPoint,
@@ -19,7 +24,37 @@ use velru_core::verification::{is_valid_sha256_hex, ImageReceipt, TrustTier};
 
 use crate::backend::{SystemSnapshot, VelruBackend};
 use crate::reports::{live, Activity, TelemetryDispatcher};
-use crate::{AppData, AppLogic, AppWindow, LibraryItem, OsCardItem, SavedJobItem, WifiItem};
+use crate::{
+    AppData, AppLogic, AppWindow, LibraryItem, OsCardItem, QueueCardItem, SavedJobItem, WifiItem,
+};
+
+/// Monotonic clock source injectable for deterministic timeout/deadline tests.
+pub trait UiClock: Send + Sync {
+    fn now(&self) -> Duration;
+}
+
+#[derive(Debug)]
+pub struct MonotonicClock {
+    origin: Instant,
+}
+
+impl Default for MonotonicClock {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl UiClock for MonotonicClock {
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+}
+
+pub trait BackendClockExt {
+    fn as_dyn(&self) -> Arc<dyn UiClock>;
+}
 
 #[derive(Debug, Clone, Copy)]
 enum DemoJobState {
@@ -72,6 +107,13 @@ enum LiveTransferTask {
         release_id: String,
         resume_job_id: Option<String>,
     },
+    QueuedNext {
+        release_id: String,
+        resume_job_id: Option<String>,
+    },
+    ResumeJob {
+        job_id: String,
+    },
     CustomUrl {
         url: String,
         expected_sha256: Option<String>,
@@ -86,8 +128,275 @@ enum LiveTransferTask {
 
 struct LiveTransferOutcome {
     catalogue_release: Option<String>,
+    target_job_id: Option<String>,
+    from_queue: bool,
     label: String,
     result: Result<(JobRecord, ImageReceipt), VelruError>,
+}
+
+/// Pure, monotonic-clock-driven transfer progress tracker for accurate live/durable bytes,
+/// smoothed MiB/s rate, and meaningful ETA (#30).
+#[derive(Debug, Clone)]
+pub struct TransferMetricsTracker {
+    pub job_id: Option<String>,
+    pub attempt: u32,
+    pub requested_offset: u64,
+    pub accepted_offset: Option<u64>,
+    pub live_bytes: u64,
+    pub durable_bytes: u64,
+    pub expected_total: Option<u64>,
+    pub stage: TransferStage,
+    pub restart_reason: Option<String>,
+    pub active_source: Option<String>,
+    attempt_started_at: Option<Duration>,
+    last_sample_at: Option<Duration>,
+    last_sample_bytes: u64,
+    last_progress_at: Option<Duration>,
+    pub smoothed_bps: Option<f64>,
+    pub samples: u32,
+}
+
+impl Default for TransferMetricsTracker {
+    fn default() -> Self {
+        Self {
+            job_id: None,
+            attempt: 0,
+            requested_offset: 0,
+            accepted_offset: None,
+            live_bytes: 0,
+            durable_bytes: 0,
+            expected_total: None,
+            stage: TransferStage::Idle,
+            restart_reason: None,
+            active_source: None,
+            attempt_started_at: None,
+            last_sample_at: None,
+            last_sample_bytes: 0,
+            last_progress_at: None,
+            smoothed_bps: None,
+            samples: 0,
+        }
+    }
+}
+
+impl TransferMetricsTracker {
+    pub fn reset_rate(&mut self, now: Duration, baseline_bytes: u64) {
+        self.attempt_started_at = Some(now);
+        self.last_sample_at = Some(now);
+        self.last_progress_at = Some(now);
+        self.last_sample_bytes = baseline_bytes;
+        self.smoothed_bps = None;
+        self.samples = 0;
+    }
+
+    pub fn on_snapshot(&mut self, snap: &TransferProgressSnapshot, now: Duration) {
+        let identity_changed = snap.job_id.is_some() && snap.job_id != self.job_id;
+        let attempt_changed = snap.attempt != self.attempt;
+        let offset_changed =
+            snap.accepted_offset.is_some() && snap.accepted_offset != self.accepted_offset;
+        let source_changed =
+            snap.active_source.is_some() && snap.active_source != self.active_source;
+        let reset_stage = matches!(
+            snap.stage,
+            TransferStage::Connecting
+                | TransferStage::Retrying
+                | TransferStage::Paused
+                | TransferStage::Failed
+        ) && snap.stage != self.stage;
+
+        if identity_changed || attempt_changed || offset_changed || source_changed || reset_stage {
+            if let Some(id) = &snap.job_id {
+                self.job_id = Some(id.clone());
+            }
+            self.attempt = snap.attempt;
+            if snap.accepted_offset.is_some() {
+                self.accepted_offset = snap.accepted_offset;
+            } else if identity_changed || attempt_changed {
+                self.accepted_offset = None;
+            }
+            if let Some(src) = &snap.active_source {
+                self.active_source = Some(src.clone());
+            }
+            let baseline = self
+                .accepted_offset
+                .unwrap_or(snap.live_bytes)
+                .min(snap.live_bytes);
+            self.reset_rate(now, baseline);
+        }
+
+        self.requested_offset = snap.requested_offset;
+        if let Some(tot) = snap.expected_total {
+            self.expected_total = Some(tot);
+        } else if identity_changed {
+            self.expected_total = None;
+        }
+        if let Some(reason) = &snap.restart_reason {
+            self.restart_reason = Some(reason.clone());
+        } else if identity_changed {
+            self.restart_reason = None;
+        }
+
+        self.stage = snap.stage;
+        let baseline = self.accepted_offset.unwrap_or(0);
+        let live = if self.accepted_offset.is_some() {
+            snap.live_bytes.max(baseline)
+        } else {
+            snap.live_bytes
+        };
+        self.live_bytes = live;
+        self.durable_bytes = snap.durable_bytes.min(live);
+
+        if snap.stage == TransferStage::Downloading && self.accepted_offset.is_some() {
+            if live > self.last_sample_bytes {
+                self.last_progress_at = Some(now);
+                let dt = now
+                    .saturating_sub(self.last_sample_at.unwrap_or(now))
+                    .as_secs_f64();
+                if dt >= 0.25 {
+                    let delta = (live - self.last_sample_bytes) as f64;
+                    let inst_bps = delta / dt;
+                    self.smoothed_bps = Some(match self.smoothed_bps {
+                        Some(prev) if prev > 0.0 => 0.3 * inst_bps + 0.7 * prev,
+                        _ => inst_bps,
+                    });
+                    self.samples = self.samples.saturating_add(1);
+                    self.last_sample_at = Some(now);
+                    self.last_sample_bytes = live;
+                }
+            } else if now.saturating_sub(self.last_progress_at.unwrap_or(now))
+                >= Duration::from_secs(3)
+            {
+                self.smoothed_bps = Some(0.0);
+            }
+        }
+    }
+
+    pub fn percent(&self) -> i32 {
+        if self.stage == TransferStage::Ready {
+            return 100;
+        }
+        match self.expected_total.filter(|&t| t > 0) {
+            Some(tot) => ((u128::from(self.live_bytes) * 100) / u128::from(tot)).min(99) as i32,
+            None => 0,
+        }
+    }
+
+    pub fn total_known(&self) -> bool {
+        self.expected_total.is_some_and(|t| t > 0)
+    }
+
+    pub fn transferred_label(&self) -> String {
+        match self.expected_total.filter(|&t| t > 0) {
+            Some(tot) => format!(
+                "{} / {} · {} saved",
+                format_bytes_binary(self.live_bytes),
+                format_bytes_binary(tot),
+                format_bytes_binary(self.durable_bytes)
+            ),
+            None => format!(
+                "{} downloaded · {} saved · total unknown",
+                format_bytes_binary(self.live_bytes),
+                format_bytes_binary(self.durable_bytes)
+            ),
+        }
+    }
+
+    pub fn rate_label(&self, now: Duration) -> String {
+        match self.stage {
+            TransferStage::Connecting | TransferStage::Preflight => {
+                "Connecting to mirror...".to_string()
+            }
+            TransferStage::Retrying => {
+                format!("Reconnecting (attempt {})...", self.attempt)
+            }
+            TransferStage::Verifying => "Checking SHA-256 and OpenPGP signature".to_string(),
+            TransferStage::Publishing => "Publishing verified ISO to Ventoy library".to_string(),
+            TransferStage::Paused => {
+                format!("Paused · {} saved", format_bytes_binary(self.durable_bytes))
+            }
+            TransferStage::Failed => "Interrupted / failed".to_string(),
+            TransferStage::Ready => "Verified".to_string(),
+            TransferStage::Downloading | TransferStage::Idle => {
+                let Some(bps) = self.smoothed_bps else {
+                    return "Measuring speed...".to_string();
+                };
+                if bps < 1.0 {
+                    return "0.0 MiB/s · stalled".to_string();
+                }
+                let mib_s = bps / (1024.0 * 1024.0);
+                let enough_history = self.samples >= 2
+                    && now.saturating_sub(self.attempt_started_at.unwrap_or(now))
+                        >= Duration::from_secs(1);
+                if let Some(tot) = self.expected_total.filter(|&t| t > self.live_bytes) {
+                    if enough_history {
+                        let rem_secs = ((tot - self.live_bytes) as f64 / bps).round() as u64;
+                        return format!("{mib_s:.1} MiB/s · ETA {}", format_eta_secs(rem_secs));
+                    }
+                }
+                format!("{mib_s:.1} MiB/s")
+            }
+        }
+    }
+
+    pub fn status_note(&self) -> String {
+        if matches!(
+            self.stage,
+            TransferStage::Verifying | TransferStage::Publishing | TransferStage::Ready
+        ) {
+            return String::new();
+        }
+        if let Some(reason) = &self.restart_reason {
+            return reason.clone();
+        }
+        match self.accepted_offset {
+            Some(off) if off > 0 => format!(
+                "Resumed at {} (HTTP 206){}",
+                format_bytes_binary(off),
+                self.active_source
+                    .as_deref()
+                    .map(|s| format!(" · {s}"))
+                    .unwrap_or_default()
+            ),
+            Some(0) => format!(
+                "Fresh transfer from 0 B{}",
+                self.active_source
+                    .as_deref()
+                    .map(|s| format!(" · {s}"))
+                    .unwrap_or_default()
+            ),
+            _ if self.requested_offset > 0 => format!(
+                "Requesting resume at {}",
+                format_bytes_binary(self.requested_offset)
+            ),
+            _ => String::new(),
+        }
+    }
+}
+
+pub fn format_bytes_binary(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MIB {
+        format!("{:.1} KiB", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} MiB", b / MIB)
+    } else {
+        format!("{:.2} GiB", b / GIB)
+    }
+}
+
+fn format_eta_secs(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
 }
 
 enum SessionTask {
@@ -106,7 +415,11 @@ enum SessionTask {
 
 enum SessionOutcome {
     Status(Result<velru_core::model::NetworkStatusSummary, VelruError>),
-    Power(Result<(), VelruError>),
+    Power {
+        result: Result<(), VelruError>,
+        submitted: bool,
+        expired_before_submit: bool,
+    },
     Scan(Result<velru_core::model::NetworkStatusSummary, VelruError>),
     ConnectWifi {
         ssid: String,
@@ -115,7 +428,41 @@ enum SessionOutcome {
     SetOffline(Result<(), VelruError>),
 }
 
+enum QueueTask {
+    Add(String),
+    Reorder {
+        item_id: String,
+        move_up: bool,
+    },
+    PauseToggle {
+        pause: bool,
+        expected_job_id: Option<String>,
+    },
+    ItemAction {
+        item_id: String,
+        action: QueueMutation,
+    },
+}
+
+enum QueueOutcome {
+    Add(Result<DownloadQueue, VelruError>),
+    Reorder(Result<DownloadQueue, VelruError>),
+    PauseToggle {
+        pause: bool,
+        expected_queue_transfer: bool,
+        res: Result<DownloadQueue, VelruError>,
+    },
+    ItemAction {
+        action: QueueMutation,
+        res: Result<DownloadQueue, VelruError>,
+        refreshed_snap: Option<SystemSnapshot>,
+    },
+}
+
+const QUEUE_IPC_TIMEOUT: Duration = Duration::from_secs(5);
+
 struct ControllerState {
+    clock: Arc<dyn UiClock>,
     telemetry: TelemetryDispatcher,
     backend: Arc<dyn VelruBackend>,
     snapshot: SystemSnapshot,
@@ -139,13 +486,31 @@ struct ControllerState {
     fault_kind: String,
     job: Option<ActiveJob>,
     active_job_id: Option<String>,
+    transfer_from_queue: bool,
+    transfer_preexisting_jobs: HashSet<String>,
+    transfer_metrics: TransferMetricsTracker,
     transfer_rx: Option<mpsc::Receiver<LiveTransferOutcome>>,
-    transfer_started: Option<Instant>,
+    progress_poll_rx: Option<mpsc::Receiver<Result<TransferProgressSnapshot, VelruError>>>,
+    transfer_started: Option<Duration>,
     transfer_expected_bytes: Option<u64>,
     progress_poll_ticks: u8,
     poll_timer: Timer,
+    queue_op_rx: Option<mpsc::Receiver<(u64, QueueOutcome)>>,
+    queue_op_gen: u64,
+    queue_op_started: Option<Duration>,
+    queue_op_deadline: Duration,
+    usb_scan: Option<mpsc::Receiver<Result<Vec<String>, VelruError>>>,
+    queue_timer: Timer,
     operation: &'static str,
-    network_rx: Option<mpsc::Receiver<SessionOutcome>>,
+    network_rx: Option<mpsc::Receiver<(u64, SessionOutcome)>>,
+    network_gen: u64,
+    network_started: Option<Duration>,
+    network_deadline: Duration,
+    network_is_power: bool,
+    network_cancel: Option<Arc<AtomicBool>>,
+    network_worker_active: Arc<AtomicBool>,
+    power_submitted: Option<Arc<AtomicBool>>,
+    power_unresolved: bool,
     network_timer: Timer,
     telemetry_timer: Timer,
     demo_library: Vec<SavedLibraryEntry>,
@@ -161,6 +526,14 @@ pub struct AppController {
 
 impl AppController {
     pub fn attach(window: &AppWindow, backend: Arc<dyn VelruBackend>) -> Result<Self, VelruError> {
+        Self::attach_with_clock(window, backend, Arc::new(MonotonicClock::default()))
+    }
+
+    pub fn attach_with_clock(
+        window: &AppWindow,
+        backend: Arc<dyn VelruBackend>,
+        clock: Arc<dyn UiClock>,
+    ) -> Result<Self, VelruError> {
         let snapshot = backend.snapshot()?;
         let default_selected = pick_default_selected(&snapshot.catalogue, "Smart");
         let (initial_net, active_wifi_ssid, wifi_networks) = if let Some(net) = &snapshot.network {
@@ -180,6 +553,7 @@ impl AppController {
 
         let telemetry = TelemetryDispatcher::init(backend.clone(), &snapshot);
         let state = Rc::new(RefCell::new(ControllerState {
+            clock: Arc::clone(&clock),
             telemetry,
             backend,
             snapshot,
@@ -203,13 +577,31 @@ impl AppController {
             fault_kind: "none".to_string(),
             job: None,
             active_job_id: None,
+            transfer_from_queue: false,
+            transfer_preexisting_jobs: HashSet::new(),
+            transfer_metrics: TransferMetricsTracker::default(),
             transfer_rx: None,
+            progress_poll_rx: None,
             transfer_started: None,
             transfer_expected_bytes: None,
             progress_poll_ticks: 0,
             poll_timer: Timer::default(),
+            queue_op_rx: None,
+            queue_op_gen: 0,
+            queue_op_started: None,
+            queue_op_deadline: QUEUE_IPC_TIMEOUT,
+            usb_scan: None,
+            queue_timer: Timer::default(),
             operation: "",
             network_rx: None,
+            network_gen: 0,
+            network_started: None,
+            network_deadline: Duration::from_secs(15),
+            network_is_power: false,
+            network_cancel: None,
+            network_worker_active: Arc::new(AtomicBool::new(false)),
+            power_submitted: None,
+            power_unresolved: false,
             network_timer: Timer::default(),
             telemetry_timer: Timer::default(),
             demo_library: Vec::new(),
@@ -226,7 +618,7 @@ impl AppController {
         if live(&state.borrow().snapshot) {
             let weak_state = Rc::downgrade(&state);
             let weak_ui = window.as_weak();
-            let mut last = Instant::now();
+            let mut last = clock.now();
             state.borrow().telemetry_timer.start(
                 TimerMode::Repeated,
                 Duration::from_millis(150),
@@ -235,17 +627,47 @@ impl AppController {
                         return;
                     };
                     let mut s = st.borrow_mut();
+                    if let Some(rx) = &s.usb_scan {
+                        let result = rx.try_recv();
+                        if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
+                            s.usb_scan = None;
+                            if let Some(ui) = weak_ui.upgrade() {
+                                let data = ui.global::<AppData>();
+                                data.set_usb_scanning(false);
+                                if data.get_active_modal() == "local-import" {
+                                    match result {
+                                        Ok(Ok(paths)) if !paths.is_empty() => {
+                                            data.set_modal_input(paths[0].clone().into());
+                                            let model = paths.into_iter().map(slint::SharedString::from).collect::<Vec<_>>();
+                                            data.set_usb_candidates(ModelRc::new(VecModel::from(model)));
+                                            data.set_modal_body("Select an ISO from this USB. Importing does not verify the publisher. Boot restrictions still apply.".into());
+                                        }
+                                        Ok(Ok(_)) => data.set_modal_body("No ISO files found. Copy an image into /imports or /downloads on your Velru USB and scan again.".into()),
+                                        _ => data.set_modal_body("Could not scan the USB. Check the drive in Diagnostics and try again.".into()),
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let settings = s.page == "settings" && live(&s.snapshot);
                     if s.telemetry.poll(settings) {
                         if let Some(ui) = weak_ui.upgrade() {
                             sync_window(&ui, &s);
                         }
                     }
-                    if last.elapsed() >= Duration::from_secs(30)
+                    let avail = live(&s.snapshot)
+                        && s.network != "Offline"
+                        && s.network_rx.is_none()
+                        && !s.network_worker_active.load(Ordering::SeqCst);
+                    s.telemetry.online(avail);
+                    let now = s.clock.now();
+                    if now.saturating_sub(last) >= Duration::from_secs(30)
                         && s.transfer_rx.is_none()
                         && s.network_rx.is_none()
+                        && !s.network_worker_active.load(Ordering::SeqCst)
+                        && s.network != "Offline"
                     {
-                        last = Instant::now();
+                        last = now;
                         s.telemetry.tick_flush();
                     }
                 },
@@ -268,24 +690,51 @@ impl AppController {
     }
 
     pub fn poll_transfer(&self) -> bool {
-        let completed = {
+        let (completed, updated) = {
             let mut s = self.state.borrow_mut();
-            let done = poll_live_transfer(&mut s);
+            let prev_bytes = s.transfer_metrics.live_bytes;
+            let prev_stage = s.transfer_metrics.stage;
+            let (done, advance_queue) = poll_live_transfer(&mut s);
             if done {
                 s.poll_timer.stop();
             }
-            done
+            if advance_queue {
+                maybe_start_next_queued(&self.state, &self.ui, &mut s);
+            }
+            let changed = done
+                || s.transfer_metrics.live_bytes != prev_bytes
+                || s.transfer_metrics.stage != prev_stage;
+            (done, changed)
         };
-        if completed {
+        if updated {
             self.sync_ui();
         }
         completed
     }
 
+    pub fn poll_queue(&self) -> bool {
+        let (done, start_next) = {
+            let mut s = self.state.borrow_mut();
+            let (done, start_next) = poll_live_queue(&mut s);
+            if done {
+                s.queue_timer.stop();
+            }
+            if start_next {
+                maybe_start_next_queued(&self.state, &self.ui, &mut s);
+            }
+            (done, start_next)
+        };
+        if done || start_next {
+            self.sync_ui();
+        }
+        done
+    }
+
     pub fn poll_network(&self) -> bool {
         let completed = {
             let mut s = self.state.borrow_mut();
-            let done = poll_live_network(&mut s);
+            let done = poll_live_network(&mut s)
+                || (s.network_rx.is_none() && !s.network_worker_active.load(Ordering::SeqCst));
             if done {
                 s.network_timer.stop();
             }
@@ -499,11 +948,34 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_set_network(move |net| {
                 let mut s = st.borrow_mut();
-                if s.network_rx.is_some() || s.transfer_rx.is_some() {
+                if s.transfer_rx.is_some() || s.network_is_power {
                     return;
                 }
-                if is_live_helper_session(&s) && net == "Offline" {
-                    spawn_session_task(&st, &weak, &mut s, SessionTask::SetOffline);
+                if net == "Offline" {
+                    // Cancel any active network scan/status/connect worker explicitly so late
+                    // profile activation or link_status calls cannot happen, and do NOT spawn an
+                    // overlapping SetOffline command while that worker winds down.
+                    let busy_worker = s.network_worker_active.load(Ordering::SeqCst);
+                    if let Some(cancel) = s.network_cancel.take() {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    if s.network_rx.is_some() {
+                        s.network_gen = s.network_gen.wrapping_add(1);
+                        s.network_rx = None;
+                        s.network_started = None;
+                        s.operation = "";
+                    }
+                    s.network = "Offline".to_string();
+                    s.telemetry.online(false);
+                    if is_live_helper_session(&s) && !busy_worker {
+                        spawn_session_task(&st, &weak, &mut s, SessionTask::SetOffline);
+                    } else if is_live_helper_session(&s) {
+                        s.toast = "Cancelling pending network task; Velru is offline.".into();
+                    } else {
+                        s.toast = "Velru is offline. System network links are unchanged.".into();
+                    }
+                } else if s.network_rx.is_some() || s.network_worker_active.load(Ordering::SeqCst) {
+                    return;
                 } else if is_live_helper_session(&s) && net == "Ethernet" {
                     spawn_session_task(&st, &weak, &mut s, SessionTask::Status);
                 } else {
@@ -579,7 +1051,7 @@ impl AppController {
                         .as_ref()
                         .is_some_and(|j| !j.is_demo && matches!(j.state, DemoJobState::Paused))
                     {
-                        start_live_selected_download(&st, &weak, &mut s);
+                        retry_active_live_job(&st, &weak, &mut s);
                     }
                 } else if let Some(job) = s.job.as_mut() {
                     job.state = match job.state {
@@ -713,15 +1185,7 @@ impl AppController {
             logic.on_retry_download(move || {
                 let mut s = st.borrow_mut();
                 if is_live_helper_session(&s) {
-                    if s.job
-                        .as_ref()
-                        .is_some_and(|j| j.id == "custom-url" && !j.is_demo)
-                        && !s.import_url.trim().is_empty()
-                    {
-                        start_live_custom_import(&st, &weak, &mut s);
-                    } else {
-                        start_live_selected_download(&st, &weak, &mut s);
-                    }
+                    retry_active_live_job(&st, &weak, &mut s);
                 } else if let Some(job) = s.job.as_mut() {
                     if job.percent >= 100 {
                         job.percent = 0;
@@ -740,18 +1204,52 @@ impl AppController {
         {
             let st = Rc::clone(&self.state);
             let weak = self.ui.clone();
-            logic.on_retry_saved_job(move |_job_id, release_id, is_custom| {
+            logic.on_retry_saved_job(move |job_id, release_id, is_custom| {
                 let mut s = st.borrow_mut();
                 if is_live_helper_session(&s) {
                     if s.transfer_rx.is_some() {
                         s.toast = "A download is already running in velrud.".to_string();
-                    } else if is_custom {
-                        s.page = "import".to_string();
-                        s.toast = "Re-enter the verified custom ISO URL and SHA-256 to retry."
-                            .to_string();
                     } else {
-                        s.selected_id = release_id.to_string();
-                        start_live_selected_download(&st, &weak, &mut s);
+                        let clicked_id = job_id.to_string();
+                        let matched = s
+                            .snapshot
+                            .jobs
+                            .iter()
+                            .find(|j| j.job_id == clicked_id)
+                            .cloned();
+                        match matched {
+                            Some(saved)
+                                if saved.schema_version == 1
+                                    && matches!(
+                                        saved.state,
+                                        JobState::Paused
+                                            | JobState::Failed
+                                            | JobState::Downloading
+                                            | JobState::Preflight
+                                    )
+                                    && (is_custom || saved.release_id == release_id.as_str()) =>
+                            {
+                                if is_custom {
+                                    if saved.job_id.starts_with("custom-") {
+                                        start_live_resume_custom_job(&st, &weak, &mut s, saved);
+                                    } else {
+                                        s.page = "import".to_string();
+                                        s.toast = "Re-enter the verified custom ISO URL and SHA-256 to retry."
+                                            .to_string();
+                                    }
+                                } else {
+                                    s.selected_id = saved.release_id.clone();
+                                    start_live_embedded_job(&st, &weak, &mut s, Some(saved));
+                                }
+                            }
+                            _ => {
+                                if let Ok(snap) = s.backend.snapshot() {
+                                    s.snapshot = snap;
+                                }
+                                s.toast = "Selected checkpoint is stale or unavailable; refreshed library."
+                                    .to_string();
+                            }
+                        }
                     }
                 }
                 if let Some(ui) = weak.upgrade() {
@@ -898,15 +1396,32 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_open_restart_modal(move || {
                 let s = st.borrow();
-                let msg = if s.snapshot.helper_connected && s.preview_boot_override.is_none() {
-                    "Velru will validate the USB identity, boot plan digest, and Ventoy config before restarting into the USB boot menu."
-                } else {
-                    "Host preview mode: no verified USB reboot or internal disk modification will occur. Confirm to test the post-boot return recovery flow."
-                };
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
+                    if s.power_unresolved {
+                        data.set_global_toast(
+                            "A previous power request already submitted with unknown outcome. Verify USB and system status before retrying."
+                                .into(),
+                        );
+                        return;
+                    }
+                    if s.transfer_rx.is_some()
+                        || s.network_rx.is_some()
+                        || s.network_worker_active.load(Ordering::SeqCst)
+                    {
+                        data.set_global_toast(
+                            "Wait for network activity to finish or pause your transfer first."
+                                .into(),
+                        );
+                        return;
+                    }
+                    let msg = if s.snapshot.helper_connected && s.preview_boot_override.is_none() {
+                        format!("Velru will verify {} and start it once. Keep the USB connected. The next time this PC boots from the USB, Velru will open again.", data.get_handoff_menu_file())
+                    } else {
+                        "Host preview mode: no verified USB reboot or internal disk modification will occur. Confirm to test the post-boot return recovery flow.".to_string()
+                    };
                     data.set_active_modal("restart".into());
-                    data.set_modal_title("Restart into Velru USB?".into());
+                    data.set_modal_title("Restart into the installer?".into());
                     data.set_modal_body(msg.into());
                 }
             });
@@ -917,6 +1432,27 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_confirm_restart(move || {
                 let mut s = st.borrow_mut();
+                if s.power_unresolved {
+                    s.toast = "A previous power request already submitted with unknown outcome. Verify USB and system status before retrying."
+                        .to_string();
+                    if let Some(ui) = weak.upgrade() {
+                        ui.global::<AppData>().set_active_modal("none".into());
+                        sync_window(&ui, &s);
+                    }
+                    return;
+                }
+                if s.transfer_rx.is_some()
+                    || s.network_rx.is_some()
+                    || s.network_worker_active.load(Ordering::SeqCst)
+                {
+                    s.toast = "Wait for network activity to finish or pause your transfer first."
+                        .to_string();
+                    if let Some(ui) = weak.upgrade() {
+                        ui.global::<AppData>().set_active_modal("none".into());
+                        sync_window(&ui, &s);
+                    }
+                    return;
+                }
                 if s.snapshot.helper_connected && s.preview_boot_override.is_none() {
                     if let Some(target_id) = active_handoff_id(&s) {
                         spawn_session_task(
@@ -984,7 +1520,17 @@ impl AppController {
                 let s = st.borrow();
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
-                    if s.transfer_rx.is_some() || s.network_rx.is_some() {
+                    if s.power_unresolved {
+                        data.set_global_toast(
+                            "A previous power request already submitted with unknown outcome. Verify USB and system status before retrying."
+                                .into(),
+                        );
+                        return;
+                    }
+                    if s.transfer_rx.is_some()
+                        || s.network_rx.is_some()
+                        || s.network_worker_active.load(Ordering::SeqCst)
+                    {
                         data.set_global_toast(
                             "Wait for network activity to finish or pause your transfer first.".into(),
                         );
@@ -1022,6 +1568,23 @@ impl AppController {
                 };
                 let data = ui.global::<AppData>();
                 if data.get_active_modal() != "power" || !is_live_helper_session(&s) {
+                    return;
+                }
+                if s.power_unresolved {
+                    data.set_active_modal("none".into());
+                    s.toast = "A previous power request already submitted with unknown outcome. Verify USB and system status before retrying."
+                        .to_string();
+                    sync_window(&ui, &s);
+                    return;
+                }
+                if s.transfer_rx.is_some()
+                    || s.network_rx.is_some()
+                    || s.network_worker_active.load(Ordering::SeqCst)
+                {
+                    data.set_active_modal("none".into());
+                    s.toast = "Wait for network activity to finish or pause your transfer first."
+                        .to_string();
+                    sync_window(&ui, &s);
                     return;
                 }
                 let reboot = match data.get_modal_item_id().as_str() {
@@ -1075,6 +1638,7 @@ impl AppController {
                     data.set_selected_wifi_ssid(ssid);
                     data.set_active_modal("wifi".into());
                     data.set_modal_title("Connect to Wi-Fi".into());
+                    data.set_show_wifi_password(false);
                     data.set_modal_body(
                         "Passphrases are used ephemerally with autoconnect disabled and never written to the Velru USB."
                             .into(),
@@ -1095,6 +1659,7 @@ impl AppController {
                     let data = ui.global::<AppData>();
                     data.set_selected_wifi_ssid("".into());
                     data.set_wifi_security("manual".into());
+                    data.set_show_wifi_password(false);
                     data.set_active_modal("wifi".into());
                     data.set_modal_title(
                         if live {
@@ -1143,6 +1708,7 @@ impl AppController {
                         s.selected_wifi_ssid = typed_ssid;
                     }
                     data.set_modal_input("".into());
+                    data.set_show_wifi_password(false);
                     data.set_active_modal("none".into());
                 }
                 if is_live_helper_session(&s) {
@@ -1170,6 +1736,7 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
                     data.set_modal_input("".into());
+                    data.set_show_wifi_password(false);
                     data.set_active_modal("none".into());
                 }
             });
@@ -1225,7 +1792,7 @@ impl AppController {
                 if s.network_rx.is_some() || s.transfer_rx.is_some() {
                     return;
                 }
-                let transfer_done = poll_live_transfer(&mut s);
+                let (transfer_done, _) = poll_live_transfer(&mut s);
                 if transfer_done {
                     s.poll_timer.stop();
                 } else {
@@ -1313,28 +1880,28 @@ impl AppController {
                 let mut s = st.borrow_mut();
                 s.import_ack = false;
                 let live = is_live_helper_session(&s);
-                let (body, prefill) = if live {
-                    let list = s.backend.list_local_isos().unwrap_or_default();
-                    let first = list.first().cloned().unwrap_or_else(|| "imports/".into());
-                    let hint = if list.is_empty() {
-                        "Place a `.iso` file under `/imports/` or `/downloads/` on the verified USB and confirm its path. Publisher is not independently verified."
-                            .to_string()
-                    } else {
-                        format!(
-                            "Detected staged ISO(s): {}. Publisher is not independently verified.",
-                            list.join(", ")
-                        )
-                    };
-                    (hint, first)
-                } else {
-                    (
-                        "Publisher is not independently verified. Acknowledging this does not override Secure Boot or integrity failures."
-                            .to_string(),
-                        String::new(),
-                    )
-                };
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
+                    data.set_usb_candidates(ModelRc::default());
+                    data.set_usb_scanning(live);
+                    let body = if live {
+                        if s.transfer_rx.is_some() || s.network_is_power {
+                            data.set_usb_scanning(false);
+                            "Wait for the current operation to finish, then scan again."
+                        } else {
+                            if s.usb_scan.is_none() {
+                                let backend = Arc::clone(&s.backend);
+                                let (tx, rx) = mpsc::channel();
+                                s.usb_scan = Some(rx);
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(backend.list_local_isos());
+                                });
+                            }
+                            "Looking for ISO files on your Velru USB…"
+                        }
+                    } else {
+                        "This sample image has no verified publisher. Boot restrictions still apply."
+                    };
                     data.set_active_modal("local-import".into());
                     data.set_modal_title(if live {
                         "Import USB ISO".into()
@@ -1342,7 +1909,7 @@ impl AppController {
                         "Sample local image".into()
                     });
                     data.set_modal_body(body.into());
-                    data.set_modal_input(prefill.into());
+                    data.set_modal_input("".into());
                 }
             });
         }
@@ -1363,6 +1930,9 @@ impl AppController {
                     })
                     .unwrap_or_default();
                 if is_live_helper_session(&s) {
+                    if modal_path.is_empty() || s.usb_scan.is_some() {
+                        return;
+                    }
                     s.import_ack = true;
                     start_live_local_import(&st, &weak, &mut s, &modal_path);
                 } else {
@@ -1456,6 +2026,111 @@ impl AppController {
                 }
             });
         }
+
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_queue_add(move |release_id| {
+                let mut s = st.borrow_mut();
+                if !is_live_helper_session(&s) {
+                    s.toast = "Persistent download queue requires verified live USB.".to_string();
+                } else if s.mode == "Smart"
+                    && matches!(
+                        s.snapshot.catalogue_freshness,
+                        CatalogueFreshness::Expired { .. }
+                    )
+                {
+                    s.toast =
+                        "Smart downloads require fresh signed catalogue metadata.".to_string();
+                } else {
+                    spawn_queue_task(&st, &weak, &mut s, QueueTask::Add(release_id.to_string()));
+                }
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_queue_move(move |item_id, move_up| {
+                let mut s = st.borrow_mut();
+                if is_live_helper_session(&s) {
+                    spawn_queue_task(
+                        &st,
+                        &weak,
+                        &mut s,
+                        QueueTask::Reorder {
+                            item_id: item_id.to_string(),
+                            move_up,
+                        },
+                    );
+                }
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_queue_pause_toggle(move || {
+                let mut s = st.borrow_mut();
+                if !is_live_helper_session(&s) {
+                    return;
+                }
+                let pause = !s.snapshot.queue.paused;
+                let expected_job_id = if pause && s.transfer_from_queue {
+                    s.active_job_id.clone()
+                } else {
+                    None
+                };
+                spawn_queue_task(
+                    &st,
+                    &weak,
+                    &mut s,
+                    QueueTask::PauseToggle {
+                        pause,
+                        expected_job_id,
+                    },
+                );
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_queue_item_action(move |item_id, act| {
+                let mut s = st.borrow_mut();
+                if !is_live_helper_session(&s) {
+                    return;
+                }
+                let action = match act.as_str() {
+                    "retry" => QueueMutation::RetryItem,
+                    "skip" => QueueMutation::SkipItem,
+                    "remove" => QueueMutation::RemoveKeepPartial,
+                    "discard" => QueueMutation::DiscardItem,
+                    _ => return,
+                };
+                spawn_queue_task(
+                    &st,
+                    &weak,
+                    &mut s,
+                    QueueTask::ItemAction {
+                        item_id: item_id.to_string(),
+                        action,
+                    },
+                );
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
     }
 }
 
@@ -1500,14 +2175,18 @@ fn pick_default_selected(
         .unwrap_or_default()
 }
 
+fn find_release_exact<'a>(
+    catalogue: &'a [(ReleaseEntry, CompatibilityAssessment)],
+    id: &str,
+) -> Option<&'a (ReleaseEntry, CompatibilityAssessment)> {
+    catalogue.iter().find(|(r, _)| r.release_id == id)
+}
+
 fn find_release<'a>(
     catalogue: &'a [(ReleaseEntry, CompatibilityAssessment)],
     id: &str,
 ) -> Option<&'a (ReleaseEntry, CompatibilityAssessment)> {
-    catalogue
-        .iter()
-        .find(|(r, _)| r.release_id == id)
-        .or_else(|| catalogue.first())
+    find_release_exact(catalogue, id).or_else(|| catalogue.first())
 }
 
 fn job_from_release(
@@ -1643,15 +2322,63 @@ fn spawn_session_task(
     s: &mut ControllerState,
     task: SessionTask,
 ) {
-    if s.network_rx.is_some() {
-        s.toast = "Network operation already in progress.".to_string();
+    if s.power_unresolved && matches!(task, SessionTask::Power { .. }) {
+        s.toast = "A previous power request already submitted with unknown outcome. Verify USB and system status manually."
+            .to_string();
+        return;
+    }
+    if s.network_rx.is_some() || s.network_worker_active.load(Ordering::SeqCst) {
+        s.toast = "Network operation already in progress or cancelling.".to_string();
         return;
     }
     if s.transfer_rx.is_some() {
         s.toast = "Pause the active transfer first.".into();
         return;
     }
+    s.network_gen = s.network_gen.wrapping_add(1);
+    let gen_id = s.network_gen;
+    let started = s.clock.now();
+    s.network_started = Some(started);
+    s.network_is_power = matches!(task, SessionTask::Power { .. });
+    let deadline_dur = match &task {
+        SessionTask::Scan => Duration::from_secs(16),
+        SessionTask::ConnectWifi { .. } => Duration::from_secs(26),
+        SessionTask::Power {
+            target: Some(id), ..
+        } => {
+            // Preparation and confirmation each rehash the image. Allow two reads
+            // at 8 MiB/s plus the normal power budget, with a finite upper bound.
+            let bytes = s
+                .snapshot
+                .library
+                .iter()
+                .find(|r| r.image_id == *id)
+                .map_or(0, |r| r.size_bytes);
+            Duration::from_secs(35 + bytes.div_ceil(4 * 1024 * 1024).min(1765))
+        }
+        SessionTask::Power { .. } => Duration::from_secs(35),
+        SessionTask::Status | SessionTask::SetOffline => Duration::from_secs(10),
+    };
+    s.network_deadline = deadline_dur;
+    let deadline_at = started.saturating_add(deadline_dur);
+    let cancel = Arc::new(AtomicBool::new(false));
+    s.network_cancel = Some(Arc::clone(&cancel));
+    s.network_worker_active.store(true, Ordering::SeqCst);
+    let worker_active_flag = Arc::clone(&s.network_worker_active);
+    let submitted_flag = Arc::new(AtomicBool::new(false));
+    s.power_submitted = if s.network_is_power {
+        Some(Arc::clone(&submitted_flag))
+    } else {
+        None
+    };
+    if matches!(task, SessionTask::SetOffline) {
+        s.network = "Offline".to_string();
+        s.telemetry.online(false);
+    }
     s.operation = match &task {
+        SessionTask::Power {
+            target: Some(_), ..
+        } => "Verifying installer before restart",
         SessionTask::Power { reboot, .. } => {
             if *reboot {
                 "Restarting"
@@ -1665,31 +2392,113 @@ fn spawn_session_task(
         SessionTask::SetOffline => "Going offline",
     };
     s.toast = format!("{}…", s.operation);
-    let (tx, rx) = mpsc::channel::<SessionOutcome>();
+    let (tx, rx) = mpsc::channel::<(u64, SessionOutcome)>();
     s.network_rx = Some(rx);
     let backend = Arc::clone(&s.backend);
+    let clock = Arc::clone(&s.clock);
     std::thread::spawn(move || {
+        struct ActiveGuard(Arc<AtomicBool>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _active_guard = ActiveGuard(worker_active_flag);
         let outcome = match task {
-            SessionTask::Power { reboot, target } => SessionOutcome::Power(match target {
-                Some(id) => backend
-                    .prepare_boot_plan(&id, false)
-                    .and_then(|plan| backend.confirm_reboot(&plan.plan_id, false))
-                    .map(|_| ()),
-                None => backend.system_power(reboot, true),
-            }),
-            SessionTask::Status => SessionOutcome::Status(backend.link_status()),
-            SessionTask::Scan => SessionOutcome::Scan(backend.network_status()),
+            SessionTask::Power { reboot, target } => match target {
+                Some(id) => {
+                    let rem = deadline_at.saturating_sub(clock.now());
+                    if cancel.load(Ordering::SeqCst) || rem.is_zero() {
+                        SessionOutcome::Power {
+                            result: Err(VelruError::new(
+                                ErrorCode::NetworkTimeout,
+                                "Restart preparation expired before submitting reboot.",
+                            )),
+                            submitted: false,
+                            expired_before_submit: true,
+                        }
+                    } else {
+                        match backend.prepare_boot_plan_with_timeout(&id, false, rem) {
+                            Ok(plan) => {
+                                let rem_confirm = deadline_at.saturating_sub(clock.now());
+                                if cancel.load(Ordering::SeqCst) || rem_confirm.is_zero() {
+                                    SessionOutcome::Power {
+                                        result: Err(VelruError::new(
+                                            ErrorCode::NetworkTimeout,
+                                            "Restart preparation timed out before submitting reboot.",
+                                        )),
+                                        submitted: false,
+                                        expired_before_submit: true,
+                                    }
+                                } else {
+                                    submitted_flag.store(true, Ordering::SeqCst);
+                                    let res = backend
+                                        .confirm_reboot_with_timeout(
+                                            &plan.plan_id,
+                                            false,
+                                            rem_confirm,
+                                            &cancel,
+                                        )
+                                        .map(|_| ());
+                                    SessionOutcome::Power {
+                                        result: res,
+                                        submitted: true,
+                                        expired_before_submit: false,
+                                    }
+                                }
+                            }
+                            Err(e) => SessionOutcome::Power {
+                                result: Err(e),
+                                submitted: false,
+                                expired_before_submit: false,
+                            },
+                        }
+                    }
+                }
+                None => {
+                    let rem = deadline_at.saturating_sub(clock.now());
+                    if cancel.load(Ordering::SeqCst) || rem.is_zero() {
+                        SessionOutcome::Power {
+                            result: Err(VelruError::new(
+                                ErrorCode::NetworkTimeout,
+                                "Power request cancelled before submission.",
+                            )),
+                            submitted: false,
+                            expired_before_submit: true,
+                        }
+                    } else {
+                        submitted_flag.store(true, Ordering::SeqCst);
+                        SessionOutcome::Power {
+                            result: backend.system_power_with_timeout(reboot, true, rem, &cancel),
+                            submitted: true,
+                            expired_before_submit: false,
+                        }
+                    }
+                }
+            },
+            SessionTask::Status => SessionOutcome::Status(backend.link_status_cancellable(&cancel)),
+            SessionTask::Scan => SessionOutcome::Scan(backend.network_status_cancellable(&cancel)),
             SessionTask::ConnectWifi { ssid, passphrase } => {
-                let res = backend
-                    .connect_wifi(&ssid, passphrase)
-                    .and_then(|_| backend.link_status());
-                SessionOutcome::ConnectWifi { ssid, result: res }
+                let conn_res = backend.connect_wifi_cancellable(&ssid, passphrase, &cancel);
+                if cancel.load(Ordering::SeqCst) || clock.now() >= deadline_at {
+                    let _ = backend.disconnect_wifi_or_offline();
+                    SessionOutcome::ConnectWifi {
+                        ssid,
+                        result: Err(VelruError::new(
+                            ErrorCode::CommitInterrupted,
+                            "Wi-Fi connect cancelled before completion.",
+                        )),
+                    }
+                } else {
+                    let res = conn_res.and_then(|_| backend.link_status_cancellable(&cancel));
+                    SessionOutcome::ConnectWifi { ssid, result: res }
+                }
             }
             SessionTask::SetOffline => {
                 SessionOutcome::SetOffline(backend.disconnect_wifi_or_offline())
             }
         };
-        let _ = tx.send(outcome);
+        let _ = tx.send((gen_id, outcome));
     });
 
     let st_poll = Rc::clone(st);
@@ -1711,20 +2520,83 @@ fn poll_live_network(s: &mut ControllerState) -> bool {
     let Some(rx) = s.network_rx.as_ref() else {
         return false;
     };
-    let outcome = match rx.try_recv() {
-        Ok(outcome) => outcome,
-        Err(mpsc::TryRecvError::Empty) => return false,
+    let (gen_id, outcome) = match rx.try_recv() {
+        Ok(item) => item,
+        Err(mpsc::TryRecvError::Empty) => {
+            if s.network_started
+                .is_some_and(|started| s.clock.now().saturating_sub(started) >= s.network_deadline)
+            {
+                let was_power = s.network_is_power;
+                let was_submitted = s
+                    .power_submitted
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::SeqCst));
+                if let Some(flag) = s.network_cancel.take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                s.power_submitted = None;
+                s.network_gen = s.network_gen.wrapping_add(1);
+                s.network_rx = None;
+                s.network_started = None;
+                s.network_is_power = false;
+                s.operation = "";
+                s.telemetry.record(Activity::Error {
+                    stage: if was_power { "power" } else { "network" },
+                    code: ErrorCode::NetworkTimeout,
+                    release: None,
+                    elapsed: None,
+                });
+                s.toast = if was_power && was_submitted {
+                    s.power_unresolved = true;
+                    "Power request was already submitted with unknown outcome (lost helper acknowledgement). Verify USB and system status manually before retrying."
+                        .to_string()
+                } else if was_power {
+                    "Restart preparation timed out before submitting reboot. No reboot was triggered; verify USB and retry safely."
+                        .to_string()
+                } else {
+                    "Network operation timed out. Retry or continue offline.".to_string()
+                };
+                return true;
+            }
+            return false;
+        }
         Err(mpsc::TryRecvError::Disconnected) => {
+            let was_power = s.network_is_power;
+            let was_submitted = s
+                .power_submitted
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst));
             s.operation = "";
             s.network_rx = None;
-            s.toast = "Network worker disconnected unexpectedly.".to_string();
+            s.network_started = None;
+            s.network_is_power = false;
+            s.network_cancel = None;
+            s.power_submitted = None;
+            if was_power && was_submitted {
+                s.power_unresolved = true;
+                s.toast = "Power helper worker disconnected after submitting request; outcome is unknown. Duplicate requests are blocked."
+                    .to_string();
+            } else {
+                s.toast = "Network worker disconnected unexpectedly.".to_string();
+            }
             return true;
         }
     };
+    if gen_id != s.network_gen {
+        return false;
+    }
     s.network_rx = None;
+    s.network_started = None;
+    s.network_is_power = false;
+    s.network_cancel = None;
+    s.power_submitted = None;
     s.operation = "";
     match outcome {
-        SessionOutcome::Power(result) => {
+        SessionOutcome::Power {
+            result,
+            submitted,
+            expired_before_submit,
+        } => {
             s.toast = match result {
                 Ok(()) => "Power request accepted. Leave the USB connected.".into(),
                 Err(e) => {
@@ -1734,10 +2606,29 @@ fn poll_live_network(s: &mut ControllerState) -> bool {
                         release: None,
                         elapsed: None,
                     });
-                    format!(
-                        "Power request failed: {}. Check system status before retrying.",
-                        e.message
-                    )
+                    if submitted
+                        && matches!(
+                            e.code,
+                            ErrorCode::NetworkTimeout
+                                | ErrorCode::Io
+                                | ErrorCode::CommandFailed
+                                | ErrorCode::CommitInterrupted
+                        )
+                    {
+                        s.power_unresolved = true;
+                        format!(
+                            "Power request already submitted with unknown outcome ({}). Verify USB and system status before retrying.",
+                            e.message
+                        )
+                    } else if expired_before_submit {
+                        "Restart preparation timed out before submitting reboot. No reboot was triggered; retry safely."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Power request failed: {}. Check system status before retrying.",
+                            e.message
+                        )
+                    }
                 }
             };
         }
@@ -1799,6 +2690,73 @@ fn start_live_selected_download(
     weak: &Weak<AppWindow>,
     s: &mut ControllerState,
 ) {
+    let Some(pair) = find_release_exact(&s.snapshot.catalogue, &s.selected_id).cloned() else {
+        s.toast = "Select a release from the catalogue first.".to_string();
+        return;
+    };
+    let resumable = find_resumable_job_for_release(&s.snapshot.jobs, &pair.0.release_id).cloned();
+    start_live_embedded_job(st, weak, s, resumable);
+}
+
+fn retry_active_live_job(
+    st: &Rc<RefCell<ControllerState>>,
+    weak: &Weak<AppWindow>,
+    s: &mut ControllerState,
+) {
+    if let Some(active_id) = s.active_job_id.clone() {
+        if let Some(saved) = s
+            .snapshot
+            .jobs
+            .iter()
+            .find(|j| j.job_id == active_id)
+            .cloned()
+        {
+            if saved.job_id.starts_with("custom-") {
+                start_live_resume_custom_job(st, weak, s, saved);
+            } else {
+                s.selected_id = saved.release_id.clone();
+                start_live_embedded_job(st, weak, s, Some(saved));
+            }
+            return;
+        }
+        if let Ok(snap) = s.backend.snapshot() {
+            s.snapshot = snap;
+        }
+        if let Some(saved) = s
+            .snapshot
+            .jobs
+            .iter()
+            .find(|j| j.job_id == active_id)
+            .cloned()
+        {
+            if saved.job_id.starts_with("custom-") {
+                start_live_resume_custom_job(st, weak, s, saved);
+            } else {
+                s.selected_id = saved.release_id.clone();
+                start_live_embedded_job(st, weak, s, Some(saved));
+            }
+            return;
+        }
+        s.toast = "Active checkpoint no longer exists on USB; refreshed library.".to_string();
+        return;
+    }
+    if s.job
+        .as_ref()
+        .is_some_and(|j| j.id == "custom-url" && !j.is_demo)
+        && !s.import_url.trim().is_empty()
+    {
+        start_live_custom_import(st, weak, s);
+    } else {
+        start_live_selected_download(st, weak, s);
+    }
+}
+
+fn start_live_embedded_job(
+    st: &Rc<RefCell<ControllerState>>,
+    weak: &Weak<AppWindow>,
+    s: &mut ControllerState,
+    resumable: Option<JobRecord>,
+) {
     if s.mode == "Smart"
         && matches!(
             s.snapshot.catalogue_freshness,
@@ -1808,17 +2766,20 @@ fn start_live_selected_download(
         s.toast = "Smart downloads require fresh signed catalogue metadata.".to_string();
         return;
     }
-    let Some(pair) = find_release(&s.snapshot.catalogue, &s.selected_id).cloned() else {
-        s.toast = "Select a release from the catalogue first.".to_string();
+    let target_release_id = resumable
+        .as_ref()
+        .map(|j| j.release_id.as_str())
+        .unwrap_or(s.selected_id.as_str());
+    let Some(pair) = find_release_exact(&s.snapshot.catalogue, target_release_id).cloned() else {
+        s.toast = "Selected release is not in the active signed catalogue.".to_string();
         return;
     };
-    let resumable = find_resumable_job_for_release(&s.snapshot.jobs, &pair.0.release_id).cloned();
     let initial_percent = resumable
         .as_ref()
         .and_then(|j| {
             j.expected_size
                 .filter(|&sz| sz > 0 && j.durable_offset <= sz)
-                .map(|sz| ((u128::from(j.durable_offset) * 100) / u128::from(sz)) as i32)
+                .map(|sz| ((u128::from(j.durable_offset) * 100) / u128::from(sz)).min(99) as i32)
         })
         .unwrap_or(0);
     let mut job = job_from_release(
@@ -1833,8 +2794,19 @@ fn start_live_selected_download(
         job.sha256_note = "Streaming & verifying via velrud helper...".to_string();
     }
     let resume_job_id = resumable.as_ref().map(|j| j.job_id.clone());
+    let init_offset = resumable.as_ref().map_or(0, |j| j.durable_offset);
     s.active_job_id = resume_job_id.clone();
     s.transfer_expected_bytes = pair.0.image.size_bytes;
+    s.transfer_metrics = TransferMetricsTracker {
+        job_id: resume_job_id.clone(),
+        requested_offset: init_offset,
+        live_bytes: init_offset,
+        durable_bytes: init_offset,
+        expected_total: pair.0.image.size_bytes,
+        stage: TransferStage::Connecting,
+        restart_reason: resumable.as_ref().and_then(|j| j.restart_reason.clone()),
+        ..TransferMetricsTracker::default()
+    };
     let label = pair.0.display_name.clone();
     spawn_live_transfer(
         st,
@@ -1847,6 +2819,37 @@ fn start_live_selected_download(
             release_id: pair.0.release_id,
             resume_job_id,
         },
+    );
+}
+
+fn start_live_resume_custom_job(
+    st: &Rc<RefCell<ControllerState>>,
+    weak: &Weak<AppWindow>,
+    s: &mut ControllerState,
+    saved: JobRecord,
+) {
+    let job_id = saved.job_id.clone();
+    let job = custom_import_job(saved.expected_sha256.is_some(), 0, false);
+    s.active_job_id = Some(job_id.clone());
+    s.transfer_expected_bytes = saved.expected_size;
+    s.transfer_metrics = TransferMetricsTracker {
+        job_id: Some(job_id.clone()),
+        requested_offset: saved.durable_offset,
+        live_bytes: saved.durable_offset,
+        durable_bytes: saved.durable_offset,
+        expected_total: saved.expected_size,
+        stage: TransferStage::Connecting,
+        restart_reason: saved.restart_reason.clone(),
+        ..TransferMetricsTracker::default()
+    };
+    spawn_live_transfer(
+        st,
+        weak,
+        s,
+        job,
+        "Custom ISO".to_string(),
+        true,
+        LiveTransferTask::ResumeJob { job_id },
     );
 }
 
@@ -1865,6 +2868,10 @@ fn start_live_custom_import(
     let job = custom_import_job(expected_sha256.is_some(), 0, false);
     s.active_job_id = None;
     s.transfer_expected_bytes = None;
+    s.transfer_metrics = TransferMetricsTracker {
+        stage: TransferStage::Connecting,
+        ..TransferMetricsTracker::default()
+    };
     spawn_live_transfer(
         st,
         weak,
@@ -1914,6 +2921,71 @@ fn start_live_local_import(
     );
 }
 
+fn maybe_start_next_queued(
+    st: &Rc<RefCell<ControllerState>>,
+    weak: &Weak<AppWindow>,
+    s: &mut ControllerState,
+) {
+    if !is_live_helper_session(s)
+        || s.transfer_rx.is_some()
+        || s.network_rx.is_some()
+        || s.network == "Offline"
+        || s.snapshot.queue.paused
+    {
+        return;
+    }
+    if s.mode == "Smart"
+        && matches!(
+            s.snapshot.catalogue_freshness,
+            CatalogueFreshness::Expired { .. }
+        )
+    {
+        return;
+    }
+    let Some(idx) = s.snapshot.queue.next_runnable_index() else {
+        return;
+    };
+    let item = s.snapshot.queue.items[idx].clone();
+    let Some(pair) = find_release_exact(&s.snapshot.catalogue, &item.release_id).cloned() else {
+        return;
+    };
+    let init_offset = item.durable_offset;
+    let init_pct = item
+        .expected_size
+        .filter(|&sz| sz > 0 && init_offset <= sz)
+        .map(|sz| ((u128::from(init_offset) * 100) / u128::from(sz)).min(99) as i32)
+        .unwrap_or(0);
+    let mut job = job_from_release(Some(&pair), init_pct, DemoJobState::Downloading, false);
+    job.sha256_note = format!(
+        "Queued transfer ({}/{}) via velrud...",
+        idx + 1,
+        s.snapshot.queue.items.len()
+    );
+    s.active_job_id = item.job_id.clone();
+    s.transfer_expected_bytes = pair.0.image.size_bytes;
+    s.transfer_metrics = TransferMetricsTracker {
+        job_id: item.job_id.clone(),
+        requested_offset: init_offset,
+        live_bytes: init_offset,
+        durable_bytes: init_offset,
+        expected_total: pair.0.image.size_bytes,
+        stage: TransferStage::Connecting,
+        ..TransferMetricsTracker::default()
+    };
+    spawn_live_transfer(
+        st,
+        weak,
+        s,
+        job,
+        format!("{} (queued)", pair.0.display_name),
+        true,
+        LiveTransferTask::QueuedNext {
+            release_id: item.release_id,
+            resume_job_id: item.job_id,
+        },
+    );
+}
+
 fn spawn_live_transfer(
     st: &Rc<RefCell<ControllerState>>,
     weak: &Weak<AppWindow>,
@@ -1946,7 +3018,10 @@ fn spawn_live_transfer(
 
     let (tx, rx) = mpsc::channel::<LiveTransferOutcome>();
     s.transfer_rx = Some(rx);
-    s.transfer_started = Some(Instant::now());
+    s.progress_poll_rx = None;
+    s.transfer_from_queue = matches!(task, LiveTransferTask::QueuedNext { .. });
+    s.transfer_preexisting_jobs = s.snapshot.jobs.iter().map(|j| j.job_id.clone()).collect();
+    s.transfer_started = Some(s.clock.now());
     s.progress_poll_ticks = 0;
     s.job = Some(job);
     s.selected_verify_id = None;
@@ -1956,14 +3031,33 @@ fn spawn_live_transfer(
     let backend = Arc::clone(&s.backend);
     std::thread::spawn(move || {
         let catalogue_release = match &task {
-            LiveTransferTask::Embedded { release_id, .. } => Some(release_id.clone()),
+            LiveTransferTask::Embedded { release_id, .. }
+            | LiveTransferTask::QueuedNext { release_id, .. } => Some(release_id.clone()),
             _ => None,
         };
+        let target_job_id = match &task {
+            LiveTransferTask::Embedded { resume_job_id, .. }
+            | LiveTransferTask::QueuedNext { resume_job_id, .. } => resume_job_id.clone(),
+            LiveTransferTask::ResumeJob { job_id } => Some(job_id.clone()),
+            _ => None,
+        };
+        let from_queue = matches!(task, LiveTransferTask::QueuedNext { .. });
         let result = match task {
             LiveTransferTask::Embedded {
                 release_id,
                 resume_job_id,
             } => backend.transfer_embedded_release(&release_id, resume_job_id.as_deref()),
+            LiveTransferTask::QueuedNext { .. } => {
+                backend.queue_run_next().and_then(|(_, step)| {
+                    step.ok_or_else(|| {
+                        VelruError::new(
+                            ErrorCode::CommitInterrupted,
+                            "Queue paused or empty before transfer started",
+                        )
+                    })
+                })
+            }
+            LiveTransferTask::ResumeJob { job_id } => backend.resume_job(&job_id),
             LiveTransferTask::CustomUrl {
                 url,
                 expected_sha256,
@@ -1979,6 +3073,8 @@ fn spawn_live_transfer(
         };
         let _ = tx.send(LiveTransferOutcome {
             catalogue_release,
+            target_job_id,
+            from_queue,
             label,
             result,
         });
@@ -1989,11 +3085,14 @@ fn spawn_live_transfer(
     s.poll_timer
         .start(TimerMode::Repeated, Duration::from_millis(100), move || {
             let mut st_mut = st_poll.borrow_mut();
-            let done = poll_live_transfer(&mut st_mut);
+            let (done, advance_queue) = poll_live_transfer(&mut st_mut);
             if done {
                 st_mut.poll_timer.stop();
             }
-            if done || st_mut.progress_poll_ticks == 0 {
+            if advance_queue {
+                maybe_start_next_queued(&st_poll, &weak_poll, &mut st_mut);
+            }
+            if done || advance_queue || st_mut.progress_poll_ticks == 0 {
                 if let Some(ui) = weak_poll.upgrade() {
                     sync_window(&ui, &st_mut);
                 }
@@ -2001,43 +3100,260 @@ fn spawn_live_transfer(
         });
 }
 
-fn poll_live_transfer(s: &mut ControllerState) -> bool {
+fn spawn_queue_task(
+    st: &Rc<RefCell<ControllerState>>,
+    weak: &Weak<AppWindow>,
+    s: &mut ControllerState,
+    task: QueueTask,
+) {
+    if s.queue_op_rx.is_some() {
+        s.toast = "Queue update already in progress.".to_string();
+        return;
+    }
+    s.queue_op_gen = s.queue_op_gen.wrapping_add(1);
+    let gen_id = s.queue_op_gen;
+    let deadline = QUEUE_IPC_TIMEOUT;
+    s.queue_op_started = Some(s.clock.now());
+    s.queue_op_deadline = deadline;
+    let is_queued_transfer = s.transfer_rx.is_some() && s.transfer_from_queue;
+    let (tx, rx) = mpsc::channel::<(u64, QueueOutcome)>();
+    s.queue_op_rx = Some(rx);
+    let backend = Arc::clone(&s.backend);
+    std::thread::spawn(move || {
+        let outcome = match task {
+            QueueTask::Add(release_id) => {
+                QueueOutcome::Add(backend.queue_enqueue_with_timeout(&release_id, deadline))
+            }
+            QueueTask::Reorder { item_id, move_up } => QueueOutcome::Reorder(
+                backend.queue_reorder_with_timeout(&item_id, move_up, deadline),
+            ),
+            QueueTask::PauseToggle {
+                pause,
+                expected_job_id,
+            } => {
+                let res = if pause {
+                    backend.queue_pause_control(expected_job_id.as_deref(), deadline)
+                } else {
+                    backend.queue_mutate_with_timeout(None, QueueMutation::ResumeQueue, deadline)
+                };
+                QueueOutcome::PauseToggle {
+                    pause,
+                    expected_queue_transfer: pause && is_queued_transfer,
+                    res,
+                }
+            }
+            QueueTask::ItemAction { item_id, action } => {
+                let res = backend.queue_mutate_with_timeout(Some(&item_id), action, deadline);
+                let refreshed_snap = if res.is_ok()
+                    && matches!(
+                        action,
+                        QueueMutation::DiscardItem | QueueMutation::RemoveKeepPartial
+                    ) {
+                    backend.snapshot().ok()
+                } else {
+                    None
+                };
+                QueueOutcome::ItemAction {
+                    action,
+                    res,
+                    refreshed_snap,
+                }
+            }
+        };
+        let _ = tx.send((gen_id, outcome));
+    });
+
+    let st_poll = Rc::clone(st);
+    let weak_poll = weak.clone();
+    s.queue_timer
+        .start(TimerMode::Repeated, Duration::from_millis(40), move || {
+            let mut st_mut = st_poll.borrow_mut();
+            let (done, start_next) = poll_live_queue(&mut st_mut);
+            if done {
+                st_mut.queue_timer.stop();
+            }
+            if start_next {
+                maybe_start_next_queued(&st_poll, &weak_poll, &mut st_mut);
+            }
+            if done || start_next {
+                if let Some(ui) = weak_poll.upgrade() {
+                    sync_window(&ui, &st_mut);
+                }
+            }
+        });
+}
+
+fn poll_live_queue(s: &mut ControllerState) -> (bool, bool) {
+    let Some(rx) = s.queue_op_rx.as_ref() else {
+        return (false, false);
+    };
+    let (gen_id, outcome) = match rx.try_recv() {
+        Ok(item) => item,
+        Err(mpsc::TryRecvError::Empty) => {
+            if s.queue_op_started
+                .is_some_and(|started| s.clock.now().saturating_sub(started) >= s.queue_op_deadline)
+            {
+                s.queue_op_gen = s.queue_op_gen.wrapping_add(1);
+                s.queue_op_rx = None;
+                s.queue_op_started = None;
+                s.toast = "Queue operation failed: timed out waiting for helper.".to_string();
+                return (true, false);
+            }
+            return (false, false);
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            s.queue_op_rx = None;
+            s.queue_op_started = None;
+            s.toast = "Queue worker failed: helper channel disconnected.".to_string();
+            return (true, false);
+        }
+    };
+    if gen_id != s.queue_op_gen {
+        return (false, false);
+    }
+    s.queue_op_rx = None;
+    s.queue_op_started = None;
+    let mut start_next = false;
+    match outcome {
+        QueueOutcome::Add(res) => match res {
+            Ok(queue) => {
+                s.snapshot.queue = queue;
+                s.page = "library".to_string();
+                s.toast = "Added ISO to persistent USB download queue.".to_string();
+                start_next = true;
+            }
+            Err(err) => s.toast = format!("Queue add failed: {}", err.message),
+        },
+        QueueOutcome::Reorder(res) => match res {
+            Ok(queue) => {
+                s.snapshot.queue = queue;
+                s.toast.clear();
+            }
+            Err(err) => s.toast = format!("Reorder failed: {}", err.message),
+        },
+        QueueOutcome::PauseToggle {
+            pause,
+            expected_queue_transfer,
+            res,
+        } => match res {
+            Ok(queue) => {
+                s.snapshot.queue = queue;
+                if pause {
+                    s.toast = if expected_queue_transfer {
+                        "Queue paused; stopping active queued download at checkpoint…".to_string()
+                    } else {
+                        "Queue paused cleanly; advancement stopped.".to_string()
+                    };
+                } else {
+                    s.toast = "Resuming download queue.".to_string();
+                    start_next = true;
+                }
+            }
+            Err(err) => s.toast = format!("Queue pause/toggle failed: {}", err.message),
+        },
+        QueueOutcome::ItemAction {
+            action,
+            res,
+            refreshed_snap,
+        } => match res {
+            Ok(queue) => {
+                if let Some(snap) = refreshed_snap {
+                    s.snapshot = snap;
+                } else {
+                    s.snapshot.queue = queue;
+                }
+                if matches!(action, QueueMutation::RetryItem | QueueMutation::SkipItem) {
+                    start_next = true;
+                }
+            }
+            Err(err) => s.toast = format!("Queue update failed: {}", err.message),
+        },
+    }
+    (true, start_next)
+}
+
+fn poll_live_transfer(s: &mut ControllerState) -> (bool, bool) {
     let Some(rx) = s.transfer_rx.as_ref() else {
-        return false;
+        return (false, false);
     };
     let outcome = match rx.try_recv() {
         Ok(outcome) => outcome,
         Err(mpsc::TryRecvError::Empty) => {
-            s.progress_poll_ticks = s.progress_poll_ticks.wrapping_add(1) % 4;
-            if s.progress_poll_ticks == 0 {
-                if let Ok(written) = s.backend.transfer_progress() {
-                    if let (Some(job), Some(total)) =
-                        (s.job.as_mut(), s.transfer_expected_bytes.filter(|&t| t > 0))
-                    {
-                        job.percent =
-                            ((u128::from(written) * 100) / u128::from(total)).min(99) as i32;
+            if let Some(prx) = s.progress_poll_rx.as_ref() {
+                match prx.try_recv() {
+                    Ok(Ok(mut snap)) => {
+                        s.progress_poll_rx = None;
+                        if snap.stage == TransferStage::Idle && snap.job_id.is_none() {
+                            return (false, false);
+                        }
+                        if let Some(ref active_id) = s.active_job_id {
+                            if snap.job_id.as_deref() != Some(active_id.as_str()) {
+                                // Ignore delayed/stale snapshots belonging to a different job (#30).
+                                return (false, false);
+                            }
+                        } else if let Some(ref jid) = snap.job_id {
+                            if s.transfer_preexisting_jobs.contains(jid) {
+                                return (false, false);
+                            }
+                            s.active_job_id = Some(jid.clone());
+                        }
+                        if snap.expected_total.is_none() {
+                            snap.expected_total = s.transfer_expected_bytes;
+                        }
+                        let elapsed = s
+                            .transfer_started
+                            .map(|t| s.clock.now().saturating_sub(t))
+                            .unwrap_or_default();
+                        s.transfer_metrics.on_snapshot(&snap, elapsed);
+                        if let Some(job) = s.job.as_mut() {
+                            job.percent = s.transfer_metrics.percent();
+                            if snap.stage == TransferStage::Verifying
+                                || snap.stage == TransferStage::Publishing
+                            {
+                                job.state = DemoJobState::Verify;
+                            }
+                        }
                     }
+                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                        s.progress_poll_rx = None;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
-            return false;
+            s.progress_poll_ticks = s.progress_poll_ticks.wrapping_add(1) % 4;
+            if s.progress_poll_ticks == 0 && s.progress_poll_rx.is_none() {
+                let (ptx, prx) = mpsc::channel();
+                s.progress_poll_rx = Some(prx);
+                let backend = Arc::clone(&s.backend);
+                std::thread::spawn(move || {
+                    let _ = ptx.send(backend.transfer_progress_snapshot());
+                });
+            }
+            return (false, false);
         }
         Err(mpsc::TryRecvError::Disconnected) => {
             s.transfer_rx = None;
+            s.progress_poll_rx = None;
+            s.transfer_from_queue = false;
             s.transfer_expected_bytes = None;
+            s.transfer_metrics.stage = TransferStage::Failed;
             if let Some(job) = s.job.as_mut() {
                 job.state = DemoJobState::Failed;
             }
             s.toast = "Helper transfer worker disconnected unexpectedly.".to_string();
-            return true;
+            return (true, false);
         }
     };
     s.transfer_rx = None;
+    s.progress_poll_rx = None;
+    s.transfer_from_queue = false;
     let elapsed_ms = s
         .transfer_started
         .take()
-        .map(|t| t.elapsed().as_millis() as u64)
+        .map(|t| s.clock.now().saturating_sub(t).as_millis() as u64)
         .unwrap_or(0);
     let total_expected = s.transfer_expected_bytes.take();
+    let mut advance_queue = false;
     match outcome.result {
         Ok((job_rec, receipt)) => {
             if let Some((release, _)) = s.snapshot.catalogue.iter().find(|(r, _)| {
@@ -2086,48 +3402,106 @@ fn poll_live_transfer(s: &mut ControllerState) -> bool {
                 s.snapshot.library.push(receipt.clone());
             }
             s.active_job_id = None;
+            s.transfer_metrics = TransferMetricsTracker::default();
             let trust_label = trust_tier_label(receipt.trust_tier);
             s.selected_verify_id = Some(receipt.image_id);
             s.job = None;
-            s.page = "verification".to_string();
+            advance_queue = outcome.from_queue
+                && !s.snapshot.queue.paused
+                && s.network != "Offline"
+                && s.snapshot.queue.next_runnable_index().is_some();
+            if !advance_queue {
+                s.page = "verification".to_string();
+            } else {
+                s.page = "library".to_string();
+            }
             s.toast = format!("{} saved to USB library. {trust_label}.", outcome.label);
         }
         Err(err) => {
             s.telemetry.record(Activity::Error {
                 stage: "transfer",
                 code: err.code,
-                release: outcome.catalogue_release,
+                release: outcome.catalogue_release.clone(),
                 elapsed: Some(elapsed_ms),
             });
+            let preferred_id = s.active_job_id.clone().or(outcome.target_job_id);
+            let mut missing_preferred: Option<String> = None;
             if let Ok(snap) = s.backend.snapshot() {
-                if let Some(saved) = find_resumable_job_for_release(&snap.jobs, &s.selected_id) {
+                let matched = if let Some(ref id) = preferred_id {
+                    snap.jobs.iter().find(|j| j.job_id == *id)
+                } else {
+                    outcome.catalogue_release.as_deref().and_then(|rel| {
+                        snap.jobs
+                            .iter()
+                            .filter(|j| {
+                                j.release_id == rel
+                                    && !s.transfer_preexisting_jobs.contains(&j.job_id)
+                                    && matches!(
+                                        j.state,
+                                        JobState::Paused
+                                            | JobState::Failed
+                                            | JobState::Downloading
+                                            | JobState::Preflight
+                                    )
+                            })
+                            .max_by_key(|j| (j.durable_offset, j.updated_at_unix))
+                    })
+                };
+                if let Some(saved) = matched {
                     s.active_job_id = Some(saved.job_id.clone());
-                    if let (Some(job), Some(exp)) =
-                        (s.job.as_mut(), total_expected.filter(|&t| t > 0))
-                    {
+                    s.transfer_metrics.job_id = Some(saved.job_id.clone());
+                    s.transfer_metrics.live_bytes = saved.durable_offset;
+                    s.transfer_metrics.durable_bytes = saved.durable_offset;
+                    s.transfer_metrics.expected_total = saved.expected_size.or(total_expected);
+                    s.transfer_metrics.restart_reason = saved.restart_reason.clone();
+                    if let (Some(job), Some(exp)) = (
+                        s.job.as_mut(),
+                        saved.expected_size.or(total_expected).filter(|&t| t > 0),
+                    ) {
                         job.percent = ((u128::from(saved.durable_offset) * 100) / u128::from(exp))
                             .min(99) as i32;
                     }
+                } else if let Some(missing) = preferred_id {
+                    s.active_job_id = Some(missing.clone());
+                    s.transfer_metrics = TransferMetricsTracker::default();
+                    s.transfer_metrics.restart_reason = Some(format!(
+                        "Checkpoint '{missing}' no longer exists on USB; select a saved job or discard."
+                    ));
+                    missing_preferred = Some(missing);
                 }
                 s.snapshot = snap;
             }
-            let paused = err.code == ErrorCode::CommitInterrupted;
+            let paused = err.code == ErrorCode::CommitInterrupted && missing_preferred.is_none();
+            s.transfer_metrics.stage = if paused {
+                TransferStage::Paused
+            } else {
+                TransferStage::Failed
+            };
             if let Some(job) = s.job.as_mut() {
                 job.state = if paused {
                     DemoJobState::Paused
                 } else {
                     DemoJobState::Failed
                 };
-                job.sha256_note = err.message.clone();
+                job.sha256_note = if let Some(ref missing) = missing_preferred {
+                    format!("Checkpoint '{missing}' is stale or missing; re-select a saved row or discard.")
+                } else {
+                    err.message.clone()
+                };
             }
-            s.toast = if paused {
+            s.toast = if let Some(missing) = missing_preferred {
+                format!(
+                    "Checkpoint '{missing}' no longer exists on USB; reselection required ({}).",
+                    err.message
+                )
+            } else if paused {
                 "Transfer paused cleanly at durable USB checkpoint.".to_string()
             } else {
                 format!("Transfer failed: {}", err.message)
             };
         }
     }
-    true
+    (true, advance_queue)
 }
 
 fn start_selected_download(s: &mut ControllerState) {
@@ -2531,20 +3905,24 @@ fn spawn_unprivileged_terminal(language: &str) -> String {
 
 // A persisted checkpoint says how much survived a restart. It is not
 // evidence of an active connection or a successful verification.
-fn saved_jobs(snapshot: &SystemSnapshot) -> Vec<SavedJobItem> {
+fn saved_jobs(snapshot: &SystemSnapshot, hide_active_id: Option<&str>) -> Vec<SavedJobItem> {
     if !snapshot.helper_connected || snapshot.doctor.status.verified_usb.is_none() {
         return Vec::new();
     }
     let mut jobs = snapshot
         .jobs
         .iter()
-        .filter(|j| j.state != JobState::Ready && j.schema_version == 1)
+        .filter(|j| {
+            j.state != JobState::Ready
+                && j.schema_version == 1
+                && hide_active_id != Some(j.job_id.as_str())
+        })
         .collect::<Vec<_>>();
     jobs.sort_by_key(|j| std::cmp::Reverse(j.updated_at_unix));
     jobs.into_iter()
         .take(8)
         .map(|j| {
-            let release = find_release(&snapshot.catalogue, &j.release_id);
+            let release = find_release_exact(&snapshot.catalogue, &j.release_id);
             let label = release.map_or("Custom image", |(r, _)| r.display_name.as_str());
             let has_error =
                 j.error_code.is_some() || matches!(j.state, JobState::Failed | JobState::Rejected);
@@ -2560,10 +3938,12 @@ fn saved_jobs(snapshot: &SystemSnapshot) -> Vec<SavedJobItem> {
                 matches!(j.expected_size, Some(size) if size == 0 || j.durable_offset > size);
             let amount = match j.expected_size {
                 Some(size) if size > 0 && j.durable_offset <= size => format!(
-                    "{}% saved",
-                    u128::from(j.durable_offset) * 100 / u128::from(size)
+                    "{}% saved ({} / {})",
+                    u128::from(j.durable_offset) * 100 / u128::from(size),
+                    format_bytes_binary(j.durable_offset),
+                    format_bytes_binary(size),
                 ),
-                None => format!("{} bytes saved", j.durable_offset),
+                None => format!("{} saved", format_bytes_binary(j.durable_offset)),
                 _ => "invalid checkpoint".into(),
             };
             let tone = if has_error || invalid_offset {
@@ -2571,18 +3951,33 @@ fn saved_jobs(snapshot: &SystemSnapshot) -> Vec<SavedJobItem> {
             } else {
                 "warn"
             };
-            let detail = if let Some(code) = j.error_code {
-                format!("{}: {}", code.label(), code.user_summary())
+            let mut detail_parts = Vec::new();
+            if let Some(code) = j.error_code {
+                detail_parts.push(format!("{}: {}", code.label(), code.user_summary()));
             } else if matches!(j.state, JobState::Publishing | JobState::Recovering) {
-                "Interrupted while publishing ISO to Ventoy; retry or discard to free space."
-                    .to_string()
+                detail_parts.push(
+                    "Interrupted while publishing ISO to Ventoy; retry or discard to free space."
+                        .to_string(),
+                );
             } else if invalid_offset {
-                "Checkpoint metadata is inconsistent; discard to clean staging storage.".to_string()
-            } else {
-                String::new()
-            };
+                detail_parts.push(
+                    "Checkpoint metadata is inconsistent; discard to clean staging storage."
+                        .to_string(),
+                );
+            }
+            if j.durable_offset > 0 && !j.has_strong_validator && j.strong_etag.is_none() {
+                detail_parts.push(
+                    "No strong validator recorded; Retry will restart safely from 0.".to_string(),
+                );
+            }
+            if let Some(reason) = &j.restart_reason {
+                detail_parts.push(reason.clone());
+            }
+            let detail = detail_parts.join(" · ");
             let is_custom = j.release_id == "custom" || release.is_none();
-            let can_retry = !is_custom && !invalid_offset && !matches!(j.state, JobState::Rejected);
+            let can_retry = (!is_custom || j.job_id.starts_with("custom-"))
+                && !invalid_offset
+                && !matches!(j.state, JobState::Rejected);
             SavedJobItem {
                 job_id: j.job_id.clone().into(),
                 release_id: j.release_id.clone().into(),
@@ -2601,7 +3996,81 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
     let data = ui.global::<AppData>();
 
     data.set_live_helper(s.snapshot.helper_connected);
-    data.set_saved_jobs(ModelRc::new(VecModel::from(saved_jobs(&s.snapshot))));
+    let hide_active = if s.transfer_rx.is_some() {
+        s.active_job_id.as_deref()
+    } else {
+        None
+    };
+    data.set_saved_jobs(ModelRc::new(VecModel::from(saved_jobs(
+        &s.snapshot,
+        hide_active,
+    ))));
+    let q_total = s.snapshot.queue.items.len();
+    let q_items: Vec<QueueCardItem> = s
+        .snapshot
+        .queue
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            let (st_label, tone) = match it.status {
+                QueueItemStatus::Pending => ("Queued", "info"),
+                QueueItemStatus::Active => ("Downloading", "info"),
+                QueueItemStatus::Paused => ("Paused", "warn"),
+                QueueItemStatus::Failed => ("Failed", "bad"),
+                QueueItemStatus::Completed => ("Completed", "good"),
+                QueueItemStatus::Skipped => ("Skipped", "warn"),
+            };
+            let rem = it
+                .expected_size
+                .map(|sz| {
+                    format!(
+                        "{} / {}",
+                        format_bytes_binary(it.durable_offset),
+                        format_bytes_binary(sz)
+                    )
+                })
+                .unwrap_or_else(|| format_bytes_binary(it.durable_offset));
+            let detail = match &it.error_message {
+                Some(err) if !err.is_empty() => format!("{rem} · {err}"),
+                _ => rem,
+            };
+            QueueCardItem {
+                item_id: it.item_id.clone().into(),
+                release_id: it.release_id.clone().into(),
+                name: it.display_name.clone().into(),
+                status: st_label.into(),
+                detail: detail.into(),
+                tone: tone.into(),
+                can_up: i > 0 && it.status != QueueItemStatus::Active,
+                can_down: i + 1 < q_total && it.status != QueueItemStatus::Active,
+                can_retry: matches!(
+                    it.status,
+                    QueueItemStatus::Failed | QueueItemStatus::Paused | QueueItemStatus::Skipped
+                ),
+                can_skip: matches!(
+                    it.status,
+                    QueueItemStatus::Failed | QueueItemStatus::Paused | QueueItemStatus::Pending
+                ),
+            }
+        })
+        .collect();
+    data.set_queue_items(ModelRc::new(VecModel::from(q_items)));
+    data.set_queue_paused(s.snapshot.queue.paused);
+    let q_rem = s.snapshot.queue.remaining_bytes();
+    let q_summary = match &s.snapshot.queue.stop_reason {
+        Some(r) => format!(
+            "{} items · {} remaining · Paused: {r}",
+            q_total,
+            format_bytes_binary(q_rem)
+        ),
+        None => format!(
+            "{} items · {} remaining · Sequential (1 active)",
+            q_total,
+            format_bytes_binary(q_rem)
+        ),
+    };
+    data.set_queue_summary(q_summary.into());
     let available = live(&s.snapshot);
     s.telemetry
         .online(available && s.network != "Offline" && s.network_rx.is_none());
@@ -2621,7 +4090,12 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
     data.set_network_state(s.network.clone().into());
     data.set_network_busy(s.network_rx.is_some());
     data.set_operation(s.operation.into());
-    data.set_toast_error(s.toast.contains("failed:") || s.toast.contains("warning:"));
+    data.set_toast_error(
+        s.toast.contains("failed")
+            || s.toast.contains("warning:")
+            || s.toast.contains("timed out")
+            || s.toast.contains("unknown outcome"),
+    );
     data.set_active_wifi_ssid(s.active_wifi_ssid.clone().unwrap_or_default().into());
     let wifi_models: Vec<WifiItem> = s
         .wifi_networks
@@ -2800,7 +4274,7 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
     if let Some(job) = &s.job {
         data.set_has_job(true);
         data.set_job_name(format!("{} {}", job.name, job.edition).trim().into());
-        data.set_job_version_size(format!("{} · {:.1} GB", job.version, job.size_gib).into());
+        data.set_job_version_size(format!("{} · {:.1} GiB", job.version, job.size_gib).into());
         data.set_job_mark_text(job.mark_text.clone().into());
         data.set_job_mark_kind(job.mark_kind.clone().into());
         data.set_job_percent(job.percent);
@@ -2815,44 +4289,42 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
         data.set_job_state(state_str.into());
         data.set_job_tag_label(tag_str.into());
         data.set_job_tag_tone(tag_tone.into());
-        data.set_job_transferred_label(
-            if !job.is_demo && matches!(job.state, DemoJobState::Downloading) {
-                if job.percent > 0 {
-                    format!(
-                        "Resuming from {}% · {:.2} GB target",
-                        job.percent, job.size_gib
-                    )
-                } else {
-                    format!("Streaming to verified USB · {:.2} GB", job.size_gib)
-                }
-            } else {
+        if job.is_demo {
+            data.set_job_total_known(true);
+            data.set_job_transferred_label(
                 format!(
-                    "{:.2} / {:.2} GB",
+                    "{:.2} / {:.2} GiB",
                     job.size_gib * (job.percent as f64) / 100.0,
                     job.size_gib
                 )
-            }
-            .into(),
-        );
-        data.set_job_rate_label(
-            match job.state {
-                DemoJobState::Downloading => {
-                    if job.is_demo {
-                        "Streaming HTTPS (RFC 9110)"
-                    } else {
-                        "Streaming HTTPS & SHA-256 verification via velrud"
-                    }
+                .into(),
+            );
+            data.set_job_rate_label(
+                match job.state {
+                    DemoJobState::Downloading => "Streaming HTTPS (RFC 9110)",
+                    DemoJobState::Paused => "Paused",
+                    DemoJobState::Verify => "Checking SHA-256 and OpenPGP signature",
+                    DemoJobState::Failed => "Interrupted / failed",
+                    DemoJobState::Ready => "Verified",
                 }
-                DemoJobState::Paused => "Paused",
-                DemoJobState::Verify => "Checking SHA-256 and OpenPGP signature",
-                DemoJobState::Failed => "Interrupted / failed",
-                DemoJobState::Ready => "Verified",
-            }
-            .into(),
-        );
+                .into(),
+            );
+            data.set_job_status_note("".into());
+        } else {
+            let now = s
+                .transfer_started
+                .map(|t| s.clock.now().saturating_sub(t))
+                .unwrap_or_default();
+            data.set_job_total_known(s.transfer_metrics.total_known());
+            data.set_job_transferred_label(s.transfer_metrics.transferred_label().into());
+            data.set_job_rate_label(s.transfer_metrics.rate_label(now).into());
+            data.set_job_status_note(s.transfer_metrics.status_note().into());
+        }
     } else {
         data.set_has_job(false);
         data.set_job_state("none".into());
+        data.set_job_total_known(true);
+        data.set_job_status_note("".into());
     }
 
     // Library list: live helper receipts + any preview receipts
@@ -2904,7 +4376,7 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
         data.set_verify_mark_text(entry.mark_text.clone().into());
         data.set_verify_mark_kind(entry.mark_kind.clone().into());
         data.set_verify_passed(true);
-        data.set_verify_badge_label("Checks completed".into());
+        data.set_verify_badge_label(entry.trust_label.clone().into());
         data.set_verify_sha256(entry.sha256.into());
         data.set_verify_signature(entry.signature_note.into());
         data.set_verify_source(entry.source_note.into());
@@ -2936,7 +4408,7 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
         data.set_verify_passed(passed);
         data.set_verify_badge_label(
             if passed {
-                "Checks completed"
+                trust_tier_label(job.trust_tier)
             } else {
                 "Verification failed"
             }

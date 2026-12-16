@@ -14,7 +14,7 @@ pub use path_guard::{
 };
 pub use safety::evaluate_internal_safety;
 pub use url_policy::{
-    redact_url_for_log, validate_redirect_url, validate_resolved_ips, validate_url,
+    origin_key, redact_url_for_log, validate_redirect_url, validate_resolved_ips, validate_url,
     validate_wifi_ssid, UrlPolicy, DEFAULT_USB_RESERVE_BYTES, MAX_CUSTOM_IMAGE_BYTES,
     MAX_HTTP_REDIRECTS,
 };

@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Velru
+Description=Velru live startup
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/velru
+ScriptFile=/usr/share/plymouth/themes/velru/velru.script

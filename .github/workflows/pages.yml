@@ -6,7 +6,7 @@ on:
   release:
     types: [published, edited, unpublished]
   schedule:
-    - cron: '27 4 * * *'
+    - cron: '27 */6 * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -22,11 +22,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           ref: main
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
       - run: node telemetry/worker.test.mjs
@@ -36,7 +36,7 @@ jobs:
       - run: python3 tools/p12/build.py
         env:
           GH_TOKEN: ${{ github.token }}
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: build/pages
   deploy:
@@ -51,7 +51,7 @@ jobs:
       url: ${{ steps.publish.outputs.page_url }}
     steps:
       - id: publish
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
   verify:
     needs: [build, deploy]
@@ -60,7 +60,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           ref: main
