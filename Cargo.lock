@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "velru-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "serde_json",
@@ -3459,7 +3459,7 @@ dependencies = [
 
 [[package]]
 name = "velru-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3470,7 +3470,7 @@ dependencies = [
 
 [[package]]
 name = "velru-flasher"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "i-slint-backend-testing",
@@ -3487,7 +3487,7 @@ dependencies = [
 
 [[package]]
 name = "velru-linux"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "idna",
  "libc",
@@ -3503,7 +3503,7 @@ dependencies = [
 
 [[package]]
 name = "velru-ui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "i-slint-backend-testing",
  "serde",
