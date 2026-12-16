@@ -263,3 +263,163 @@ test("v2 shares the minute limit across event kinds",async()=>{
   assert.equal((await sendV2(env,eventV2(10))).status,429);
   assert.equal(env.sql.prepare("SELECT count(*) AS n FROM flash_hist").get().n,0);
 });
+
+const sendV3 = (env, body) => worker.fetch(new Request("https://telemetry.invalid/v3/events", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: typeof body === "string" ? body : JSON.stringify(body),
+}), env);
+
+const eventV3 = (i, overrides = {}) => ({
+  v: 3,
+  event_id: i.toString(16).padStart(32, "0"),
+  source: "healthd",
+  app_version: "0.2.1",
+  incident_type: "io_pressure",
+  severity: "warn",
+  component: "usb_store",
+  kernel_category: "usb_io",
+  boot_mode: "normal",
+  phase: "downloading",
+  metric_bucket: "psi_gt_50",
+  duration_ms: 4200,
+  attempted_action: "throttle",
+  outcome: "mitigated",
+  ...overrides,
+});
+
+test("v3 rejects PII/unknown keys, deduplicates, rolls up privately, and expires at 3 months", async () => {
+  const env = fixture();
+  env.ADMIN_TOKEN = "secret-admin-token";
+
+  assert.equal((await sendV3(env, eventV3(1, { extra_key: 1 }))).status, 400);
+  assert.equal((await sendV3(env, eventV3(1, { incident_type: "arbitrary" }))).status, 400);
+  assert.equal((await sendV3(env, eventV3(1, { metric_bucket: "192.168.1.1" }))).status, 400);
+
+  assert.equal((await sendV3(env, eventV3(1))).status, 204);
+  assert.equal((await sendV3(env, eventV3(1))).status, 409);
+
+  // Public v2 stats must never expose v3 incident rows.
+  const pub = await (await worker.fetch(new Request("https://telemetry.invalid/v2/stats"), env)).json();
+  assert.equal(pub.incidents_v3, undefined);
+
+  const admin = await worker.fetch(new Request("https://telemetry.invalid/v2/admin/telemetry", {
+    headers: { authorization: "Bearer secret-admin-token" },
+  }), env);
+  assert.equal(admin.status, 200);
+  const adminJson = await admin.json();
+  assert.equal(adminJson.incidents_v3.length, 1);
+  assert.equal(adminJson.incidents_v3[0].incident_type, "io_pressure");
+  assert.equal(adminJson.incidents_v3[0].occurrence_count, 1);
+  assert.ok(adminJson.health_coverage_note.includes("opt-in"));
+
+  // Cleanup 120 days later removes v3 incident rows.
+  await worker.scheduled({ scheduledTime: Date.now() + 120 * 86400 * 1000 }, env);
+  assert.equal(env.sql.prepare("SELECT COUNT(*) AS n FROM incidents_v3").get().n, 0);
+});
+
+test("admin catalogue workflow enforces auth, HTTPS/mirror policy, confirm, and monotonic rollback", async () => {
+  const env = fixture();
+  env.ADMIN_TOKEN = "secret-admin-token";
+  env.ADMIN_EMAILS = "maintainer@example.org";
+
+  // Public catalogue is 404 before any published revision.
+  assert.equal((await worker.fetch(new Request("https://telemetry.invalid/v1/catalogue"), env)).status, 404);
+
+  // Unauthorized and missing Access identity rejected.
+  assert.equal((await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue"), env)).status, 401);
+  assert.equal((await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue", {
+    headers: { authorization: "Bearer secret-admin-token" },
+  }), env)).status, 403);
+
+  const authHeaders = {
+    "content-type": "application/json",
+    authorization: "Bearer secret-admin-token",
+    "cf-access-authenticated-user-email": "maintainer@example.org",
+  };
+
+  // Reject non-HTTPS and private mirror hosts.
+  const badDraft = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/draft", {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({
+      summary: "bad mirror",
+      manifest: {
+        schema_version: 1,
+        catalogue_version: 1,
+        releases: [{
+          release_id: "fedora-41-workstation",
+          display_name: "Fedora Workstation 41",
+          image: { mirrors: ["http://127.0.0.1/fedora.iso"] },
+        }],
+      },
+    }),
+  }), env);
+  assert.equal(badDraft.status, 400);
+
+  // Valid draft v1 -> publish -> draft v2 -> publish -> rollback to v1 (creates v3).
+  const makeManifest = (ver, sha) => ({
+    schema_version: 1,
+    catalogue_version: ver,
+    releases: [{
+      release_id: "debian-13-amd64",
+      display_name: "Debian 13",
+      status: "active",
+      image: {
+        mirrors: ["https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/debian-13.iso"],
+        sha256: sha,
+      },
+    }],
+  });
+
+  const d1 = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/draft", {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ summary: "Initial Debian 13", manifest: makeManifest(1, "a".repeat(64)) }),
+  }), env);
+  assert.equal(d1.status, 201);
+  const d1Json = await d1.json();
+  assert.equal(d1Json.revision, 1);
+
+  // Publish without confirm:true is rejected.
+  const noConfirm = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/publish", {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ revision: 1 }),
+  }), env);
+  assert.equal(noConfirm.status, 400);
+
+  const pub1 = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/publish", {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ revision: 1, confirm: true, signature_b64: "c2ln" }),
+  }), env);
+  assert.equal(pub1.status, 200);
+
+  const d2 = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/draft", {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ summary: "Update SHA", manifest: makeManifest(2, "b".repeat(64)) }),
+  }), env);
+  assert.equal(d2.status, 201);
+  assert.equal((await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/publish", {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ revision: 2, confirm: true }),
+  }), env)).status, 200);
+
+  // Rollback to revision 1 creates monotonic revision 3.
+  const rb = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/rollback", {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ target_revision: 1, confirm: true }),
+  }), env);
+  assert.equal(rb.status, 201);
+  const rbJson = await rb.json();
+  assert.equal(rbJson.revision, 3);
+
+  const pubCat = await (await worker.fetch(new Request("https://telemetry.invalid/v1/catalogue"), env)).json();
+  assert.equal(pubCat.revision, 3);
+  assert.equal(pubCat.manifest.catalogue_version, 3);
+  assert.equal(pubCat.manifest.releases[0].image.sha256, "a".repeat(64));
+});

@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https://velru-telemetry.pdfworker.workers.dev https://api.github.com; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Velru Control Center — Maintainer Admin</title>
+  <link rel="stylesheet" href="admin.css">
+  <script src="admin.js" defer></script>
+</head>
+<body>
+<header>
+  <a class="brand" href="./" aria-label="Velru Control Center">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5h5l4 9 4-9h5l-9 15z"/></svg>
+    <span>velru <strong>control center</strong></span>
+  </a>
+  <div class="auth-bar" role="region" aria-label="Worker connection">
+    <label class="sr-only" for="worker-url">Worker URL</label>
+    <input id="worker-url" type="url" value="https://velru-telemetry.pdfworker.workers.dev" placeholder="https://your-worker.workers.dev" autocomplete="off">
+    <label class="sr-only" for="admin-token">Admin Bearer Token</label>
+    <input id="admin-token" type="password" placeholder="ADMIN_TOKEN (in memory only)" autocomplete="off">
+    <button id="btn-connect" class="btn primary" type="button">Connect</button>
+    <button id="btn-demo" class="btn" type="button">Load Demo</button>
+    <span id="conn-badge" class="badge muted" aria-live="polite">Disconnected</span>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist" aria-label="Control Center sections">
+  <button role="tab" aria-selected="true" aria-controls="panel-overview" id="tab-overview">Overview &amp; Health</button>
+  <button role="tab" aria-selected="false" aria-controls="panel-catalogue" id="tab-catalogue">Catalogue Manager</button>
+  <button role="tab" aria-selected="false" aria-controls="panel-hardware" id="tab-hardware">Hardware &amp; Perf</button>
+  <button role="tab" aria-selected="false" aria-controls="panel-errors" id="tab-errors">Errors &amp; Boot</button>
+  <button role="tab" aria-selected="false" aria-controls="panel-releases" id="tab-releases">Releases &amp; System</button>
+</nav>
+
+<main>
+  <div id="status-banner" class="banner" hidden aria-live="polite"></div>
+
+  <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+    <div class="section-head">
+      <div>
+        <div class="label"><i></i> Private Telemetry &amp; Health v3</div>
+        <h1>Operational Overview</h1>
+      </div>
+      <p class="note">Counts reflect <strong>opt-in events only</strong>, not unique users or installations. Missing reports do not imply stability or device health.</p>
+    </div>
+
+    <dl id="kpi-grid" class="kpi-grid">
+      <div><dt>Opt-in Sessions</dt><dd id="kpi-sessions">—</dd></div>
+      <div><dt>Verified Downloads</dt><dd id="kpi-downloads">—</dd></div>
+      <div><dt>USB Flashes</dt><dd id="kpi-flashes">—</dd></div>
+      <div><dt>Boot Reports</dt><dd id="kpi-boots">—</dd></div>
+      <div><dt>v3 Health Incidents</dt><dd id="kpi-v3">—</dd></div>
+    </dl>
+
+    <h2>Health Supervisor v3 Rollups (<code>velru-healthd</code>)</h2>
+    <p id="v3-coverage-note" class="muted-text">Connect to the telemetry Worker or load a demo snapshot to inspect v3 incident rollups.</p>
+    <div class="scroll" tabindex="0">
+      <table>
+        <thead>
+          <tr>
+            <th>Day</th>
+            <th>Source</th>
+            <th>Build</th>
+            <th>Incident</th>
+            <th>Severity</th>
+            <th>Component</th>
+            <th>Boot Mode</th>
+            <th>Action</th>
+            <th>Outcome</th>
+            <th>Count</th>
+          </tr>
+        </thead>
+        <tbody id="v3-tbody">
+          <tr><td colspan="10" class="empty">No v3 incident data loaded.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="panel-catalogue" role="tabpanel" aria-labelledby="tab-catalogue" hidden>
+    <div class="section-head">
+      <div>
+        <div class="label"><i></i> Dynamic ISO Catalogue MVP (#35)</div>
+        <h1>Catalogue Manager</h1>
+      </div>
+      <div class="actions">
+        <button id="btn-new-entry" class="btn" type="button">+ Add OS Entry</button>
+        <button id="btn-save-draft" class="btn" type="button">Save Validated Draft</button>
+        <button id="btn-publish-rev" class="btn primary" type="button">Publish Revision…</button>
+      </div>
+    </div>
+
+    <div class="cat-grid">
+      <div class="card">
+        <h2>Release Entries</h2>
+        <div class="scroll" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th>Release ID</th>
+                <th>Display Name</th>
+                <th>Status</th>
+                <th>Mirrors</th>
+                <th>SHA-256</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="cat-tbody">
+              <tr><td colspan="6" class="empty">No catalogue loaded.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 id="editor-title">Edit Release Entry</h2>
+        <form id="entry-form" novalidate>
+          <label>Release ID <input id="f-id" type="text" required pattern="[a-z0-9._-]{1,80}" placeholder="fedora-41-workstation-amd64"></label>
+          <label>Display Name <input id="f-name" type="text" required maxlength="120" placeholder="Fedora Workstation 41"></label>
+          <label>Status
+            <select id="f-status">
+              <option value="active">active</option>
+              <option value="disabled">disabled</option>
+              <option value="deprecated">deprecated</option>
+              <option value="revoked">revoked</option>
+            </select>
+          </label>
+          <label>HTTPS Mirrors (one per line)
+            <textarea id="f-mirrors" rows="3" placeholder="https://download.fedoraproject.org/pub/fedora/linux/releases/41/Workstation/x86_64/iso/Fedora-Workstation-Live-x86_64-41-1.4.iso"></textarea>
+          </label>
+          <label>Expected SHA-256 (64 hex chars) <input id="f-sha256" type="text" pattern="[0-9a-fA-F]{64}" placeholder="64-character SHA-256 hex"></label>
+          <div class="form-row">
+            <button id="btn-apply-entry" class="btn primary" type="submit">Apply to Draft</button>
+            <button id="btn-reset-entry" class="btn" type="button">Clear</button>
+          </div>
+          <p id="form-error" class="error-text" hidden></p>
+        </form>
+      </div>
+    </div>
+
+    <h2>Revision History &amp; Monotonic Rollback</h2>
+    <div class="scroll" tabindex="0">
+      <table>
+        <thead>
+          <tr>
+            <th>Revision</th>
+            <th>Status</th>
+            <th>Actor</th>
+            <th>Summary</th>
+            <th>Created</th>
+            <th>Published</th>
+            <th>Rollback</th>
+          </tr>
+        </thead>
+        <tbody id="rev-tbody">
+          <tr><td colspan="7" class="empty">No revisions loaded.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="panel-hardware" role="tabpanel" aria-labelledby="tab-hardware" hidden>
+    <div class="section-head">
+      <div>
+        <div class="label"><i></i> Aggregate Hardware &amp; Timing</div>
+        <h1>Hardware &amp; Performance</h1>
+      </div>
+      <p class="note">Private rollups from <code>flash_hist</code> and <code>private_monthly</code>. Sample counts shown explicitly.</p>
+    </div>
+    <div class="split-2">
+      <div class="card">
+        <h2>Flash Duration Histograms</h2>
+        <div class="scroll" tabindex="0">
+          <table>
+            <thead><tr><th>Month</th><th>USB Speed</th><th>Host OS</th><th>Bucket (ms)</th><th>Samples</th><th>Avg (ms)</th></tr></thead>
+            <tbody id="bench-tbody"><tr><td colspan="6" class="empty">No benchmark data.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Diagnostics Breakdown</h2>
+        <div class="scroll" tabindex="0">
+          <table>
+            <thead><tr><th>Month</th><th>Source</th><th>Kind</th><th>Dimension</th><th>Key</th><th>Count</th></tr></thead>
+            <tbody id="diag-tbody"><tr><td colspan="6" class="empty">No diagnostic data.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="panel-errors" role="tabpanel" aria-labelledby="tab-errors" hidden>
+    <div class="section-head">
+      <div>
+        <div class="label"><i></i> Scrubbed Errors &amp; Self-Reported Boot</div>
+        <h1>Errors &amp; Boot Compatibility</h1>
+      </div>
+      <p class="note">Self-reported boot reports are distinct from maintainer-validated firmware support.</p>
+    </div>
+    <div class="split-2">
+      <div class="card">
+        <h2>Error Aggregates</h2>
+        <div class="scroll" tabindex="0">
+          <table>
+            <thead><tr><th>Day</th><th>Source</th><th>Version</th><th>Stage</th><th>Code</th><th>HW Sig</th><th>Count</th></tr></thead>
+            <tbody id="err-tbody"><tr><td colspan="7" class="empty">No error aggregates.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Community Boot Compatibility</h2>
+        <div class="scroll" tabindex="0">
+          <table>
+            <thead><tr><th>Release ID</th><th>Mode</th><th>Verified Reports</th><th>Updated</th></tr></thead>
+            <tbody id="boot-tbody"><tr><td colspan="4" class="empty">No boot reports.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="panel-releases" role="tabpanel" aria-labelledby="tab-releases" hidden>
+    <div class="section-head">
+      <div>
+        <div class="label"><i></i> Read-Only Project State</div>
+        <h1>GitHub Releases &amp; Open Issues</h1>
+      </div>
+      <button id="btn-refresh-gh" class="btn" type="button">Refresh GitHub</button>
+    </div>
+    <div class="split-2">
+      <div class="card">
+        <h2>Recent Releases</h2>
+        <div id="gh-releases" class="list-box">Click Refresh GitHub to fetch read-only release metadata.</div>
+      </div>
+      <div class="card">
+        <h2>Open Issues</h2>
+        <div id="gh-issues" class="list-box">Click Refresh GitHub to fetch open issues.</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="publish-dialog" aria-labelledby="pub-title">
+  <form method="dialog" class="dialog-box">
+    <h2 id="pub-title">Confirm Catalogue Publication</h2>
+    <p id="pub-summary">Publishing makes this revision live on <code>/v1/catalogue</code>.</p>
+    <label>Detached Signature (base64, optional) <input id="pub-sig" type="text" maxlength="512" placeholder="Base64 minisign/GPG signature"></label>
+    <label class="checkbox-row"><input id="pub-confirm" type="checkbox" required> I verified HTTPS mirrors, SHA-256 digests, and publisher evidence.</label>
+    <div class="form-row">
+      <button id="pub-submit" class="btn primary" type="submit">Publish Live</button>
+      <button id="pub-cancel" class="btn" type="button">Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<footer>
+  <strong>velru control center</strong>
+  <span>Private maintainer UI · Zero cookies · Token kept in memory only</span>
+</footer>
+</body>
+</html>

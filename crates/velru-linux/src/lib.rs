@@ -8,6 +8,7 @@
 
 pub mod fs_stat;
 pub mod gpgv;
+pub mod health;
 pub mod http;
 pub mod ipc;
 pub mod locale;

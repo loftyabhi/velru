@@ -1,0 +1,579 @@
+"use strict";
+
+const state = {
+  workerUrl: "https://velru-telemetry.pdfworker.workers.dev",
+  token: "",
+  telemetry: null,
+  revisions: [],
+  draftManifest: {
+    schema_version: 1,
+    catalogue_version: 1,
+    releases: [],
+  },
+  pendingPublishRev: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function setBanner(msg, isError = false) {
+  const el = $("status-banner");
+  if (!msg) {
+    el.hidden = true;
+    el.textContent = "";
+    el.className = "banner";
+    return;
+  }
+  el.hidden = false;
+  el.textContent = msg;
+  el.className = isError ? "banner error" : "banner";
+}
+
+function setConnBadge(text, cls) {
+  const b = $("conn-badge");
+  b.textContent = text;
+  b.className = `badge ${cls}`;
+}
+
+function clearAndAppendRow(tbody, cols, msg) {
+  tbody.innerHTML = "";
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = cols;
+  td.className = "empty";
+  td.textContent = msg;
+  tr.appendChild(td);
+  tbody.appendChild(tr);
+}
+
+function makeCell(text) {
+  const td = document.createElement("td");
+  td.textContent = text == null ? "—" : String(text);
+  return td;
+}
+
+function authHeaders() {
+  return {
+    "content-type": "application/json",
+    authorization: `Bearer ${state.token}`,
+  };
+}
+
+async function apiGet(path) {
+  const res = await fetch(`${state.workerUrl}${path}`, {
+    method: "GET",
+    headers: { authorization: `Bearer ${state.token}` },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} on ${path}`);
+  return res.json();
+}
+
+async function apiPost(path, body) {
+  const res = await fetch(`${state.workerUrl}${path}`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status} on ${path}`);
+  return data;
+}
+
+function renderTelemetry() {
+  const data = state.telemetry;
+  if (!data) return;
+
+  const totalsByKind = {};
+  for (const r of data.totals || []) {
+    totalsByKind[r.kind] = (totalsByKind[r.kind] || 0) + Number(r.count || 0);
+  }
+  $("kpi-sessions").textContent = String(totalsByKind.session || 0);
+  $("kpi-downloads").textContent = String(totalsByKind.download || 0);
+  $("kpi-flashes").textContent = String(totalsByKind.flash || 0);
+  $("kpi-boots").textContent = String(totalsByKind.boot || 0);
+
+  const v3Rows = data.incidents_v3 || [];
+  const v3Total = v3Rows.reduce((a, r) => a + Number(r.occurrence_count || 0), 0);
+  $("kpi-v3").textContent = String(v3Total);
+  $("v3-coverage-note").textContent =
+    data.health_coverage_note ||
+    "Counts reflect opt-in events only; missing reports do not imply stability or device health.";
+
+  const v3Body = $("v3-tbody");
+  if (!v3Rows.length) {
+    clearAndAppendRow(v3Body, 10, "No v3 health supervisor incidents reported.");
+  } else {
+    v3Body.innerHTML = "";
+    for (const r of v3Rows) {
+      const tr = document.createElement("tr");
+      tr.append(
+        makeCell(r.day),
+        makeCell(r.source),
+        makeCell(r.app_version),
+        makeCell(r.incident_type),
+        makeCell(r.severity),
+        makeCell(r.component),
+        makeCell(r.boot_mode),
+        makeCell(r.attempted_action),
+        makeCell(r.outcome),
+        makeCell(r.occurrence_count)
+      );
+      v3Body.appendChild(tr);
+    }
+  }
+
+  const benchBody = $("bench-tbody");
+  const benches = data.benchmarks || [];
+  if (!benches.length) {
+    clearAndAppendRow(benchBody, 6, "No flash histogram samples.");
+  } else {
+    benchBody.innerHTML = "";
+    for (const b of benches) {
+      const avg = b.total > 0 ? Math.round(b.sum_total_ms / b.total) : 0;
+      const tr = document.createElement("tr");
+      tr.append(
+        makeCell(b.month),
+        makeCell(b.usb_speed),
+        makeCell(b.host_os),
+        makeCell(b.bucket_ms),
+        makeCell(b.total),
+        makeCell(avg)
+      );
+      benchBody.appendChild(tr);
+    }
+  }
+
+  const diagBody = $("diag-tbody");
+  const diags = data.diagnostics || [];
+  if (!diags.length) {
+    clearAndAppendRow(diagBody, 6, "No diagnostic rollups.");
+  } else {
+    diagBody.innerHTML = "";
+    for (const d of diags.slice(0, 100)) {
+      const tr = document.createElement("tr");
+      tr.append(
+        makeCell(d.month),
+        makeCell(d.source),
+        makeCell(d.kind),
+        makeCell(d.dim),
+        makeCell(d.key),
+        makeCell(d.total)
+      );
+      diagBody.appendChild(tr);
+    }
+  }
+
+  const errBody = $("err-tbody");
+  const errs = data.errors || [];
+  if (!errs.length) {
+    clearAndAppendRow(errBody, 7, "No scrubbed error aggregates.");
+  } else {
+    errBody.innerHTML = "";
+    for (const e of errs) {
+      const tr = document.createElement("tr");
+      tr.append(
+        makeCell(e.day),
+        makeCell(e.source),
+        makeCell(e.app_version),
+        makeCell(e.stage),
+        makeCell(e.error_code),
+        makeCell(e.hw_sig),
+        makeCell(e.occurrence_count)
+      );
+      errBody.appendChild(tr);
+    }
+  }
+
+  const bootBody = $("boot-tbody");
+  const boots = data.boot_compatibility || [];
+  if (!boots.length) {
+    clearAndAppendRow(bootBody, 4, "No community boot compatibility reports.");
+  } else {
+    bootBody.innerHTML = "";
+    for (const b of boots) {
+      const tr = document.createElement("tr");
+      tr.append(
+        makeCell(b.release_id),
+        makeCell(b.mode),
+        makeCell(b.verified_count),
+        makeCell(b.updated_at)
+      );
+      bootBody.appendChild(tr);
+    }
+  }
+}
+
+function renderCatalogue() {
+  const catBody = $("cat-tbody");
+  const releases = state.draftManifest.releases || [];
+  if (!releases.length) {
+    clearAndAppendRow(catBody, 6, "No release entries in current draft.");
+  } else {
+    catBody.innerHTML = "";
+    releases.forEach((rel, idx) => {
+      const tr = document.createElement("tr");
+      const shaShort = rel.image?.sha256 ? `${rel.image.sha256.slice(0, 12)}…` : "—";
+      const actTd = document.createElement("td");
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn small";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", () => loadEntryIntoForm(rel));
+
+      const revBtn = document.createElement("button");
+      revBtn.type = "button";
+      revBtn.className = "btn small";
+      revBtn.textContent = rel.status === "revoked" ? "Enable" : "Revoke";
+      revBtn.addEventListener("click", () => {
+        state.draftManifest.releases[idx].status = rel.status === "revoked" ? "active" : "revoked";
+        renderCatalogue();
+      });
+
+      actTd.append(editBtn, " ", revBtn);
+      tr.append(
+        makeCell(rel.release_id),
+        makeCell(rel.display_name),
+        makeCell(rel.status || "active"),
+        makeCell(rel.image?.mirrors?.length || 0),
+        makeCell(shaShort),
+        actTd
+      );
+      catBody.appendChild(tr);
+    });
+  }
+
+  const revBody = $("rev-tbody");
+  if (!state.revisions.length) {
+    clearAndAppendRow(revBody, 7, "No revisions persisted on Worker yet.");
+  } else {
+    revBody.innerHTML = "";
+    for (const rev of state.revisions) {
+      const tr = document.createElement("tr");
+      const actTd = document.createElement("td");
+      if (rev.status === "validated") {
+        const pubBtn = document.createElement("button");
+        pubBtn.type = "button";
+        pubBtn.className = "btn small primary";
+        pubBtn.textContent = "Publish";
+        pubBtn.addEventListener("click", () => openPublishDialog(rev.revision));
+        actTd.appendChild(pubBtn);
+      } else if (rev.status === "superseded" || rev.status === "published") {
+        const rbBtn = document.createElement("button");
+        rbBtn.type = "button";
+        rbBtn.className = "btn small";
+        rbBtn.textContent = "Rollback Here";
+        rbBtn.addEventListener("click", () => rollbackToRevision(rev.revision));
+        actTd.appendChild(rbBtn);
+      } else {
+        actTd.textContent = "—";
+      }
+      tr.append(
+        makeCell(`r${rev.revision}`),
+        makeCell(rev.status),
+        makeCell(rev.actor),
+        makeCell(rev.summary),
+        makeCell(rev.created_at),
+        makeCell(rev.published_at || "—"),
+        actTd
+      );
+      revBody.appendChild(tr);
+    }
+  }
+}
+
+function loadEntryIntoForm(rel) {
+  $("f-id").value = rel.release_id || "";
+  $("f-name").value = rel.display_name || "";
+  $("f-status").value = rel.status || "active";
+  $("f-mirrors").value = (rel.image?.mirrors || []).join("\n");
+  $("f-sha256").value = rel.image?.sha256 || "";
+  $("form-error").hidden = true;
+}
+
+function validateEntryForm() {
+  const release_id = $("f-id").value.trim();
+  const display_name = $("f-name").value.trim();
+  const status = $("f-status").value;
+  const mirrors = $("f-mirrors").value
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const sha256 = $("f-sha256").value.trim().toLowerCase();
+
+  if (!/^[a-z0-9._-]{1,80}$/.test(release_id)) return "Release ID must be 1-80 lowercase alphanumeric/._- chars.";
+  if (!display_name || display_name.length > 120) return "Display Name is required (max 120 chars).";
+  if (!mirrors.length) return "At least one HTTPS mirror URL is required.";
+  for (const m of mirrors) {
+    let u;
+    try { u = new URL(m); } catch { return `Invalid URL: ${m}`; }
+    if (u.protocol !== "https:") return `Only HTTPS mirrors allowed: ${m}`;
+    if (/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(u.hostname)) {
+      return `Private/loopback mirror rejected: ${u.hostname}`;
+    }
+  }
+  if (sha256 && !/^[0-9a-f]{64}$/.test(sha256)) return "SHA-256 must be 64 hex characters.";
+
+  return {
+    release_id,
+    display_name,
+    status,
+    image: {
+      mirrors,
+      ...(sha256 ? { sha256 } : {}),
+    },
+  };
+}
+
+function openPublishDialog(rev) {
+  state.pendingPublishRev = rev;
+  $("pub-summary").textContent = `Publishing revision r${rev} makes it live on /v1/catalogue.`;
+  $("pub-confirm").checked = false;
+  $("pub-sig").value = "";
+  $("publish-dialog").showModal();
+}
+
+async function rollbackToRevision(targetRev) {
+  if (!state.token) {
+    setBanner("Connect with ADMIN_TOKEN to rollback live revisions.", true);
+    return;
+  }
+  try {
+    const res = await apiPost("/v1/admin/catalogue/rollback", {
+      target_revision: targetRev,
+      confirm: true,
+    });
+    setBanner(`Published monotonic rollback revision r${res.revision} (from r${targetRev}).`);
+    await refreshFromWorker();
+  } catch (err) {
+    setBanner(`Rollback failed: ${err.message}`, true);
+  }
+}
+
+async function refreshFromWorker() {
+  state.workerUrl = $("worker-url").value.trim().replace(/\/+$/, "");
+  state.token = $("admin-token").value.trim();
+  if (!state.workerUrl || !state.token) {
+    setBanner("Enter Worker URL and ADMIN_TOKEN, or click Load Demo.", true);
+    return;
+  }
+  setBanner("");
+  setConnBadge("Connecting…", "warn");
+  try {
+    const [telemetry, cat] = await Promise.all([
+      apiGet("/v2/admin/telemetry"),
+      apiGet("/v1/admin/catalogue"),
+    ]);
+    state.telemetry = telemetry;
+    state.revisions = cat.revisions || [];
+    if (state.revisions.length > 0) {
+      try {
+        state.draftManifest = JSON.parse(state.revisions[0].manifest_json);
+      } catch {}
+    }
+    setConnBadge("Connected", "ok");
+    renderTelemetry();
+    renderCatalogue();
+  } catch (err) {
+    setConnBadge("Error", "crit");
+    setBanner(`Connection failed: ${err.message}`, true);
+  }
+}
+
+function loadDemoSnapshot() {
+  state.telemetry = {
+    totals: [
+      { day: "2026-12-16", source: "launcher", kind: "session", count: 42 },
+      { day: "2026-12-16", source: "launcher", kind: "download", count: 31 },
+      { day: "2026-12-16", source: "flasher", kind: "flash", count: 27 },
+      { day: "2026-12-16", source: "launcher", kind: "boot", count: 14 },
+    ],
+    incidents_v3: [
+      {
+        day: "2026-12-16",
+        source: "healthd",
+        app_version: "0.2.1",
+        incident_type: "io_pressure",
+        severity: "warn",
+        component: "usb_store",
+        boot_mode: "normal",
+        attempted_action: "throttle",
+        outcome: "mitigated",
+        occurrence_count: 3,
+      },
+      {
+        day: "2026-12-16",
+        source: "healthd",
+        app_version: "0.2.1",
+        incident_type: "memory_pressure",
+        severity: "critical",
+        component: "http",
+        boot_mode: "toram",
+        attempted_action: "pause_new_work",
+        outcome: "paused",
+        occurrence_count: 1,
+      },
+    ],
+    benchmarks: [
+      { month: "2026-12", usb_speed: "usb3", host_os: "linux", bucket_ms: 120000, total: 24, sum_total_ms: 2208000 },
+    ],
+    diagnostics: [
+      { month: "2026-12", source: "launcher", kind: "session", dim: "version", key: "0.2.1", total: 42 },
+    ],
+    errors: [
+      { day: "2026-12-16", source: "launcher", app_version: "0.2.1", stage: "transfer", error_code: "NETWORK_TIMEOUT", hw_sig: "linux|i915|uefi", occurrence_count: 2 },
+    ],
+    boot_compatibility: [
+      { release_id: "debian-13-amd64", mode: "uefi", verified_count: 11, updated_at: "2026-12-16" },
+    ],
+    health_coverage_note: "Demo snapshot — counts reflect opt-in events only; missing reports do not imply stability.",
+  };
+  state.draftManifest = {
+    schema_version: 1,
+    catalogue_version: 1,
+    releases: [
+      {
+        release_id: "debian-13-amd64",
+        display_name: "Debian 13 (amd64)",
+        status: "active",
+        image: {
+          mirrors: ["https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/debian-13.0.0-amd64-netinst.iso"],
+          sha256: "a".repeat(64),
+        },
+      },
+      {
+        release_id: "fedora-41-workstation-amd64",
+        display_name: "Fedora Workstation 41",
+        status: "active",
+        image: {
+          mirrors: ["https://download.fedoraproject.org/pub/fedora/linux/releases/41/Workstation/x86_64/iso/Fedora-Workstation-Live-x86_64-41-1.4.iso"],
+          sha256: "b".repeat(64),
+        },
+      },
+    ],
+  };
+  state.revisions = [
+    {
+      revision: 1,
+      status: "published",
+      actor: "maintainer@velru.org",
+      summary: "Demo baseline catalogue",
+      created_at: "2026-12-16T10:00:00Z",
+      published_at: "2026-12-16T10:05:00Z",
+    },
+  ];
+  setConnBadge("Demo Mode", "warn");
+  setBanner("Loaded offline demo snapshot. Connect with ADMIN_TOKEN to manage live data.");
+  renderTelemetry();
+  renderCatalogue();
+}
+
+async function refreshGitHub() {
+  const relEl = $("gh-releases");
+  const issEl = $("gh-issues");
+  relEl.textContent = "Loading releases…";
+  issEl.textContent = "Loading issues…";
+  try {
+    const [rels, issues] = await Promise.all([
+      fetch("https://api.github.com/repos/loftyabhi/velru/releases?per_page=5").then((r) => r.json()),
+      fetch("https://api.github.com/repos/loftyabhi/velru/issues?state=open&per_page=10").then((r) => r.json()),
+    ]);
+    relEl.innerHTML = "";
+    for (const r of Array.isArray(rels) ? rels : []) {
+      const div = document.createElement("div");
+      div.className = "list-item";
+      const dl = (r.assets || []).reduce((a, x) => a + (x.download_count || 0), 0);
+      div.textContent = `${r.tag_name} — ${r.name || ""} (${dl} asset downloads)`;
+      relEl.appendChild(div);
+    }
+    issEl.innerHTML = "";
+    for (const i of Array.isArray(issues) ? issues : []) {
+      const div = document.createElement("div");
+      div.className = "list-item";
+      div.textContent = `#${i.number} ${i.title}`;
+      issEl.appendChild(div);
+    }
+  } catch (err) {
+    relEl.textContent = `GitHub unavailable: ${err.message}`;
+    issEl.textContent = `GitHub unavailable: ${err.message}`;
+  }
+}
+
+document.querySelectorAll('.tabs button[role="tab"]').forEach((tab) => {
+  tab.addEventListener("click", () => {
+    document.querySelectorAll('.tabs button[role="tab"]').forEach((t) => t.setAttribute("aria-selected", "false"));
+    document.querySelectorAll('main section[role="tabpanel"]').forEach((p) => { p.hidden = true; });
+    tab.setAttribute("aria-selected", "true");
+    $(tab.getAttribute("aria-controls")).hidden = false;
+  });
+});
+
+$("btn-connect").addEventListener("click", refreshFromWorker);
+$("btn-demo").addEventListener("click", loadDemoSnapshot);
+$("btn-refresh-gh").addEventListener("click", refreshGitHub);
+
+$("btn-new-entry").addEventListener("click", () => {
+  $("entry-form").reset();
+  $("form-error").hidden = true;
+});
+$("btn-reset-entry").addEventListener("click", () => {
+  $("entry-form").reset();
+  $("form-error").hidden = true;
+});
+
+$("entry-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const res = validateEntryForm();
+  if (typeof res === "string") {
+    $("form-error").textContent = res;
+    $("form-error").hidden = false;
+    return;
+  }
+  $("form-error").hidden = true;
+  const idx = state.draftManifest.releases.findIndex((r) => r.release_id === res.release_id);
+  if (idx >= 0) state.draftManifest.releases[idx] = res;
+  else state.draftManifest.releases.push(res);
+  renderCatalogue();
+});
+
+$("btn-save-draft").addEventListener("click", async () => {
+  if (!state.token) {
+    setBanner("Connect with ADMIN_TOKEN to save a validated draft to the Worker.", true);
+    return;
+  }
+  try {
+    const res = await apiPost("/v1/admin/catalogue/draft", {
+      summary: "Admin panel draft update",
+      manifest: state.draftManifest,
+    });
+    setBanner(`Saved validated draft revision r${res.revision}.`);
+    await refreshFromWorker();
+  } catch (err) {
+    setBanner(`Draft save failed: ${err.message}`, true);
+  }
+});
+
+$("btn-publish-rev").addEventListener("click", () => {
+  const latest = state.revisions[0];
+  if (!latest || latest.status !== "validated") {
+    setBanner("Save a validated draft first before publishing.", true);
+    return;
+  }
+  openPublishDialog(latest.revision);
+});
+
+$("pub-cancel").addEventListener("click", () => $("publish-dialog").close());
+$("publish-dialog").querySelector("form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!$("pub-confirm").checked || !state.pendingPublishRev) return;
+  try {
+    await apiPost("/v1/admin/catalogue/publish", {
+      revision: state.pendingPublishRev,
+      confirm: true,
+      signature_b64: $("pub-sig").value.trim() || undefined,
+    });
+    $("publish-dialog").close();
+    setBanner(`Published revision r${state.pendingPublishRev} to /v1/catalogue.`);
+    await refreshFromWorker();
+  } catch (err) {
+    setBanner(`Publish failed: ${err.message}`, true);
+  }
+});

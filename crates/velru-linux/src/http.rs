@@ -17,9 +17,10 @@ use velru_core::policy::{
 };
 use velru_core::ports::{DownloadSink, HttpDownloadPort, StreamTransferOutcome};
 
-const CHUNK_BYTES: usize = 64 * 1024;
-const CHECKPOINT_INTERVAL_BYTES: u64 = 4 * 1024 * 1024;
+const CHUNK_BYTES: usize = 256 * 1024;
+const CHECKPOINT_INTERVAL_BYTES: u64 = 16 * 1024 * 1024;
 const CHECKPOINT_INTERVAL_MAX_ELAPSED: Duration = Duration::from_secs(5);
+const STREAM_READAHEAD_CHUNKS: usize = 8;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Production HTTPS client enforcing TLS certificate validation, bounded buffers, and strict redirect control.
@@ -295,7 +296,8 @@ impl LinuxHttpAdapter {
         active_etag: Option<String>,
     ) -> Result<StreamTransferOutcome, VelruError> {
         let chunk_bytes = self.chunk_bytes;
-        let (body_tx, body_rx) = mpsc::sync_channel::<Result<Option<Vec<u8>>, std::io::Error>>(2);
+        let (body_tx, body_rx) =
+            mpsc::sync_channel::<Result<Option<Vec<u8>>, std::io::Error>>(STREAM_READAHEAD_CHUNKS);
         thread::spawn(move || loop {
             let mut buf = vec![0u8; chunk_bytes];
             match reader.read(&mut buf) {

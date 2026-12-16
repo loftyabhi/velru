@@ -79,3 +79,35 @@ CREATE TABLE IF NOT EXISTS boot_compatibility (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (release_id, mode)
 );
+
+-- Issue #40 v3 health supervisor & safe containment incident rollups (private admin only, 3-month retention).
+CREATE TABLE IF NOT EXISTS incidents_v3 (
+    day TEXT NOT NULL,
+    source TEXT NOT NULL,
+    app_version TEXT NOT NULL,
+    incident_type TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    component TEXT NOT NULL,
+    kernel_category TEXT NOT NULL,
+    boot_mode TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    metric_bucket TEXT NOT NULL,
+    attempted_action TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    occurrence_count INTEGER NOT NULL,
+    sum_duration_ms INTEGER NOT NULL,
+    PRIMARY KEY (day, source, app_version, incident_type, severity, component, kernel_category, boot_mode, phase, metric_bucket, attempted_action, outcome)
+);
+CREATE INDEX IF NOT EXISTS inc_v3_day_idx ON incidents_v3(day);
+
+-- Issue #35 Dynamic ISO catalogue revisions (draft -> validated -> published -> superseded).
+CREATE TABLE IF NOT EXISTS catalogue_revisions (
+    revision INTEGER PRIMARY KEY NOT NULL,
+    status TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    manifest_json TEXT NOT NULL,
+    signature_b64 TEXT,
+    created_at TEXT NOT NULL,
+    published_at TEXT
+);

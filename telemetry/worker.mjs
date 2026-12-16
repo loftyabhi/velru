@@ -3,10 +3,34 @@
 
 const MAX_V1_BYTES = 128;
 const MAX_V2_BYTES = 4096;
+const MAX_V3_BYTES = 2048;
+const MAX_CATALOGUE_BYTES = 512 * 1024;
 const V2_TOP_KEYS = new Set([
   "v", "event_id", "kind", "source", "app_version", "boot_mode",
   "release_id", "mirror_host", "cache_hit", "durations_ms", "error", "hw"
 ]);
+const V3_TOP_KEYS = new Set([
+  "v", "event_id", "source", "app_version", "incident_type", "severity",
+  "component", "kernel_category", "boot_mode", "phase", "metric_bucket",
+  "duration_ms", "attempted_action", "outcome"
+]);
+const V3_SOURCES = new Set(["flasher", "launcher", "healthd"]);
+const V3_INCIDENT_TYPES = new Set([
+  "memory_pressure", "io_pressure", "cpu_pressure", "usb_stall",
+  "usb_disconnect", "disk_full", "http_stall", "ipc_saturated",
+  "heartbeat_missing", "kernel_c2h", "kernel_gpu_reset", "kernel_usb_io",
+  "kernel_oom", "healthy_summary"
+]);
+const V3_SEVERITIES = new Set(["info", "warn", "critical"]);
+const V3_COMPONENTS = new Set(["healthd", "http", "usb_store", "ipc", "gui", "network", "kernel"]);
+const V3_KERNEL_CATS = new Set(["none", "c2h", "gpu_reset", "usb_io", "oom", "other"]);
+const V3_BOOT_MODES = new Set(["normal", "toram", "host"]);
+const V3_PHASES = new Set(["idle", "preflight", "downloading", "verifying", "publishing", "booting", "recovering"]);
+const V3_ACTIONS = new Set([
+  "none", "notify", "throttle", "pause_new_work",
+  "cooperative_cancel", "stop_usb_writes", "mark_unknown"
+]);
+const V3_OUTCOMES = new Set(["observed", "mitigated", "paused", "cancelled_safely", "degraded", "unknown"]);
 const V2_HW_KEYS = new Set([
   "os_family", "os_label", "arch", "cpu_vendor", "cpu_model", "cpu_cores",
   "gpu_pci_id", "gpu_driver", "display_backend", "board_vendor", "board_model",
@@ -310,6 +334,87 @@ async function ingestV2(db, ev, now) {
   return new Response(null, { status: duplicate ? 409 : 429 });
 }
 
+async function parseV3(request) {
+  const raw = await readBoundedBody(request, MAX_V3_BYTES);
+  if (typeof raw === "number") return raw;
+  let obj;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    return 400;
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return 400;
+  for (const k of Object.keys(obj)) {
+    if (!V3_TOP_KEYS.has(k)) return 400;
+  }
+  if (obj.v !== 3) return 400;
+  if (typeof obj.event_id !== "string" || !/^[0-9a-f]{32}$/.test(obj.event_id)) return 400;
+  if (!V3_SOURCES.has(obj.source)) return 400;
+  if (typeof obj.app_version !== "string" || !/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(obj.app_version) || obj.app_version.length > 24) return 400;
+  if (!V3_INCIDENT_TYPES.has(obj.incident_type)) return 400;
+  if (!V3_SEVERITIES.has(obj.severity)) return 400;
+  if (!V3_COMPONENTS.has(obj.component)) return 400;
+  if (!V3_KERNEL_CATS.has(obj.kernel_category)) return 400;
+  if (!V3_BOOT_MODES.has(obj.boot_mode)) return 400;
+  if (!V3_PHASES.has(obj.phase)) return 400;
+  if (typeof obj.metric_bucket !== "string" || !/^[a-z0-9_]{2,32}$/.test(obj.metric_bucket) || hasPiiToken(obj.metric_bucket)) return 400;
+  if (obj.duration_ms !== undefined && (!Number.isInteger(obj.duration_ms) || obj.duration_ms < 0 || obj.duration_ms > 86400000)) return 400;
+  if (!V3_ACTIONS.has(obj.attempted_action)) return 400;
+  if (!V3_OUTCOMES.has(obj.outcome)) return 400;
+
+  return {
+    hash: await digest("v3:" + obj.event_id),
+    source: obj.source,
+    app_version: obj.app_version,
+    incident_type: obj.incident_type,
+    severity: obj.severity,
+    component: obj.component,
+    kernel_category: obj.kernel_category,
+    boot_mode: obj.boot_mode,
+    phase: obj.phase,
+    metric_bucket: obj.metric_bucket,
+    duration_ms: obj.duration_ms ?? 0,
+    attempted_action: obj.attempted_action,
+    outcome: obj.outcome,
+  };
+}
+
+async function ingestV3(db, ev, now) {
+  const day = now.toISOString().slice(0, 10);
+  const minute = Math.floor(now.getTime() / 60000);
+
+  const [seen] = await db.batch([
+    db.prepare(`INSERT OR IGNORE INTO seen(digest,day)
+      SELECT ?,? WHERE
+        (SELECT COALESCE(SUM(count),0) FROM totals_v2 WHERE day=?) < 8000 AND
+        (SELECT COALESCE(SUM(burst),0) FROM totals_v2 WHERE day=? AND minute=?) < 60`)
+      .bind(ev.hash, day, day, day, minute),
+    db.prepare(`INSERT INTO totals_v2(day,source,kind,count,minute,burst)
+      SELECT ?,?,'health_v3',1,?,1 WHERE changes()=1
+      ON CONFLICT(day,source,kind) DO UPDATE SET
+        count=count+1,
+        burst=CASE WHEN minute=excluded.minute THEN burst+1 ELSE 1 END,
+        minute=excluded.minute`).bind(day, ev.source, minute),
+    db.prepare(`INSERT INTO incidents_v3(
+        day,source,app_version,incident_type,severity,component,kernel_category,
+        boot_mode,phase,metric_bucket,attempted_action,outcome,occurrence_count,sum_duration_ms
+      )
+      SELECT ?,?,?,?,?,?,?,?,?,?,?,?,1,? WHERE changes()=1
+      ON CONFLICT(day,source,app_version,incident_type,severity,component,kernel_category,boot_mode,phase,metric_bucket,attempted_action,outcome)
+      DO UPDATE SET
+        occurrence_count=occurrence_count+1,
+        sum_duration_ms=sum_duration_ms+excluded.sum_duration_ms`)
+      .bind(
+        day, ev.source, ev.app_version, ev.incident_type, ev.severity, ev.component,
+        ev.kernel_category, ev.boot_mode, ev.phase, ev.metric_bucket,
+        ev.attempted_action, ev.outcome, ev.duration_ms
+      ),
+  ]);
+  if (seen.meta.changes) return new Response(null, { status: 204 });
+  const duplicate = await db.prepare("SELECT 1 AS hit FROM seen WHERE digest=?").bind(ev.hash).first();
+  return new Response(null, { status: duplicate ? 409 : 429 });
+}
+
 const safeCount = (n) => (Number.isSafeInteger(n) && n >= 20 ? n : null);
 
 function prevMonthWindow(now) {
@@ -385,11 +490,72 @@ async function statsV2(db, now) {
   );
 }
 
-async function adminTelemetry(request, env, db) {
+function requireAdmin(request, env) {
   if (!env.ADMIN_TOKEN) return new Response(null, { status: 404 });
   if (request.headers.get("authorization") !== `Bearer ${env.ADMIN_TOKEN}`) {
     return new Response(null, { status: 401 });
   }
+  if (env.ADMIN_EMAILS) {
+    const allowed = env.ADMIN_EMAILS.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+    const actor = (request.headers.get("cf-access-authenticated-user-email") || "").trim().toLowerCase();
+    if (!actor || !allowed.includes(actor)) {
+      return new Response(null, { status: 403 });
+    }
+  }
+  return null;
+}
+
+function validateCatalogueManifest(manifest) {
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return "Manifest must be a JSON object";
+  }
+  if (!Number.isInteger(manifest.schema_version) || manifest.schema_version < 1) {
+    return "Invalid schema_version";
+  }
+  if (!Number.isInteger(manifest.catalogue_version) || manifest.catalogue_version < 1) {
+    return "Invalid catalogue_version";
+  }
+  if (!Array.isArray(manifest.releases) || manifest.releases.length === 0 || manifest.releases.length > 100) {
+    return "releases must be a non-empty array (max 100)";
+  }
+  const seenIds = new Set();
+  for (const rel of manifest.releases) {
+    if (!rel || typeof rel !== "object") return "Invalid release entry";
+    if (typeof rel.release_id !== "string" || !/^[a-z0-9._-]{1,80}$/.test(rel.release_id)) {
+      return "Invalid release_id";
+    }
+    if (seenIds.has(rel.release_id)) return `Duplicate release_id: ${rel.release_id}`;
+    seenIds.add(rel.release_id);
+    if (typeof rel.display_name !== "string" || !rel.display_name.trim() || rel.display_name.length > 120) {
+      return `Invalid display_name for ${rel.release_id}`;
+    }
+    if (!rel.image || typeof rel.image !== "object") return `Missing image for ${rel.release_id}`;
+    if (!Array.isArray(rel.image.mirrors) || rel.image.mirrors.length === 0) {
+      return `Missing mirrors for ${rel.release_id}`;
+    }
+    for (const m of rel.image.mirrors) {
+      let u;
+      try { u = new URL(m); } catch { return `Invalid mirror URL for ${rel.release_id}`; }
+      if (u.protocol !== "https:") return `Non-HTTPS mirror rejected for ${rel.release_id}`;
+      if (/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/i.test(u.hostname)) {
+        return `Private/loopback mirror host rejected for ${rel.release_id}`;
+      }
+    }
+    if (rel.image.sha256 !== undefined && rel.image.sha256 !== null) {
+      if (typeof rel.image.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(rel.image.sha256)) {
+        return `Invalid SHA-256 for ${rel.release_id}`;
+      }
+    }
+    if (rel.status !== undefined && !["active", "disabled", "deprecated", "revoked"].includes(rel.status)) {
+      return `Invalid status for ${rel.release_id}`;
+    }
+  }
+  return null;
+}
+
+async function adminTelemetry(request, env, db) {
+  const denied = requireAdmin(request, env);
+  if (denied) return denied;
   const errors = (await db.prepare(
     `SELECT day, source, app_version, stage, error_code, hw_sig, signature, occurrence_count
      FROM error_aggregates ORDER BY day DESC, occurrence_count DESC LIMIT ?`
@@ -407,9 +573,154 @@ async function adminTelemetry(request, env, db) {
   const boot_compatibility = (await db.prepare(
     "SELECT release_id, mode, verified_count, updated_at FROM boot_compatibility ORDER BY verified_count DESC LIMIT ?"
   ).bind(200).all()).results;
+  const incidents_v3 = (await db.prepare(
+    `SELECT day, source, app_version, incident_type, severity, component, kernel_category,
+            boot_mode, phase, metric_bucket, attempted_action, outcome, occurrence_count, sum_duration_ms
+     FROM incidents_v3 ORDER BY day DESC, occurrence_count DESC LIMIT ?`
+  ).bind(250).all()).results;
   return Response.json(
-    { errors, benchmarks, totals, diagnostics, boot_compatibility },
+    {
+      errors,
+      benchmarks,
+      totals,
+      diagnostics,
+      boot_compatibility,
+      incidents_v3,
+      health_coverage_note: "Counts reflect opt-in events only; missing reports do not imply stability or device health.",
+    },
+    { headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } }
+  );
+}
+
+async function publicCatalogue(db) {
+  const row = await db.prepare(
+    `SELECT revision, manifest_json, signature_b64, published_at
+     FROM catalogue_revisions WHERE status='published' ORDER BY revision DESC LIMIT 1`
+  ).first();
+  if (!row) return new Response(null, { status: 404 });
+  let manifest;
+  try { manifest = JSON.parse(row.manifest_json); } catch { return new Response(null, { status: 500 }); }
+  return Response.json(
+    {
+      revision: row.revision,
+      published_at: row.published_at,
+      signature_b64: row.signature_b64 || null,
+      manifest,
+    },
+    { headers: { "Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff" } }
+  );
+}
+
+async function adminCatalogueList(request, env, db) {
+  const denied = requireAdmin(request, env);
+  if (denied) return denied;
+  const revisions = (await db.prepare(
+    `SELECT revision, status, actor, summary, manifest_json, signature_b64, created_at, published_at
+     FROM catalogue_revisions ORDER BY revision DESC LIMIT ?`
+  ).bind(50).all()).results;
+  return Response.json(
+    { revisions },
+    { headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } }
+  );
+}
+
+async function adminCatalogueDraft(request, env, db, now) {
+  const denied = requireAdmin(request, env);
+  if (denied) return denied;
+  const raw = await readBoundedBody(request, MAX_CATALOGUE_BYTES);
+  if (typeof raw === "number") return new Response(null, { status: raw });
+  let body;
+  try { body = JSON.parse(raw); } catch { return new Response(null, { status: 400 }); }
+  const err = validateCatalogueManifest(body.manifest);
+  if (err) return Response.json({ error: err }, { status: 400, headers: { "Cache-Control": "no-store" } });
+  const actor = cleanStr(
+    request.headers.get("cf-access-authenticated-user-email") || body.actor || "maintainer",
+    64,
+    "maintainer"
+  );
+  const summary = cleanStr(body.summary || "Catalogue draft update", 200, "Catalogue draft update");
+  const maxRow = await db.prepare("SELECT COALESCE(MAX(revision), 0) AS max_rev FROM catalogue_revisions").first();
+  const nextRev = Number(maxRow?.max_rev || 0) + 1;
+  const manifest = { ...body.manifest, catalogue_version: nextRev };
+  const createdAt = now.toISOString();
+  await db.prepare(
+    `INSERT INTO catalogue_revisions(revision, status, actor, summary, manifest_json, signature_b64, created_at, published_at)
+     VALUES(?, 'validated', ?, ?, ?, NULL, ?, NULL)`
+  ).bind(nextRev, actor, summary, JSON.stringify(manifest), createdAt).run();
+  return Response.json(
+    { revision: nextRev, status: "validated", actor, summary, created_at: createdAt },
+    { status: 201, headers: { "Cache-Control": "no-store" } }
+  );
+}
+
+async function adminCataloguePublish(request, env, db, now) {
+  const denied = requireAdmin(request, env);
+  if (denied) return denied;
+  const raw = await readBoundedBody(request, 8192);
+  if (typeof raw === "number") return new Response(null, { status: raw });
+  let body;
+  try { body = JSON.parse(raw); } catch { return new Response(null, { status: 400 }); }
+  if (body.confirm !== true || !Number.isInteger(body.revision) || body.revision < 1) {
+    return Response.json({ error: "Explicit confirm:true and integer revision required" }, { status: 400 });
+  }
+  const target = await db.prepare(
+    "SELECT revision, status, manifest_json FROM catalogue_revisions WHERE revision=?"
+  ).bind(body.revision).first();
+  if (!target) return new Response(null, { status: 404 });
+  if (target.status === "published") return Response.json({ error: "Already published" }, { status: 409 });
+  let manifest;
+  try { manifest = JSON.parse(target.manifest_json); } catch { return new Response(null, { status: 500 }); }
+  const err = validateCatalogueManifest(manifest);
+  if (err) return Response.json({ error: err }, { status: 400 });
+  const sig = optCleanStr(body.signature_b64, 512);
+  const publishedAt = now.toISOString();
+  await db.batch([
+    db.prepare("UPDATE catalogue_revisions SET status='superseded' WHERE status='published'").bind(),
+    db.prepare("UPDATE catalogue_revisions SET status='published', signature_b64=?, published_at=? WHERE revision=?")
+      .bind(sig, publishedAt, body.revision),
+  ]);
+  return Response.json(
+    { revision: body.revision, status: "published", published_at: publishedAt },
     { headers: { "Cache-Control": "no-store" } }
+  );
+}
+
+async function adminCatalogueRollback(request, env, db, now) {
+  const denied = requireAdmin(request, env);
+  if (denied) return denied;
+  const raw = await readBoundedBody(request, 4096);
+  if (typeof raw === "number") return new Response(null, { status: raw });
+  let body;
+  try { body = JSON.parse(raw); } catch { return new Response(null, { status: 400 }); }
+  if (body.confirm !== true || !Number.isInteger(body.target_revision) || body.target_revision < 1) {
+    return Response.json({ error: "Explicit confirm:true and target_revision required" }, { status: 400 });
+  }
+  const source = await db.prepare(
+    "SELECT revision, manifest_json, signature_b64 FROM catalogue_revisions WHERE revision=?"
+  ).bind(body.target_revision).first();
+  if (!source) return new Response(null, { status: 404 });
+  let manifest;
+  try { manifest = JSON.parse(source.manifest_json); } catch { return new Response(null, { status: 500 }); }
+  const maxRow = await db.prepare("SELECT COALESCE(MAX(revision), 0) AS max_rev FROM catalogue_revisions").first();
+  const nextRev = Number(maxRow?.max_rev || 0) + 1;
+  manifest.catalogue_version = nextRev;
+  const actor = cleanStr(
+    request.headers.get("cf-access-authenticated-user-email") || body.actor || "maintainer",
+    64,
+    "maintainer"
+  );
+  const summary = `Rollback to revision ${body.target_revision}`;
+  const ts = now.toISOString();
+  await db.batch([
+    db.prepare("UPDATE catalogue_revisions SET status='superseded' WHERE status='published'").bind(),
+    db.prepare(
+      `INSERT INTO catalogue_revisions(revision, status, actor, summary, manifest_json, signature_b64, created_at, published_at)
+       VALUES(?, 'published', ?, ?, ?, ?, ?, ?)`
+    ).bind(nextRev, actor, summary, JSON.stringify(manifest), optCleanStr(body.signature_b64, 512), ts, ts),
+  ]);
+  return Response.json(
+    { revision: nextRev, rolled_back_from: body.target_revision, status: "published", published_at: ts },
+    { status: 201, headers: { "Cache-Control": "no-store" } }
   );
 }
 
@@ -424,8 +735,23 @@ export default {
       if (url.pathname === "/v2/stats" && request.method === "GET") {
         return await statsV2(env.DB, new Date());
       }
+      if (url.pathname === "/v1/catalogue" && request.method === "GET") {
+        return await publicCatalogue(env.DB);
+      }
       if (url.pathname === "/v2/admin/telemetry" && request.method === "GET") {
         return await adminTelemetry(request, env, env.DB);
+      }
+      if (url.pathname === "/v1/admin/catalogue" && request.method === "GET") {
+        return await adminCatalogueList(request, env, env.DB);
+      }
+      if (url.pathname === "/v1/admin/catalogue/draft" && request.method === "POST") {
+        return await adminCatalogueDraft(request, env, env.DB, new Date());
+      }
+      if (url.pathname === "/v1/admin/catalogue/publish" && request.method === "POST") {
+        return await adminCataloguePublish(request, env, env.DB, new Date());
+      }
+      if (url.pathname === "/v1/admin/catalogue/rollback" && request.method === "POST") {
+        return await adminCatalogueRollback(request, env, env.DB, new Date());
       }
       if (url.pathname === "/v1/events" && request.method === "POST") {
         const event = await parseV1(request);
@@ -436,6 +762,11 @@ export default {
         const event = await parseV2(request);
         if (typeof event === "number") return new Response(null, { status: event });
         return await ingestV2(env.DB, event, new Date());
+      }
+      if (url.pathname === "/v3/events" && request.method === "POST") {
+        const event = await parseV3(request);
+        if (typeof event === "number") return new Response(null, { status: event });
+        return await ingestV3(env.DB, event, new Date());
       }
       return new Response(null, { status: 404 });
     } catch {
@@ -449,6 +780,7 @@ export default {
       env.DB.prepare("DELETE FROM totals WHERE day<date(?,'-3 months')").bind(today),
       env.DB.prepare("DELETE FROM totals_v2 WHERE day<date(?,'-3 months')").bind(today),
       env.DB.prepare("DELETE FROM error_aggregates WHERE day<date(?,'-3 months')").bind(today),
+      env.DB.prepare("DELETE FROM incidents_v3 WHERE day<date(?,'-3 months')").bind(today),
       env.DB.prepare("DELETE FROM hw_monthly WHERE month<strftime('%Y-%m',date(?,'-4 months'))").bind(today),
       env.DB.prepare("DELETE FROM private_monthly WHERE month<strftime('%Y-%m',date(?,'-3 months'))").bind(today),
       env.DB.prepare("DELETE FROM flash_hist WHERE month<strftime('%Y-%m',date(?,'-4 months'))").bind(today)

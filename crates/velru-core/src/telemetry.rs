@@ -11,11 +11,16 @@ use crate::error::{ErrorCode, VelruError};
 /// Managed relative paths on verified Velru USB storage (`ALLOWED_TOP_DIRS` includes `state/`).
 pub const TELEMETRY_PREF_REL: &str = "state/telemetry.json";
 pub const TELEMETRY_QUEUE_REL: &str = "state/telemetry-queue.json";
+pub const TELEMETRY_V3_QUEUE_REL: &str = "state/telemetry-v3-queue.json";
 /// Public Cloudflare Worker v2 ingestion endpoint.
 pub const TELEMETRY_V2_URL: &str = "https://velru-telemetry.pdfworker.workers.dev/v2/events";
+/// Public Cloudflare Worker v3 health-supervisor ingestion endpoint.
+pub const TELEMETRY_V3_URL: &str = "https://velru-telemetry.pdfworker.workers.dev/v3/events";
 
 pub const MAX_TELEMETRY_EVENT_BYTES: usize = 4096;
+pub const MAX_TELEMETRY_V3_BYTES: usize = 2048;
 pub const MAX_QUEUE_EVENTS: usize = 24;
+pub const MAX_V3_RAM_QUEUE: usize = 16;
 pub const MAX_SENT_MILESTONES: usize = 64;
 pub const MAX_TELEMETRY_ATTEMPTS: u8 = 5;
 
@@ -604,4 +609,225 @@ pub fn generate_event_id() -> String {
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     fresh_event_id(out)
+}
+
+/// Allowlisted Telemetry v3 health-supervisor incident payload (`POST /v3/events`, #40).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryEventV3 {
+    pub v: u32,
+    pub event_id: String,
+    pub source: String,
+    pub app_version: String,
+    pub incident_type: String,
+    pub severity: String,
+    pub component: String,
+    pub kernel_category: String,
+    pub boot_mode: String,
+    pub phase: String,
+    pub metric_bucket: String,
+    pub duration_ms: u64,
+    pub attempted_action: String,
+    pub outcome: String,
+}
+
+fn is_valid_metric_bucket(s: &str) -> bool {
+    (2..=32).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Strict client-side validation for [`TelemetryEventV3`] matching Worker `/v3/events`.
+pub fn validate_telemetry_event_v3(ev: &TelemetryEventV3) -> Result<(), VelruError> {
+    if ev.v != 3 {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Telemetry v3 requires v=3",
+        ));
+    }
+    if ev.event_id.len() != 32
+        || !ev
+            .event_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Invalid v3 event_id",
+        ));
+    }
+    if !matches!(ev.source.as_str(), "flasher" | "launcher" | "healthd") {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Unsupported v3 telemetry source",
+        ));
+    }
+    if ev.app_version.is_empty() || ev.app_version.len() > 24 {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Invalid v3 app_version",
+        ));
+    }
+    if !matches!(
+        ev.incident_type.as_str(),
+        "memory_pressure"
+            | "io_pressure"
+            | "cpu_pressure"
+            | "usb_stall"
+            | "usb_disconnect"
+            | "disk_full"
+            | "http_stall"
+            | "ipc_saturated"
+            | "heartbeat_missing"
+            | "kernel_c2h"
+            | "kernel_gpu_reset"
+            | "kernel_usb_io"
+            | "kernel_oom"
+            | "healthy_summary"
+    ) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Unsupported v3 incident_type",
+        ));
+    }
+    if !matches!(ev.severity.as_str(), "info" | "warn" | "critical") {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Unsupported v3 severity",
+        ));
+    }
+    if !matches!(
+        ev.component.as_str(),
+        "healthd" | "http" | "usb_store" | "ipc" | "gui" | "network" | "kernel"
+    ) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Unsupported v3 component",
+        ));
+    }
+    if !matches!(
+        ev.kernel_category.as_str(),
+        "none" | "c2h" | "gpu_reset" | "usb_io" | "oom" | "other"
+    ) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Unsupported v3 kernel_category",
+        ));
+    }
+    if !matches!(ev.boot_mode.as_str(), "normal" | "toram" | "host") {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Unsupported v3 boot_mode",
+        ));
+    }
+    if !matches!(
+        ev.phase.as_str(),
+        "idle" | "preflight" | "downloading" | "verifying" | "publishing" | "booting" | "recovering"
+    ) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Unsupported v3 phase",
+        ));
+    }
+    if !is_valid_metric_bucket(&ev.metric_bucket)
+        || sanitize_telemetry_text(&ev.metric_bucket, 32) != ev.metric_bucket
+    {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Invalid or PII-bearing v3 metric_bucket",
+        ));
+    }
+    if ev.duration_ms > 86_400_000 {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Invalid v3 duration_ms",
+        ));
+    }
+    if !matches!(
+        ev.attempted_action.as_str(),
+        "none"
+            | "notify"
+            | "throttle"
+            | "pause_new_work"
+            | "cooperative_cancel"
+            | "stop_usb_writes"
+            | "mark_unknown"
+    ) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Unsupported v3 attempted_action",
+        ));
+    }
+    if !matches!(
+        ev.outcome.as_str(),
+        "observed" | "mitigated" | "paused" | "cancelled_safely" | "degraded" | "unknown"
+    ) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Unsupported v3 outcome",
+        ));
+    }
+    let bytes = serde_json::to_vec(ev)
+        .map_err(|_| VelruError::new(ErrorCode::PolicyRejected, "Telemetry v3 encoding failed"))?;
+    if bytes.len() > MAX_TELEMETRY_V3_BYTES {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Telemetry v3 event exceeds 2 KiB cap",
+        ));
+    }
+    Ok(())
+}
+
+/// Bounded in-memory queue for Telemetry v3 events (#40).
+/// Consent opt-out or offline mode clears the queue and blocks new enqueues.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryV3Queue {
+    pub consent_enabled: bool,
+    pub offline_mode: bool,
+    pub pending: Vec<TelemetryEventV3>,
+}
+
+impl TelemetryV3Queue {
+    pub fn set_consent(&mut self, enabled: bool) {
+        self.consent_enabled = enabled;
+        if !enabled {
+            self.pending.clear();
+        }
+    }
+
+    pub fn set_offline(&mut self, offline: bool) {
+        self.offline_mode = offline;
+    }
+
+    /// Enqueue a validated v3 event when consent is enabled and not in offline mode.
+    /// Drops oldest when bounded cap (`MAX_V3_RAM_QUEUE`) is reached.
+    pub fn enqueue(&mut self, ev: TelemetryEventV3) -> Result<bool, VelruError> {
+        validate_telemetry_event_v3(&ev)?;
+        if !self.consent_enabled || self.offline_mode {
+            return Ok(false);
+        }
+        if self
+            .pending
+            .iter()
+            .any(|existing| existing.event_id == ev.event_id)
+        {
+            return Ok(false);
+        }
+        if self.pending.len() >= MAX_V3_RAM_QUEUE {
+            self.pending.remove(0);
+        }
+        self.pending.push(ev);
+        Ok(true)
+    }
+
+    /// Preview exact JSON payloads that would be sent, without modifying queue state.
+    pub fn preview_json(&self) -> Result<Vec<String>, VelruError> {
+        self.pending
+            .iter()
+            .map(|ev| {
+                serde_json::to_string_pretty(ev)
+                    .map_err(|_| VelruError::new(ErrorCode::PolicyRejected, "Preview encode failed"))
+            })
+            .collect()
+    }
 }

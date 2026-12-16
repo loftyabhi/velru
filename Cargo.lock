@@ -3486,6 +3486,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "velru-healthd"
+version = "0.2.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "velru-core",
+ "velru-linux",
+]
+
+[[package]]
 name = "velru-linux"
 version = "0.2.1"
 dependencies = [

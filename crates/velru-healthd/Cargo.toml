@@ -1,0 +1,14 @@
+[package]
+name = "velru-healthd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lightweight read-only health supervisor and safe containment daemon for Velru (#40)"
+
+[dependencies]
+velru-core.workspace = true
+velru-linux.workspace = true
+serde.workspace = true
+serde_json.workspace = true

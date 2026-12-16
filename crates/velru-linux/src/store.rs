@@ -309,7 +309,7 @@ impl DownloadSink for LinuxPartSink {
             .as_mut()
             .ok_or_else(|| VelruError::new(ErrorCode::Io, "Staging sink flushed before prepare"))?;
         w.flush()
-            .and_then(|_| w.get_ref().sync_all())
+            .and_then(|_| w.get_ref().sync_data())
             .map_err(|e| VelruError::new(ErrorCode::Io, format!("USB fsync error: {e}")))?;
         Ok(self.written_pos)
     }
