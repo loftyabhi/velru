@@ -84,7 +84,7 @@ def count_downloads(releases):
     total = 0
     for release in releases:
         for asset in release["assets"]:
-            if asset["state"] == "uploaded" and ASSET.fullmatch(asset["name"]):
+            if asset["state"] == "uploaded" and (ASSET.fullmatch(asset["name"]) or LAUNCHER.fullmatch(asset["name"])):
                 key = count(asset["id"])
                 if key not in seen:
                     total += count(asset["download_count"])
@@ -242,7 +242,7 @@ def build(out, read=fetch, endpoint=STATS):
     metrics = [
         ("Images in catalogue", len(rows)),
         ("Verified OS images", validated),
-        ("Release downloads", releases if releases is not None else "0"),
+        ("Release downloads", releases if releases is not None else "—"),
         ("Sessions", monthly.get("sessions") if monthly and monthly.get("sessions") is not None else "Private (<20)"),
         ("OS downloads", monthly.get("downloads") if monthly and monthly.get("downloads") is not None else "Private (<20)"),
         ("USBs flashed", monthly.get("flashes") if monthly and monthly.get("flashes") is not None else "Private (<20)"),
@@ -261,8 +261,11 @@ def build(out, read=fetch, endpoint=STATS):
     html = html.replace("<!-- freshness -->",
                         f'<time datetime="{stamp}">{now:%d %b %Y, %H:%M UTC}</time>{window}')
     out.mkdir(parents=True, exist_ok=True)
-    for filename in ["drive.svg", "style.css", "status.js"]:
+    for filename in ["drive.svg", "style.css", "status.js", "gallery.js"]:
         shutil.copyfile(Path("site") / filename, out / filename)
+    (out / "screenshots").mkdir(exist_ok=True)
+    for image in Path("site/screenshots").glob("*.webp"):
+        shutil.copyfile(image, out / "screenshots" / image.name)
     (out / "index.html").write_text(html)
     (out / "stats.json").write_text(json.dumps(snapshot, allow_nan=False) + "\n")
 

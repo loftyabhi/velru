@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 import hashlib
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,19 @@ from build import aggregate, build, downloads
 
 
 class Snapshot(unittest.TestCase):
+    def test_gallery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            build(out, lambda *_: [])
+            html = (out / "index.html").read_text()
+            self.assertIn('src="gallery.js"', html)
+            self.assertTrue((out / "gallery.js").is_file())
+            images = re.findall(r'src="(screenshots/[^"]+)"', html)
+            self.assertTrue(images)
+            for name in images:
+                self.assertIn(f'href="{name}"', html)
+                self.assertEqual((out / name).read_bytes()[8:12], b"WEBP")
+
     def test_assets(self):
         asset = dict(name="velru-flasher_0.2.0_amd64.deb", state="uploaded", id=5, download_count=23)
         release = dict(draft=False, prerelease=False, assets=[
@@ -43,6 +57,7 @@ class Snapshot(unittest.TestCase):
             self.assertIsNone(data["previous_month"])
             html = (out / "index.html").read_text()
             self.assertNotIn("Unavailable", html)
+            self.assertIn("Release downloads</dt><dd>—</dd>", html)
             self.assertIn("48 hours", html)
             self.assertIn("Debian Live", html)
             self.assertIn("Download source ZIP", html)
@@ -91,7 +106,7 @@ class Snapshot(unittest.TestCase):
             self.assertIn("https://example.invalid/velru-appdir.tar.gz", html)
             self.assertIn('href="https://example.invalid/SHA256SUMS"', html)
             self.assertIn('href="https://example.invalid/SHA256SUMS.sig"', html)
-            self.assertEqual(downloads(lambda *_: [release]), 23)
+            self.assertEqual(downloads(lambda *_: [release]), 27)
             self.assertIn("v0.2.0 · 5.0 MiB", html)
             self.assertNotIn("View build on GitHub", html)
 

@@ -8,12 +8,13 @@
   <meta name="referrer" content="no-referrer">
   <title>Velru — One USB. Every supported OS.</title>
   <link rel="stylesheet" href="style.css">
+  <script src="gallery.js" defer></script>
   <script src="status.js" defer></script>
 </head>
 <body>
 <header>
   <a class="brand" href="./" aria-label="Velru home"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5h5l4 9 4-9h5l-9 15z"/></svg>velru</a>
-  <nav aria-label="Main"><a href="#download">Download</a><a href="#support">Compatibility</a><a href="#stats">Stats</a><a href="#privacy">Privacy</a><a class="repo" href="https://github.com/loftyabhi/velru">GitHub ↗</a></nav>
+  <nav aria-label="Main"><a href="#download">Download</a><a href="#screenshots">Screenshots</a><a href="#support">Compatibility</a><a href="#stats">Stats</a><a href="#privacy">Privacy</a><a class="repo" href="https://github.com/loftyabhi/velru">GitHub ↗</a></nav>
 </header>
 <main>
   <section class="hero">
@@ -21,15 +22,63 @@
       <div class="label">Open-source USB installer</div>
       <h1>One USB.<br>Every <em>supported</em> OS.</h1>
       <p>Keep multiple Linux installers on one drive. Boot Velru to download and verify a new image, or start an installer you’ve already saved.</p>
-      <div class="links"><a class="cta" href="#download">Get Velru <span>→</span></a><a href="https://github.com/loftyabhi/velru/blob/main/docs/USER_GUIDE.md">Read the guide ↗</a><a href="#support">See compatibility ↓</a></div>
+      <div class="links"><a class="cta" href="#download">Get Velru <span>→</span></a><a href="https://github.com/loftyabhi/velru/blob/main/docs/USER_GUIDE.md">Read the guide ↗</a><a href="#screenshots">See screenshots ↓</a></div>
     </div>
     <img src="drive.svg" width="580" height="500" alt="Illustration of a teal Velru USB drive">
   </section>
   <ol>
     <li><h2>Prepare once</h2>Use the USB creator on Linux or Windows. Once the drive is ready, you can add installers without formatting it again.</li>
     <li><h2>Download &amp; verify</h2>Boot the USB and choose a distribution. Velru checks the download against its signed catalogue.</li>
-    <li><h2>Boot the installer</h2>Restart and select a saved image from the Ventoy menu. Choose the destination disk in the installer.</li>
+    <li><h2>Boot the installer</h2>Restart with the USB connected. If Ventoy prompts you, select the saved image. Choose the destination disk in the installer.</li>
   </ol>
+  <section id="screenshots">
+    <div class="label">Development preview</div>
+    <h2>Velru in action</h2>
+    <p>Explore the launcher with sample data, then see Debian’s installer on two virtual machines. Your version may look different.</p>
+    <div class="filters" role="group" aria-label="Filter screenshots" hidden>
+      <button aria-pressed="true" data-filter="all">All</button>
+      <button aria-pressed="false" data-filter="launcher">Launcher</button>
+      <button aria-pressed="false" data-filter="startup">Startup</button>
+      <button aria-pressed="false" data-filter="installer">Installers</button>
+    </div>
+    <div class="gallery">
+      <a href="screenshots/catalogue.webp" data-group="launcher">
+        <img loading="lazy" src="screenshots/catalogue.webp" alt="Dark theme with Debian selected alongside Mint, Ubuntu and Fedora">
+        <span>OS catalogue</span>
+      </a>
+      <a href="screenshots/setup.webp" data-group="launcher">
+        <img loading="lazy" src="screenshots/setup.webp" alt="Language and keyboard selection with a keyboard test field">
+        <span>First-time setup</span>
+      </a>
+      <a href="screenshots/startup.webp" data-group="startup">
+        <img loading="lazy" src="screenshots/startup.webp" alt="Velru splash screen with the option to show boot details">
+        <span>USB startup</span>
+      </a>
+      <a href="screenshots/restart.webp" data-group="launcher">
+        <img loading="lazy" src="screenshots/restart.webp" alt="Fedora selected for the next USB boot with Restart into installer ready">
+        <span>One-time boot</span>
+      </a>
+      <a href="screenshots/uefi.webp" data-group="installer">
+        <img loading="lazy" src="screenshots/uefi.webp" alt="Debian 13 GRUB menu with Install selected">
+        <span>Debian · UEFI</span>
+      </a>
+      <a href="screenshots/bios.webp" data-group="installer">
+        <img loading="lazy" src="screenshots/bios.webp" alt="Debian 13 installer menu in BIOS mode with Install selected">
+        <span>Debian · Legacy BIOS</span>
+      </a>
+    </div>
+    <dialog aria-labelledby="shot-title">
+      <div class="viewer">
+        <div class="toolbar">
+          <strong id="shot-title" aria-live="polite"></strong>
+          <button aria-label="Previous screenshot" data-step="-1">←</button>
+          <button aria-label="Next screenshot" data-step="1">→</button>
+          <button aria-label="Close" autofocus>×</button>
+        </div>
+        <img alt="">
+      </div>
+    </dialog>
+  </section>
   <section id="download">
     <h2>Get Velru</h2>
     <p>Use a 64-bit x86 PC and a spare USB drive with at least 4 GiB of space. We recommend 8 GiB or more for multiple images. <strong>Creating the drive erases all data on it.</strong></p>
