@@ -36,7 +36,10 @@ cd "$work"
 
 export SOURCE_DATE_EPOCH=1796860800
 snapshot=https://snapshot.debian.org/archive/debian/20261210T000000Z/
-verbose_args='boot=live components live-config.noroot nopersistence noresume noprompt systemd.gpt_auto=0'
+# Temporary Ethernet-only containment for #38. Applied before kernel module loading.
+# cfg80211/mac80211 cover the standard wireless stack; rtl8xxxu is explicitly blocked.
+wifi_block='module_blacklist=rtl8xxxu,cfg80211,mac80211'
+verbose_args="boot=live components live-config.noroot nopersistence noresume noprompt systemd.gpt_auto=0 $wifi_block"
 boot_args="$verbose_args quiet splash fbcon=nodefer loglevel=3 systemd.show_status=auto"
 
 lb config --distribution trixie --architecture amd64 --binary-image iso-hybrid \
@@ -69,6 +72,14 @@ for doc in LICENSE THIRD_PARTY_NOTICES.md SECURITY.md; do
 done
 
 echo 'Velru P8 graphical launcher' > config/includes.chroot/etc/velru-build
+
+# Launcher-only feature policy; never modify the host or target installer OS.
+touch config/includes.chroot/etc/velru-wifi-disabled
+mkdir -p config/includes.chroot/etc/NetworkManager/conf.d
+cat > config/includes.chroot/etc/NetworkManager/conf.d/99-velru-ethernet-only.conf << 'EOF'
+[keyfile]
+unmanaged-devices=type:wifi
+EOF
 
 cat > config/includes.chroot/etc/systemd/system/velrud.service << 'EOF'
 [Unit]
@@ -163,6 +174,9 @@ grep -Fq 'Velru launcher (RAM mode - toram)' binary/boot/grub/grub.cfg || {
 grep -q '^timeout 30$' binary/isolinux/isolinux.cfg
 grep -q '^label velru-ram' binary/isolinux/live.cfg
 grep -q '^label velru-verbose' binary/isolinux/live.cfg
+# Validate normal, RAM and diagnostic boot entries carry the kernel block.
+awk -v block="$wifi_block" '/^[[:space:]]*linux[[:space:]]+.*\/live\/vmlinuz/ { n++; if (index($0,block)==0) bad=1 } END { exit (n<3 || bad) }' binary/boot/grub/grub.cfg
+grep -Fq "$wifi_block" binary/isolinux/live.cfg
 test -s binary/boot/grub/velru/boot.png
 mv live-image-amd64.hybrid.iso velru-launcher.iso
 sha256sum velru-launcher.iso | tee SHA256SUMS
