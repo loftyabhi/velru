@@ -16,8 +16,16 @@ Error summaries are derived from typed error codes. The launcher excludes raw lo
 
 - `POST /v1/events` & `GET /v1/stats`: legacy `v1` schema preserved for backward compatibility.
 - `POST /v2/events` & `GET /v2/stats`: ingests PII-free hardware/benchmark/error/boot-compatibility events, exposes rolling 30-day aggregates (`count >= 20`), and exposes permanent `boot_compatibility` (`verified_count >= 5`).
-- `GET /v2/admin/telemetry`: maintainer-only rollup endpoint (`error_aggregates`, `flash_hist`, `totals_v2`, `private_monthly`, `boot_compatibility`) gated on `Authorization: Bearer $ADMIN_TOKEN` (returns 404 when `ADMIN_TOKEN` is unset). Never queried by clients or GitHub Pages.
+- `GET /v2/admin/telemetry`: maintainer-only rollup endpoint (`error_aggregates`, `flash_hist`, `totals_v2`, `private_monthly`, `boot_compatibility`) gated on [verified Access identity](../admin/README.md). Never queried by clients or GitHub Pages.
 
 ## Production deployment
-- Apply updated [schema.sql](schema.sql) in D1 (`wrangler d1 execute velru-telemetry --file=telemetry/schema.sql`), deploy [worker.mjs](worker.mjs), and configure secret `ADMIN_TOKEN` (`wrangler secret put ADMIN_TOKEN`) if using `/v2/admin/telemetry`. Keep Workers Logs disabled.
+- Apply updated [schema.sql](schema.sql) in D1 (`wrangler d1 execute velru-telemetry --file=telemetry/schema.sql`), deploy [worker.mjs](worker.mjs), and configure [Access and signing pins](../admin/README.md). Keep Workers Logs disabled.
 - Scheduled cron (`17 0 * * *` UTC) expires `seen` at 29 days, daily/error tables at 3 months, and monthly hardware/histogram rollups at 4 months. `boot_compatibility` is retained permanently.
+
+Health reports use a separate session opt-in. The monitor holds at most 16
+incidents in RAM. The launcher only POSTs a reviewed event to `/v3/events`
+after a user requests it while online. Withdrawal clears pending incidents.
+The Worker stores deduplication digests and private aggregates, including
+incident category, phase and bounded metric buckets. No raw kernel lines,
+device paths or job IDs enter these events. Only the Access-protected admin
+telemetry endpoint exposes incident counts. Missing reports cannot establish health.

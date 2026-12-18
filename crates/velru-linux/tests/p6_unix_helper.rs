@@ -397,7 +397,7 @@ fn issue_24_helper_rejects_overlapping_power_without_blocking() {
         start.elapsed() < Duration::from_millis(500),
         "SystemPower must fail immediately via try_lock without hanging"
     );
-    assert_eq!(err.code, ErrorCode::Io);
+    assert_eq!(err.code, ErrorCode::HelperBusy);
     assert!(err.message.contains("Helper busy"), "got: {}", err.message);
 
     // Unblock Req 1 cleanly.
@@ -752,7 +752,7 @@ fn issue_33_helper_pause_queue_does_not_block_behind_stalled_transfer() {
         socket_gid: None,
         socket_mode: 0o600,
         io_timeout: Duration::from_secs(10),
-        max_requests: Some(13),
+        max_requests: Some(15),
     };
     let listener_sock = LinuxHelperServer::bind_listener(&cfg).unwrap();
     let http = StallingLoopbackHttp {
@@ -786,6 +786,15 @@ fn issue_33_helper_pause_queue_does_not_block_behind_stalled_transfer() {
     while !stalled_entered.load(Ordering::SeqCst) {
         assert!(spin.elapsed() < Duration::from_secs(3));
         thread::sleep(Duration::from_millis(10));
+    }
+
+    // #38. A list or duplicate runner must not queue behind the stalled stream.
+    for request in [HelperRequest::JobsList, HelperRequest::QueueRunNext] {
+        let err = LinuxHelperClient::new(&sock)
+            .call_with_timeout(request, Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::HelperBusy);
+        assert!(err.message.contains("Helper busy"), "{}", err.message);
     }
 
     // 1. Live stall heartbeat increments via TransferProgress IPC without blocking.
@@ -1163,7 +1172,7 @@ fn issue_24_final_power_boundary_after_unmount_and_disconnect() {
         socket_gid: None,
         socket_mode: 0o600,
         io_timeout: Duration::from_secs(5),
-        max_requests: Some(4),
+        max_requests: Some(7),
     };
     let listener = LinuxHelperServer::bind_listener(&cfg).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1216,7 +1225,115 @@ fn issue_24_final_power_boundary_after_unmount_and_disconnect() {
         Ok(HelperPayload::Ack)
     ));
     assert!(client.call(request(true, 2000)).is_err());
+    for request in [
+        HelperRequest::JobsList,
+        HelperRequest::QueueGet,
+        HelperRequest::QueueRunNext,
+    ] {
+        let error = client.call(request).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyRejected);
+        assert!(error.message.contains("Power action already submitted"));
+    }
     server.join().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_38_incomplete_headers_cannot_grow_workers_without_limit() {
+    use std::io::Read;
+
+    let dir = unique_dir("connection-limit");
+    let sock = dir.join("helper.sock");
+    let cfg = HelperServerConfig {
+        socket_path: sock.clone(),
+        allowed_uids: vec![current_effective_uid()],
+        socket_gid: None,
+        socket_mode: 0o600,
+        io_timeout: Duration::from_secs(5),
+        max_requests: Some(22),
+    };
+    let listener = LinuxHelperServer::bind_listener(&cfg).unwrap();
+    let server = thread::spawn(move || {
+        LinuxHelperServer::serve_listener(
+            listener,
+            &cfg,
+            &StubProbe,
+            &StubMount,
+            &StubScanner,
+            &StubStore,
+            &StubReboot,
+        )
+        .unwrap()
+    });
+    let idle: Vec<_> = (0..16)
+        .map(|_| UnixStream::connect(&sock).unwrap())
+        .collect();
+    let client = LinuxHelperClient::new(&sock);
+    let denied = client.call(HelperRequest::JobsList).unwrap_err();
+    assert_eq!(denied.code, ErrorCode::HelperBusy);
+    assert_eq!(denied.exit_code(), 75);
+    assert!(matches!(
+        client.call(HelperRequest::PauseActiveTransfer),
+        Ok(HelperPayload::Ack)
+    ));
+    assert!(matches!(
+        client.call(HelperRequest::TransferProgress),
+        Ok(HelperPayload::Progress { .. })
+    ));
+    assert!(matches!(
+        client.call(HelperRequest::Doctor),
+        Ok(HelperPayload::Doctor(_))
+    ));
+    // Cancellation was admitted and the normal USB identity check still ran.
+    let cancel = client
+        .call(HelperRequest::CancelJob {
+            job_id: "job-1".into(),
+        })
+        .unwrap_err();
+    assert_eq!(cancel.code, ErrorCode::UsbIdentityMissing);
+    // Finish a real request on an admitted socket and wait for its worker to exit.
+    let mut admitted = idle.into_iter().next().unwrap();
+    velru_core::ipc::write_framed_json(
+        &mut admitted,
+        &velru_core::ipc::HelperRequestEnvelope {
+            schema_version: velru_core::ipc::HELPER_IPC_SCHEMA_VERSION,
+            request: HelperRequest::TransferProgress,
+        },
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    admitted.read_to_end(&mut response).unwrap();
+    assert!(!response.is_empty());
+    assert!(matches!(
+        LinuxHelperClient::new(sock).call(HelperRequest::TransferProgress),
+        Ok(HelperPayload::Progress { .. })
+    ));
+    server.join().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_38_partial_response_does_not_restart_client_deadline() {
+    let dir = unique_dir("dribble");
+    let sock = dir.join("helper.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let server = thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        velru_core::ipc::read_framed_bytes(&mut peer).unwrap();
+        for byte in [0, 0, 0, 8, b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h'] {
+            if peer.write_all(&[byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+    });
+    let start = std::time::Instant::now();
+    let err = LinuxHelperClient::new(sock)
+        .call_with_timeout(HelperRequest::TransferProgress, Duration::from_millis(200))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NetworkTimeout);
+    assert!(start.elapsed() < Duration::from_millis(550));
+    server.join().unwrap();
     fs::remove_dir_all(dir).unwrap();
 }

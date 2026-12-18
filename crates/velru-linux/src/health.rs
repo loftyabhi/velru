@@ -26,7 +26,7 @@ pub const MAX_COALESCED_ALERTS: usize = 32;
 /// Maximum IPC frame size for `velru-healthd` control socket.
 pub const MAX_HEALTH_IPC_BYTES: usize = 32 * 1024;
 /// Default runtime socket path for `velru-healthd`.
-pub const DEFAULT_HEALTH_SOCKET: &str = "/run/velru-healthd.sock";
+pub const DEFAULT_HEALTH_SOCKET: &str = "/run/velru-health/health.sock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -321,13 +321,14 @@ impl HealthSupervisor {
                         component: HealthComponent::Healthd,
                         severity: "warn".into(),
                         evidence: "Helper heartbeat missing or timed out".into(),
-                        recommended_action: "Wait for active operation or inspect system status".into(),
+                        recommended_action: "Wait for active operation or inspect system status"
+                            .into(),
                         action: ContainmentAction::MarkUnknown,
                         outcome: "unknown".into(),
                         coalesced_count: 1,
                     },
                 );
-            } else if sample.mem_available_kib.is_none() {
+            } else {
                 status = HealthStatus::Unknown;
                 action = ContainmentAction::MarkUnknown;
             }
@@ -356,7 +357,8 @@ impl HealthSupervisor {
                     component: HealthComponent::UsbStore,
                     severity: "critical".into(),
                     evidence: "USB target unavailable or read-only".into(),
-                    recommended_action: "Reconnect USB drive; last durable checkpoint preserved".into(),
+                    recommended_action: "Reconnect USB drive; last durable checkpoint preserved"
+                        .into(),
                     action: ContainmentAction::StopUsbWrites,
                     outcome: "paused".into(),
                     coalesced_count: 1,
@@ -382,7 +384,8 @@ impl HealthSupervisor {
                     component: HealthComponent::UsbStore,
                     severity: "critical".into(),
                     evidence: "USB free space below safe reserve".into(),
-                    recommended_action: "Remove an unused ISO from library before new downloads".into(),
+                    recommended_action: "Remove an unused ISO from library before new downloads"
+                        .into(),
                     action: ContainmentAction::StopUsbWrites,
                     outcome: "paused".into(),
                     coalesced_count: 1,
@@ -410,7 +413,10 @@ impl HealthSupervisor {
             throttle_background = true;
             if mem_crit {
                 status = HealthStatus::Critical;
-                if sample.in_safe_checkpoint && !sample.in_commit_boundary {
+                if sample.in_safe_checkpoint
+                    && !sample.in_commit_boundary
+                    && !sample.commit_or_power_unresolved
+                {
                     if let Some(job_id) = &sample.active_job_id {
                         cooperative_cancel_job_id = Some(job_id.clone());
                         action = ContainmentAction::CooperativeCancel;
@@ -453,8 +459,36 @@ impl HealthSupervisor {
             || sample
                 .psi_io
                 .is_some_and(|p| p.some_avg10 >= self.config.psi_warn_avg10);
+        let cpu_high = sample
+            .psi_cpu
+            .is_some_and(|p| p.some_avg10 >= self.config.psi_crit_avg10);
+        if self.bump_streak("cpu_pressure", cpu_high) >= self.config.sustained_window {
+            any_issue = true;
+            throttle_background = true;
+            if status == HealthStatus::Healthy {
+                status = HealthStatus::Elevated;
+            }
+            self.emit_coalesced(
+                "cpu_pressure",
+                now,
+                HealthAlert {
+                    incident_type: "cpu_pressure".into(),
+                    component: HealthComponent::Healthd,
+                    severity: "warn".into(),
+                    evidence: "Sustained CPU contention".into(),
+                    recommended_action: "Wait for current work to finish".into(),
+                    action: ContainmentAction::Throttle,
+                    outcome: "observed".into(),
+                    coalesced_count: 1,
+                },
+            );
+        }
         let io_streak = self.bump_streak("io_pressure", io_high);
         if io_high && io_streak >= self.config.sustained_window {
+            pause_new_work |= sample.usb_progress_stalled
+                || sample
+                    .psi_io
+                    .is_some_and(|p| p.some_avg10 >= self.config.psi_crit_avg10);
             any_issue = true;
             throttle_background = true;
             if status == HealthStatus::Healthy {
@@ -471,7 +505,8 @@ impl HealthSupervisor {
                     component: HealthComponent::UsbStore,
                     severity: "warn".into(),
                     evidence: "Sustained USB I/O pressure or write stall".into(),
-                    recommended_action: "Background transfers throttled to preserve responsiveness".into(),
+                    recommended_action: "Background transfers throttled to preserve responsiveness"
+                        .into(),
                     action: ContainmentAction::Throttle,
                     outcome: "mitigated".into(),
                     coalesced_count: 1,
@@ -508,8 +543,26 @@ impl HealthSupervisor {
         let ipc_sat = sample
             .ipc_occupancy_pct
             .is_some_and(|p| p >= self.config.ipc_saturated_pct);
+        let ipc_sat = ipc_sat
+            || sample
+                .http_worker_occupancy_pct
+                .is_some_and(|v| v >= self.config.ipc_saturated_pct);
         let ipc_streak = self.bump_streak("ipc_saturated", ipc_sat);
         if ipc_sat && ipc_streak >= self.config.sustained_window {
+            self.emit_coalesced(
+                "ipc_saturated",
+                now,
+                HealthAlert {
+                    incident_type: "ipc_saturated".into(),
+                    component: HealthComponent::Ipc,
+                    severity: "warn".into(),
+                    evidence: "Helper or HTTP worker capacity nearly exhausted".into(),
+                    recommended_action: "Wait before retrying".into(),
+                    action: ContainmentAction::Throttle,
+                    outcome: "observed".into(),
+                    coalesced_count: 1,
+                },
+            );
             any_issue = true;
             throttle_background = true;
             if status == HealthStatus::Healthy {
@@ -554,6 +607,36 @@ impl HealthSupervisor {
             );
         }
 
+        if sample.gui_alive == Some(false) {
+            any_issue = true;
+            if status == HealthStatus::Healthy {
+                status = HealthStatus::Unknown;
+            }
+            self.emit_coalesced(
+                "gui",
+                now,
+                HealthAlert {
+                    incident_type: "heartbeat_missing".into(),
+                    component: HealthComponent::Gui,
+                    severity: "warn".into(),
+                    evidence: "GUI updates missing".into(),
+                    recommended_action: "Check the display and helper status".into(),
+                    action: ContainmentAction::Notify,
+                    outcome: "unknown".into(),
+                    coalesced_count: 1,
+                },
+            );
+        }
+        if status == HealthStatus::Healthy
+            && (sample.gui_alive.is_none()
+                || sample.psi_memory.is_none()
+                || sample.psi_cpu.is_none()
+                || sample.psi_io.is_none()
+                || sample.ipc_occupancy_pct.is_none()
+                || sample.http_worker_occupancy_pct.is_none())
+        {
+            status = HealthStatus::Unknown;
+        }
         // Hysteresis recovery: clear alerts only after sustained healthy samples.
         if !any_issue {
             self.healthy_streak = self.healthy_streak.saturating_add(1);
@@ -564,7 +647,7 @@ impl HealthSupervisor {
             self.healthy_streak = 0;
         }
 
-        let recommended_sample_interval_ms = if any_issue {
+        let recommended_sample_interval_ms = if any_issue || sample.active_job_id.is_some() {
             MIN_SAMPLE_INTERVAL.as_millis() as u64
         } else {
             MAX_SAMPLE_INTERVAL.as_millis() as u64
@@ -623,11 +706,18 @@ pub fn parse_psi_pressure(raw: &str) -> Option<PsiMetrics> {
 /// Classify a single kernel log line into a coarse allowlisted category without storing raw text.
 pub fn classify_kernel_line(line: &str) -> Option<KernelCategory> {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("c2h") && (lower.contains("rtw") || lower.contains("rtl") || lower.contains("timed out")) {
+    if lower.contains("c2h content:")
+        || lower.contains("c2h")
+            && (lower.contains("rtw") || lower.contains("rtl") || lower.contains("timed out"))
+    {
         Some(KernelCategory::C2h)
-    } else if lower.contains("gpu") && (lower.contains("reset") || lower.contains("hang") || lower.contains("ring")) {
+    } else if lower.contains("gpu")
+        && (lower.contains("reset") || lower.contains("hang") || lower.contains("ring"))
+    {
         Some(KernelCategory::GpuReset)
-    } else if lower.contains("usb") && (lower.contains("i/o error") || lower.contains("disconnect") || lower.contains("reset")) {
+    } else if lower.contains("usb")
+        && (lower.contains("i/o error") || lower.contains("disconnect") || lower.contains("reset"))
+    {
         Some(KernelCategory::UsbIo)
     } else if lower.contains("out of memory") || lower.contains("oom-killer") {
         Some(KernelCategory::Oom)
@@ -719,6 +809,7 @@ pub enum HealthIpcRequest {
     AckAlerts,
     SetOfflineMode { offline: bool },
     SetTelemetryConsent { enabled: bool },
+    Delivered { event_id: String },
     PreviewTelemetryV3,
 }
 
@@ -752,14 +843,21 @@ pub fn parse_health_ipc_request(reader: &mut impl Read) -> Result<HealthIpcReque
             "Health IPC request exceeds 32 KiB limit",
         ));
     }
-    let val: serde_json::Value = serde_json::from_slice(&buf)
-        .map_err(|e| VelruError::new(ErrorCode::PolicyRejected, format!("Invalid health IPC: {e}")))?;
+    let val: serde_json::Value = serde_json::from_slice(&buf).map_err(|e| {
+        VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("Invalid health IPC: {e}"),
+        )
+    })?;
     let Some(obj) = val.as_object() else {
-        return Err(VelruError::new(ErrorCode::PolicyRejected, "Health IPC must be a JSON object"));
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Health IPC must be a JSON object",
+        ));
     };
     let expected_keys = match obj.get("op").and_then(|v| v.as_str()) {
         Some("status" | "ack_alerts" | "preview_telemetry_v3") => 1,
-        Some("set_offline_mode" | "set_telemetry_consent") => 2,
+        Some("set_offline_mode" | "set_telemetry_consent" | "delivered") => 2,
         _ => {
             return Err(VelruError::new(
                 ErrorCode::PolicyRejected,
@@ -773,6 +871,37 @@ pub fn parse_health_ipc_request(reader: &mut impl Read) -> Result<HealthIpcReque
             "Unexpected fields in health IPC request",
         ));
     }
-    serde_json::from_value(val)
-        .map_err(|e| VelruError::new(ErrorCode::PolicyRejected, format!("Invalid health IPC: {e}")))
+    serde_json::from_value(val).map_err(|e| {
+        VelruError::new(
+            ErrorCode::PolicyRejected,
+            format!("Invalid health IPC: {e}"),
+        )
+    })
+}
+
+// Only the existing privileged helper opens kmsg. No raw bytes cross IPC.
+pub(crate) fn kernel_reader() -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/kmsg")
+        .ok()
+}
+pub(crate) fn read_kernel(reader: Option<&mut fs::File>) -> Option<String> {
+    let reader = reader?;
+    let mut buf = [0; 8192];
+    for _ in 0..MAX_KERNEL_LINES_PER_TICK {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(cat) = classify_kernel_line(&String::from_utf8_lossy(&buf[..n])) {
+                    return Some(cat.as_str().to_owned());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => return None,
+        }
+    }
+    Some("none".into())
 }

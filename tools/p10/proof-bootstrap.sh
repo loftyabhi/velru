@@ -7,7 +7,7 @@ install -m 0755 /repo/tools/p10/guest-p10-graphical.sh "$root/usr/local/bin/p10-
 cat > "$root/etc/systemd/system/velru-test.service" <<'EOF'
 [Unit]
 Description=Disposable graphical VM checks
-After=velrud.service
+After=velrud.service velru-healthd.service NetworkManager.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/p10-guest

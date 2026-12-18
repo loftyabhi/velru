@@ -19,6 +19,9 @@ export component AppWindow inherits Window {
     min-height: 500px;
     background: Theme.bg;
 
+    in property <string> startup-message;
+    in property <bool> startup-retry;
+    callback retry-startup();
     property <bool> compact-nav: root.width < 880px;
 
     // Keep std-widgets aligned with manual Light/Dark theme switch
@@ -31,6 +34,7 @@ export component AppWindow inherits Window {
     in-out property <bool> dark-mode <=> Theme.dark;
 
     VerticalLayout {
+        visible: root.startup-message == "";
         spacing: 0px;
         padding: 0px;
 
@@ -298,7 +302,7 @@ export component AppWindow inherits Window {
                     }
 
                     Text {
-                        text: "USB free: " + AppData.usb-free-label;
+                        text: AppData.diag-boot-mode + "  ·  USB free: " + AppData.usb-free-label;
                         font-size: 12px;
                         color: Theme.ink;
                         vertical-alignment: center;
@@ -327,5 +331,23 @@ export component AppWindow inherits Window {
     if AppData.active-modal != "none": ModalOverlay {
         width: parent.width;
         height: parent.height;
+    }
+
+    if root.startup-message != "": VerticalLayout {
+        alignment: center;
+        spacing: 16px;
+        Text {
+            text: root.startup-message;
+            color: Theme.ink;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.startup-retry: HorizontalLayout {
+            alignment: center;
+            VelruButton {
+                label: "Retry";
+                clicked => { root.retry-startup(); }
+            }
+        }
     }
 }

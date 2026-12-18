@@ -111,3 +111,12 @@ CREATE TABLE IF NOT EXISTS catalogue_revisions (
     created_at TEXT NOT NULL,
     published_at TEXT
 );
+
+-- Supersede only when the conditional publish actually updated a row.
+CREATE TRIGGER IF NOT EXISTS catalogue_publish
+AFTER UPDATE OF status ON catalogue_revisions
+WHEN NEW.status='published'
+BEGIN
+    UPDATE catalogue_revisions SET status='superseded'
+    WHERE status='published' AND revision<>NEW.revision;
+END;

@@ -206,6 +206,31 @@ def compat_cell(vm_tested, community_count):
     return '<td>—</td>'
 
 
+def validate_release(latest, expected):
+    tag = latest["tag_name"]
+    if (latest["draft"] or latest["prerelease"] or not latest.get("published_at")
+            or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or expected and expected != tag):
+        raise ValueError("Release is missing, stale or unpublished")
+    version = tag[1:]
+    names = set()
+    for asset in latest["assets"]:
+        if asset["state"] != "uploaded":
+            continue
+        name = asset["name"]
+        if (name in names or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name)
+                or asset["browser_download_url"] != f"{RELEASES_URL}/download/{tag}/{name}"
+                or count(asset["size"]) <= 0):
+            raise ValueError("Invalid release asset")
+        if any(pattern.fullmatch(name) for *_, pattern in INSTALLER_SPECS):
+            if not (ASSET.fullmatch(name) or LAUNCHER.fullmatch(name)) or re.search(r"\d+\.\d+\.\d+", name)[0] != version:
+                raise ValueError("Mismatched installer version")
+        names.add(name)
+    if not {f"velru-launcher-{version}-amd64.iso", f"velru-flasher-{version}-windows-x86_64.zip",
+            f"velru-flasher_{version}_amd64.deb", "SHA256SUMS", "SHA256SUMS.sig",
+            "velru-release-manifest.json", "velru-release-manifest.json.sig"} <= names:
+        raise ValueError("Incomplete published release")
+
+
 def build(out, read=fetch, endpoint=STATS):
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     stamp = now.isoformat()
@@ -214,6 +239,10 @@ def build(out, read=fetch, endpoint=STATS):
     except (OSError, ValueError, TypeError, KeyError):
         monthly = None
     release_items = published_releases(read)
+    if os.getenv("REQUIRE_RELEASE") == "1":
+        if not release_items or monthly is None:
+            raise ValueError("Missing published release or statistics, preserving previous site")
+        validate_release(release_items[0], os.getenv("EXPECTED_RELEASE"))
     releases = count_downloads(release_items)
     catalogue = json.loads(Path("catalogue/catalogue.json").read_text())
     dynamic_compat = (monthly or {}).get("boot_compatibility") or {}

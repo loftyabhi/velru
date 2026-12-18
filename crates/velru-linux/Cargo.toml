@@ -14,7 +14,6 @@ serde_json.workspace = true
 libc.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
-idna.workspace = true
 url.workspace = true
 ureq.workspace = true
-nix = { version = "0.29", features = ["signal", "fs", "poll"] }
+nix = { version = "0.29", features = ["signal", "fs", "poll", "socket"] }

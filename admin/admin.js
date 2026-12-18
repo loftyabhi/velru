@@ -1,8 +1,8 @@
 "use strict";
 
 const state = {
-  workerUrl: "https://velru-telemetry.pdfworker.workers.dev",
-  token: "",
+  workerUrl: location.origin,
+  connected: false,
   telemetry: null,
   revisions: [],
   draftManifest: {
@@ -54,14 +54,13 @@ function makeCell(text) {
 function authHeaders() {
   return {
     "content-type": "application/json",
-    authorization: `Bearer ${state.token}`,
   };
 }
 
 async function apiGet(path) {
   const res = await fetch(`${state.workerUrl}${path}`, {
     method: "GET",
-    headers: { authorization: `Bearer ${state.token}` },
+    redirect: "error",
   });
   if (!res.ok) throw new Error(`HTTP ${res.status} on ${path}`);
   return res.json();
@@ -70,7 +69,7 @@ async function apiGet(path) {
 async function apiPost(path, body) {
   const res = await fetch(`${state.workerUrl}${path}`, {
     method: "POST",
-    headers: authHeaders(),
+    headers: authHeaders(), redirect: "error",
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
@@ -202,7 +201,18 @@ function renderTelemetry() {
   }
 }
 
+$("import").addEventListener("click", () => {
+  try {
+    const data = JSON.parse($("manifest").value);
+    if (!Array.isArray(data.releases) || !data.releases.every(r => typeof r?.image?.sha256 === "string"))
+      throw new Error("Provide complete release metadata");
+    state.draftManifest = data;
+    renderCatalogue();
+  } catch (e) { setBanner(e.message,true); }
+});
+
 function renderCatalogue() {
+  $("manifest").value = JSON.stringify(state.draftManifest,null,2);
   const catBody = $("cat-tbody");
   const releases = state.draftManifest.releases || [];
   if (!releases.length) {
@@ -222,9 +232,9 @@ function renderCatalogue() {
       const revBtn = document.createElement("button");
       revBtn.type = "button";
       revBtn.className = "btn small";
-      revBtn.textContent = rel.status === "revoked" ? "Enable" : "Revoke";
+      revBtn.textContent = "Remove";
       revBtn.addEventListener("click", () => {
-        state.draftManifest.releases[idx].status = rel.status === "revoked" ? "active" : "revoked";
+        state.draftManifest.releases.splice(idx,1);
         renderCatalogue();
       });
 
@@ -249,14 +259,14 @@ function renderCatalogue() {
     for (const rev of state.revisions) {
       const tr = document.createElement("tr");
       const actTd = document.createElement("td");
-      if (rev.status === "validated") {
+      if (rev.status === "validated" && rev === state.revisions[0]) {
         const pubBtn = document.createElement("button");
         pubBtn.type = "button";
         pubBtn.className = "btn small primary";
         pubBtn.textContent = "Publish";
         pubBtn.addEventListener("click", () => openPublishDialog(rev.revision));
         actTd.appendChild(pubBtn);
-      } else if (rev.status === "superseded" || rev.status === "published") {
+      } else if (rev.status === "superseded") {
         const rbBtn = document.createElement("button");
         rbBtn.type = "button";
         rbBtn.className = "btn small";
@@ -283,7 +293,6 @@ function renderCatalogue() {
 function loadEntryIntoForm(rel) {
   $("f-id").value = rel.release_id || "";
   $("f-name").value = rel.display_name || "";
-  $("f-status").value = rel.status || "active";
   $("f-mirrors").value = (rel.image?.mirrors || []).join("\n");
   $("f-sha256").value = rel.image?.sha256 || "";
   $("form-error").hidden = true;
@@ -292,7 +301,6 @@ function loadEntryIntoForm(rel) {
 function validateEntryForm() {
   const release_id = $("f-id").value.trim();
   const display_name = $("f-name").value.trim();
-  const status = $("f-status").value;
   const mirrors = $("f-mirrors").value
     .split(/\r?\n/)
     .map((s) => s.trim())
@@ -310,13 +318,16 @@ function validateEntryForm() {
       return `Private/loopback mirror rejected: ${u.hostname}`;
     }
   }
-  if (sha256 && !/^[0-9a-f]{64}$/.test(sha256)) return "SHA-256 must be 64 hex characters.";
+  if (!/^[0-9a-f]{64}$/.test(sha256)) return "SHA-256 must be 64 hex characters.";
 
+  const existing = state.draftManifest.releases.find(r => r.release_id === release_id);
+  if (!existing) return "Add new releases in the complete manifest editor with publisher verification and compatibility metadata.";
   return {
+    ...existing,
     release_id,
     display_name,
-    status,
     image: {
+      ...existing.image,
       mirrors,
       ...(sha256 ? { sha256 } : {}),
     },
@@ -324,6 +335,8 @@ function validateEntryForm() {
 }
 
 function openPublishDialog(rev) {
+  if (!state.connected) return;
+  $("sign-input").value = state.revisions.find(r => r.revision === rev).manifest_json;
   state.pendingPublishRev = rev;
   $("pub-summary").textContent = `Publishing revision r${rev} makes it live on /v1/catalogue.`;
   $("pub-confirm").checked = false;
@@ -332,8 +345,8 @@ function openPublishDialog(rev) {
 }
 
 async function rollbackToRevision(targetRev) {
-  if (!state.token) {
-    setBanner("Connect with ADMIN_TOKEN to rollback live revisions.", true);
+  if (!state.connected) {
+    setBanner("Connect via Cloudflare Access to rollback live revisions.", true);
     return;
   }
   try {
@@ -341,7 +354,7 @@ async function rollbackToRevision(targetRev) {
       target_revision: targetRev,
       confirm: true,
     });
-    setBanner(`Published monotonic rollback revision r${res.revision} (from r${targetRev}).`);
+    setBanner(`Prepared unsigned rollback draft r${res.revision} (from r${targetRev}).`);
     await refreshFromWorker();
   } catch (err) {
     setBanner(`Rollback failed: ${err.message}`, true);
@@ -349,12 +362,7 @@ async function rollbackToRevision(targetRev) {
 }
 
 async function refreshFromWorker() {
-  state.workerUrl = $("worker-url").value.trim().replace(/\/+$/, "");
-  state.token = $("admin-token").value.trim();
-  if (!state.workerUrl || !state.token) {
-    setBanner("Enter Worker URL and ADMIN_TOKEN, or click Load Demo.", true);
-    return;
-  }
+  state.connected = false;
   setBanner("");
   setConnBadge("Connecting…", "warn");
   try {
@@ -362,6 +370,7 @@ async function refreshFromWorker() {
       apiGet("/v2/admin/telemetry"),
       apiGet("/v1/admin/catalogue"),
     ]);
+    state.connected = true;
     state.telemetry = telemetry;
     state.revisions = cat.revisions || [];
     if (state.revisions.length > 0) {
@@ -379,6 +388,7 @@ async function refreshFromWorker() {
 }
 
 function loadDemoSnapshot() {
+  state.connected = false;
   state.telemetry = {
     totals: [
       { day: "2026-12-16", source: "launcher", kind: "session", count: 42 },
@@ -461,7 +471,7 @@ function loadDemoSnapshot() {
     },
   ];
   setConnBadge("Demo Mode", "warn");
-  setBanner("Loaded offline demo snapshot. Connect with ADMIN_TOKEN to manage live data.");
+  setBanner("Loaded offline demo snapshot. Connect via Cloudflare Access to manage live data.");
   renderTelemetry();
   renderCatalogue();
 }
@@ -535,14 +545,14 @@ $("entry-form").addEventListener("submit", (e) => {
 });
 
 $("btn-save-draft").addEventListener("click", async () => {
-  if (!state.token) {
-    setBanner("Connect with ADMIN_TOKEN to save a validated draft to the Worker.", true);
+  if (!state.connected) {
+    setBanner("Connect via Cloudflare Access to save a validated draft to the Worker.", true);
     return;
   }
   try {
     const res = await apiPost("/v1/admin/catalogue/draft", {
       summary: "Admin panel draft update",
-      manifest: state.draftManifest,
+      manifest: JSON.parse($("manifest").value),
     });
     setBanner(`Saved validated draft revision r${res.revision}.`);
     await refreshFromWorker();
@@ -563,7 +573,7 @@ $("btn-publish-rev").addEventListener("click", () => {
 $("pub-cancel").addEventListener("click", () => $("publish-dialog").close());
 $("publish-dialog").querySelector("form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!$("pub-confirm").checked || !state.pendingPublishRev) return;
+  if (!state.connected || !$("pub-confirm").checked || !state.pendingPublishRev) return;
   try {
     await apiPost("/v1/admin/catalogue/publish", {
       revision: state.pendingPublishRev,

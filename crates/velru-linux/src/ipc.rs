@@ -5,13 +5,14 @@
 
 use nix::poll::{poll, PollFd, PollFlags};
 use std::fs;
-use std::os::fd::AsFd;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{chown, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use velru_core::app::{
     claim_next_queued_download, execute_claimed_queued_download, finish_queued_job_step,
@@ -31,6 +32,131 @@ use velru_core::ports::{
 use crate::gpgv::LinuxGpgvVerifier;
 use crate::http::LinuxHttpAdapter;
 use crate::peer_cred::peer_credentials;
+
+// Bound even clients that connect but never send a complete header.
+const MAX_CONNECTIONS: usize = 16;
+const CONTROL_RESERVE: usize = 4;
+
+struct ConnectionSlot<'a>(&'a AtomicUsize);
+
+impl<'a> ConnectionSlot<'a> {
+    fn acquire(count: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(count))
+    }
+}
+
+impl Drop for ConnectionSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+// Allow short overlapping startup probes, but never wait out a transfer.
+// Only applies before dispatch. A claimed job must still finalize durably.
+fn admit<'a, T>(
+    lock: &'a Mutex<T>,
+    arrived: Instant,
+    submitted: &AtomicBool,
+) -> Option<std::sync::MutexGuard<'a, T>> {
+    loop {
+        match lock.try_lock() {
+            // Power submission owns both locks. Check after acquisition so
+            // even requests already waiting cannot remount the data volume.
+            Ok(guard) => return (!submitted.load(Ordering::SeqCst)).then_some(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if arrived.elapsed() >= Duration::from_millis(200) {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+// A per-syscall timeout alone lets a dribbling peer retain a slot forever.
+struct FrameIo<'a> {
+    socket: &'a UnixStream,
+    start: Instant,
+    budget: Duration,
+    cancelled: Option<&'a AtomicBool>,
+}
+
+/// One elapsed deadline for all reads and writes on a local control exchange.
+pub fn control_io(socket: &UnixStream, budget: Duration) -> impl Read + Write + '_ {
+    FrameIo {
+        socket,
+        start: Instant::now(),
+        budget,
+        cancelled: None,
+    }
+}
+
+impl FrameIo<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        let left = self.budget.saturating_sub(self.start.elapsed());
+        if left.is_zero() || self.cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(left)
+    }
+}
+
+impl Read for FrameIo<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let left = self.remaining()?;
+            self.socket
+                .set_read_timeout(Some(if self.cancelled.is_some() {
+                    left.min(Duration::from_millis(100))
+                } else {
+                    left
+                }))?;
+            match self.socket.read(buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+impl Write for FrameIo<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some(self.remaining()?))?;
+        self.socket.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Same non-blocking backlog admission for the supervisor and privileged helper.
+pub fn connect_local(path: &Path) -> io::Result<UnixStream> {
+    use nix::sys::socket::{connect, socket, AddressFamily, SockFlag, SockType, UnixAddr};
+    let fd = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        None,
+    )?;
+    // Linux AF_UNIX returns EAGAIN immediately for a full listen backlog.
+    connect(fd.as_raw_fd(), &UnixAddr::new(path)?)?;
+    let socket = UnixStream::from(fd);
+    socket.set_nonblocking(false)?;
+    Ok(socket)
+}
 
 /// Default privileged helper Unix socket path on live Velru runtime.
 pub const DEFAULT_HELPER_SOCKET: &str = "/run/velru/helper.sock";
@@ -222,6 +348,10 @@ impl LinuxHelperServer {
         // Only the claim owner may publish or retire the active ID. Progress
         // samples are advisory. The persisted queue is the only pause latch.
         let queue_mutex = Mutex::new(None::<String>);
+        let connections = AtomicUsize::new(0);
+        let reserve = AtomicUsize::new(0);
+        let hold_until = Mutex::new(Instant::now());
+        let kernel = Mutex::new(crate::health::kernel_reader());
         let mut handled: u64 = 0;
 
         std::thread::scope(|scope| {
@@ -237,9 +367,26 @@ impl LinuxHelperServer {
                 handled = handled.saturating_add(1);
                 let is_last = config.max_requests.is_some_and(|m| handled >= m);
 
+                let hold = &hold_until;
+                let logs = &kernel;
+                let occupancy = &connections;
                 let single_flight_ref = &single_flight;
                 let queue_mutex_ref = &queue_mutex;
-                scope.spawn(move || {
+                let arrived = Instant::now();
+                let normal = ConnectionSlot::acquire(&connections, MAX_CONNECTIONS);
+                let reserved = normal.is_none();
+                let Some(slot) =
+                    normal.or_else(|| ConnectionSlot::acquire(&reserve, CONTROL_RESERVE))
+                else {
+                    // Never block accept on a peer that may not read a response.
+                    drop(stream);
+                    if is_last {
+                        break;
+                    }
+                    continue;
+                };
+                let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _slot = slot;
                     let _ = stream.set_read_timeout(Some(config.io_timeout));
                     let _ = stream.set_write_timeout(Some(config.io_timeout));
 
@@ -272,11 +419,55 @@ impl LinuxHelperServer {
                         return;
                     }
 
-                    let arrived = std::time::Instant::now();
-                    let response = match read_framed_bytes(&mut stream)
+                    let reject = |stream: &mut UnixStream| {
+                        let error = if controls.power_submitted.load(Ordering::SeqCst) {
+                            VelruError::new(ErrorCode::PolicyRejected, "Power action already submitted")
+                        } else {
+                            VelruError::new(ErrorCode::HelperBusy, "Helper busy. Retry when the current operation finishes.").with_hint("No operation started. Retry shortly.")
+                        };
+                        let _ = write_framed_json(stream, &HelperResponseEnvelope::Err {
+                            schema_version: HELPER_IPC_SCHEMA_VERSION, error,
+                        });
+                    };
+                    let budget = config.io_timeout.min(if reserved { Duration::from_secs(1) } else { Duration::from_secs(5) });
+                    let mut input = FrameIo { socket: &stream, start: arrived, budget, cancelled: None };
+                    let response = match read_framed_bytes(&mut input)
                         .and_then(|raw| decode_helper_request(&raw))
                     {
+                        Ok(_) if arrived.elapsed() >= budget => return,
+                        Ok(env) if reserved && !matches!(env.request,
+                            HelperRequest::TransferProgress | HelperRequest::PauseActiveTransfer |
+                            HelperRequest::QueuePauseControl { .. } | HelperRequest::CancelJob { .. } |
+                            HelperRequest::HealthPulse { .. } | HelperRequest::Status | HelperRequest::Doctor
+                        ) => return reject(&mut stream),
+                        Ok(env) if matches!(env.request, HelperRequest::QueueRunNext |
+                            HelperRequest::StageLauncher { .. } | HelperRequest::TransferEmbeddedRelease { .. } |
+                            HelperRequest::ImportCustomUrl { .. } | HelperRequest::ImportLocalIso { .. } |
+                            HelperRequest::ResumeJob { .. } | HelperRequest::CatalogueSync | HelperRequest::TelemetryCommit { .. })
+                            && hold.lock().is_ok_and(|until| *until > Instant::now()) => {
+                            HelperResponseEnvelope::Err { schema_version: HELPER_IPC_SCHEMA_VERSION,
+                                error: VelruError::new(ErrorCode::HelperBusy,"System under pressure. Check Diagnostics and retry shortly.") }
+                        }
                         Ok(env) => match &env.request {
+                            HelperRequest::HealthPulse {hold: requested, pause_job_id} => {
+                                if *requested {
+                                    // Renewable lease. Supervisor loss never wedges the launcher.
+                                    if let Ok(mut until)=hold.lock() { *until=Instant::now()+Duration::from_secs(8); }
+                                }
+                                let Ok(guard)=controls.progress_snapshot.lock() else { return reject(&mut stream) };
+                                let power_pending=controls.power_submitted.load(Ordering::SeqCst);
+                                let pause_requested = !power_pending && pause_job_id.is_some() &&
+                                    guard.job_id == *pause_job_id && guard.stage==velru_core::download::TransferStage::Downloading;
+                                if pause_requested {controls.cancel_flag.store(true,Ordering::SeqCst);}
+                                let snapshot=Box::new(guard.clone()); drop(guard);
+                                let (received,written,durable,http_pct)=http.stream_metrics();
+                                let free=crate::mount::FREE_MIB.load(Ordering::Relaxed);
+                                let kernel=logs.try_lock().ok().and_then(|mut reader| crate::health::read_kernel(reader.as_mut()));
+                                HelperResponseEnvelope::Ok {schema_version:HELPER_IPC_SCHEMA_VERSION,
+                                    payload: HelperPayload::Health {snapshot,received,written,durable,http_pct,
+                                        ipc_pct:(occupancy.load(Ordering::Relaxed)*100/MAX_CONNECTIONS) as u8,
+                                        kernel, power_pending, pause_requested, free_mib:(free!=u64::MAX).then_some(free)}}
+                            }
                             HelperRequest::TransferProgress => {
                                 let snap = controls
                                     .progress_snapshot
@@ -320,18 +511,8 @@ impl LinuxHelperServer {
                                     }
                                     _ => None,
                                 };
-                                let Ok(queue_guard) = queue_mutex_ref.lock() else {
-                                    let _ = write_framed_json(
-                                        &mut stream,
-                                        &HelperResponseEnvelope::Err {
-                                            schema_version: HELPER_IPC_SCHEMA_VERSION,
-                                            error: VelruError::new(
-                                                ErrorCode::Io,
-                                                "Queue lock unavailable",
-                                            ),
-                                        },
-                                    );
-                                    return;
+                                let Some(queue_guard) = admit(queue_mutex_ref, arrived, &controls.power_submitted) else {
+                                    return reject(&mut stream);
                                 };
                                 if let Some(limit_ms) = max_wait_ms {
                                     if arrived.elapsed().as_millis() >= u128::from(limit_ms) {
@@ -382,24 +563,19 @@ impl LinuxHelperServer {
                                 }
                             }
                             HelperRequest::QueueRunNext => {
-                                let Ok(_guard) = single_flight_ref.lock() else {
-                                    let _ = write_framed_json(
-                                        &mut stream,
-                                        &HelperResponseEnvelope::Err {
-                                            schema_version: HELPER_IPC_SCHEMA_VERSION,
-                                            error: VelruError::new(
-                                                ErrorCode::Io,
-                                                "Helper busy or unavailable.",
-                                            ),
-                                        },
-                                    );
-                                    return;
+                                let Some(_guard) = admit(single_flight_ref, arrived, &controls.power_submitted) else {
+                                    return reject(&mut stream);
                                 };
                                 let claim_res = {
-                                    let Ok(mut active) = queue_mutex_ref.lock() else { return; };
+                                    let Some(mut active) = admit(queue_mutex_ref, arrived, &controls.power_submitted) else {
+                                        return reject(&mut stream);
+                                    };
                                     let result = claim_next_queued_download(probe,mounter,store,Some(controls));
                                     if let Ok(Some(claim)) = &result {
-                                        controls.cancel_flag.store(false, Ordering::SeqCst);
+                                        if let Ok(mut guard)=controls.progress_snapshot.lock() {
+                                            *guard=TransferProgressSnapshot::default();
+                                            controls.cancel_flag.store(false,Ordering::SeqCst);
+                                        }
                                         *active = Some(claim.job_id.clone());
                                     }
                                     result
@@ -489,32 +665,16 @@ impl LinuxHelperServer {
                                     // A timed-out power request must not run later behind a transfer.
                                     single_flight_ref.try_lock().ok()
                                 } else {
-                                    single_flight_ref.lock().ok()
+                                    admit(single_flight_ref, arrived, &controls.power_submitted)
                                 };
                                 let Some(_guard) = guard else {
-                                    let _ = write_framed_json(
-                                        &mut stream,
-                                        &HelperResponseEnvelope::Err {
-                                            schema_version: HELPER_IPC_SCHEMA_VERSION,
-                                            error: VelruError::new(
-                                                ErrorCode::Io,
-                                                "Helper busy or unavailable. Wait for USB operations to finish.",
-                                            ),
-                                        },
-                                    );
-                                    return;
+                                    return reject(&mut stream);
                                 };
                                 // Serialize metadata writes against unmount as well as streaming.
                                 let _queue_power_guard = if is_power_exec {
                                     match queue_mutex_ref.try_lock() {
                                         Ok(g) => Some(g),
-                                        Err(_) => {
-                                            let _ = write_framed_json(&mut stream, &HelperResponseEnvelope::Err {
-                                                schema_version: HELPER_IPC_SCHEMA_VERSION,
-                                                error: VelruError::new(ErrorCode::Io,"USB queue is busy"),
-                                            });
-                                            return;
-                                        }
+                                        Err(_) => return reject(&mut stream),
                                     }
                                 } else { None };
                                 let power = PowerBoundary {
@@ -536,10 +696,10 @@ impl LinuxHelperServer {
                                         | HelperRequest::ResumeJob { .. }
                                         | HelperRequest::ImportCustomUrl { .. }
                                 ) {
-                                    controls.cancel_flag.store(false, Ordering::SeqCst);
                                     controls.progress_bytes.store(0, Ordering::Relaxed);
                                     if let Ok(mut guard) = controls.progress_snapshot.lock() {
                                         *guard = TransferProgressSnapshot::default();
+                                        controls.cancel_flag.store(false,Ordering::SeqCst);
                                     }
                                 }
                                 dispatch_helper_request_with_observer(
@@ -561,8 +721,12 @@ impl LinuxHelperServer {
                         },
                     };
 
-                    let _ = write_framed_json(&mut stream, &response);
+                    let mut output = FrameIo { socket: &stream, start: arrived, budget: config.io_timeout, cancelled: None };
+                    let _ = write_framed_json(&mut output, &response);
                 });
+                if worker.is_err() {
+                    eprintln!("velrud: cannot start connection worker");
+                }
 
                 if is_last {
                     break;
@@ -578,7 +742,7 @@ impl LinuxHelperServer {
 struct PowerBoundary<'a> {
     inner: &'a dyn RebootPort,
     stream: &'a UnixStream,
-    arrived: std::time::Instant,
+    arrived: Instant,
     max_wait_ms: Option<u64>,
     submitted: &'a AtomicBool,
 }
@@ -669,7 +833,7 @@ impl LinuxHelperClient {
         io_timeout: Duration,
         cancelled: &AtomicBool,
     ) -> Result<HelperPayload, VelruError> {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let meta = fs::symlink_metadata(&self.socket_path).map_err(|e| {
             VelruError::new(
                 ErrorCode::Io,
@@ -689,7 +853,7 @@ impl LinuxHelperClient {
             ));
         }
 
-        let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
+        let stream = connect_local(&self.socket_path).map_err(|e| {
             VelruError::new(
                 ErrorCode::Io,
                 format!(
@@ -710,8 +874,12 @@ impl LinuxHelperClient {
                 "Untrusted helper peer",
             ));
         }
-        let _ = stream.set_read_timeout(Some(io_timeout));
-        let _ = stream.set_write_timeout(Some(io_timeout));
+        let mut frame = FrameIo {
+            socket: &stream,
+            start: started,
+            budget: io_timeout,
+            cancelled: Some(cancelled),
+        };
 
         if cancelled.load(Ordering::SeqCst) {
             return Err(VelruError::new(
@@ -720,6 +888,10 @@ impl LinuxHelperClient {
             ));
         }
         if let HelperRequest::ConfirmRebootTimed { max_wait_ms, .. }
+        | HelperRequest::QueueEnqueueTimed { max_wait_ms, .. }
+        | HelperRequest::QueueMutateTimed { max_wait_ms, .. }
+        | HelperRequest::QueueReorderTimed { max_wait_ms, .. }
+        | HelperRequest::QueuePauseControl { max_wait_ms, .. }
         | HelperRequest::SystemPowerTimed { max_wait_ms, .. } = &mut request
         {
             *max_wait_ms =
@@ -729,39 +901,20 @@ impl LinuxHelperClient {
             schema_version: HELPER_IPC_SCHEMA_VERSION,
             request,
         };
-        write_framed_json(&mut stream, &env)?;
-        if matches!(
-            env.request,
-            HelperRequest::ConfirmRebootTimed { .. } | HelperRequest::SystemPowerTimed { .. }
-        ) {
-            loop {
-                if cancelled.load(Ordering::SeqCst) {
-                    return Err(VelruError::new(
-                        ErrorCode::CommitInterrupted,
-                        "Power request cancelled by caller",
-                    ));
-                }
-                let remaining = io_timeout.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(VelruError::new(
-                        ErrorCode::NetworkTimeout,
-                        "Power acknowledgement timed out",
-                    ));
-                }
-                let mut fds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
-                match poll(&mut fds, remaining.as_millis().clamp(1, 20) as u16) {
-                    Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
-                    Ok(_) => break,
-                    Err(_) => {
-                        return Err(VelruError::new(
-                            ErrorCode::Io,
-                            "Power acknowledgement unavailable",
-                        ))
-                    }
-                }
+        let classify = |error: VelruError| {
+            if cancelled.load(Ordering::SeqCst) {
+                VelruError::new(ErrorCode::CommitInterrupted, "Helper request cancelled")
+            } else if started.elapsed() >= io_timeout {
+                VelruError::new(
+                    ErrorCode::NetworkTimeout,
+                    "Helper deadline expired. Check state before retrying.",
+                )
+            } else {
+                error
             }
-        }
-        let resp_bytes = read_framed_bytes(&mut stream)?;
+        };
+        write_framed_json(&mut frame, &env).map_err(classify)?;
+        let resp_bytes = read_framed_bytes(&mut frame).map_err(classify)?;
         let resp: HelperResponseEnvelope = serde_json::from_slice(&resp_bytes).map_err(|e| {
             VelruError::new(ErrorCode::Io, format!("Invalid helper response JSON: {e}"))
         })?;

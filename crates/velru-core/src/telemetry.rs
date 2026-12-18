@@ -502,7 +502,7 @@ pub fn validate_telemetry_event_v2(ev: &TelemetryEventV2) -> Result<(), VelruErr
             || ev
                 .release_id
                 .as_deref()
-                .map_or(true, |id| id.is_empty() || id.len() > 80))
+                .is_none_or(|id| id.is_empty() || id.len() > 80))
     {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
@@ -515,7 +515,12 @@ pub fn validate_telemetry_event_v2(ev: &TelemetryEventV2) -> Result<(), VelruErr
             "Unsupported telemetry source",
         ));
     }
-    if ev.app_version.is_empty() || ev.app_version.len() > 24 {
+    if ev.app_version.split('.').count() != 3
+        || ev
+            .app_version
+            .split('.')
+            .any(|p| p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
             "Invalid telemetry app_version",
@@ -632,9 +637,10 @@ pub struct TelemetryEventV3 {
 }
 
 fn is_valid_metric_bucket(s: &str) -> bool {
-    (2..=32).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    ["count_", "psi_gt_", "b_"].iter().any(|prefix| {
+        s.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// Strict client-side validation for [`TelemetryEventV3`] matching Worker `/v3/events`.
@@ -662,7 +668,12 @@ pub fn validate_telemetry_event_v3(ev: &TelemetryEventV3) -> Result<(), VelruErr
             "Unsupported v3 telemetry source",
         ));
     }
-    if ev.app_version.is_empty() || ev.app_version.len() > 24 {
+    if ev.app_version.split('.').count() != 3
+        || ev
+            .app_version
+            .split('.')
+            .any(|p| p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
             "Invalid v3 app_version",
@@ -722,7 +733,13 @@ pub fn validate_telemetry_event_v3(ev: &TelemetryEventV3) -> Result<(), VelruErr
     }
     if !matches!(
         ev.phase.as_str(),
-        "idle" | "preflight" | "downloading" | "verifying" | "publishing" | "booting" | "recovering"
+        "idle"
+            | "preflight"
+            | "downloading"
+            | "verifying"
+            | "publishing"
+            | "booting"
+            | "recovering"
     ) {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
@@ -825,8 +842,9 @@ impl TelemetryV3Queue {
         self.pending
             .iter()
             .map(|ev| {
-                serde_json::to_string_pretty(ev)
-                    .map_err(|_| VelruError::new(ErrorCode::PolicyRejected, "Preview encode failed"))
+                serde_json::to_string_pretty(ev).map_err(|_| {
+                    VelruError::new(ErrorCode::PolicyRejected, "Preview encode failed")
+                })
             })
             .collect()
     }

@@ -27,8 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let socket = parse_helper_socket_arg();
     let backend = Arc::new(LiveBackend::new(socket));
     let window = AppWindow::new()?;
-    let controller = AppController::attach(&window, backend)?;
-    controller.probe_network();
+    AppController::start(&window, backend);
     window.run()?;
     Ok(())
 }

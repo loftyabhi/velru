@@ -1,3 +1,4 @@
+import {identity, signed, valid} from "./admin-security.mjs";
 // @ts-check
 // Standalone Cloudflare Worker for Velru v1 + P17 v2 telemetry, deduplication, and k >= 20 public stats. Zero dependencies.
 
@@ -350,14 +351,14 @@ async function parseV3(request) {
   if (obj.v !== 3) return 400;
   if (typeof obj.event_id !== "string" || !/^[0-9a-f]{32}$/.test(obj.event_id)) return 400;
   if (!V3_SOURCES.has(obj.source)) return 400;
-  if (typeof obj.app_version !== "string" || !/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(obj.app_version) || obj.app_version.length > 24) return 400;
+  if (typeof obj.app_version !== "string" || !/^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(obj.app_version) || obj.app_version.length > 24) return 400;
   if (!V3_INCIDENT_TYPES.has(obj.incident_type)) return 400;
   if (!V3_SEVERITIES.has(obj.severity)) return 400;
   if (!V3_COMPONENTS.has(obj.component)) return 400;
   if (!V3_KERNEL_CATS.has(obj.kernel_category)) return 400;
   if (!V3_BOOT_MODES.has(obj.boot_mode)) return 400;
   if (!V3_PHASES.has(obj.phase)) return 400;
-  if (typeof obj.metric_bucket !== "string" || !/^[a-z0-9_]{2,32}$/.test(obj.metric_bucket) || hasPiiToken(obj.metric_bucket)) return 400;
+  if (typeof obj.metric_bucket !== "string" || !/^(?:psi_gt_|count_|b_)\d{1,3}$/.test(obj.metric_bucket) || hasPiiToken(obj.metric_bucket)) return 400;
   if (obj.duration_ms !== undefined && (!Number.isInteger(obj.duration_ms) || obj.duration_ms < 0 || obj.duration_ms > 86400000)) return 400;
   if (!V3_ACTIONS.has(obj.attempted_action)) return 400;
   if (!V3_OUTCOMES.has(obj.outcome)) return 400;
@@ -490,72 +491,7 @@ async function statsV2(db, now) {
   );
 }
 
-function requireAdmin(request, env) {
-  if (!env.ADMIN_TOKEN) return new Response(null, { status: 404 });
-  if (request.headers.get("authorization") !== `Bearer ${env.ADMIN_TOKEN}`) {
-    return new Response(null, { status: 401 });
-  }
-  if (env.ADMIN_EMAILS) {
-    const allowed = env.ADMIN_EMAILS.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-    const actor = (request.headers.get("cf-access-authenticated-user-email") || "").trim().toLowerCase();
-    if (!actor || !allowed.includes(actor)) {
-      return new Response(null, { status: 403 });
-    }
-  }
-  return null;
-}
-
-function validateCatalogueManifest(manifest) {
-  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
-    return "Manifest must be a JSON object";
-  }
-  if (!Number.isInteger(manifest.schema_version) || manifest.schema_version < 1) {
-    return "Invalid schema_version";
-  }
-  if (!Number.isInteger(manifest.catalogue_version) || manifest.catalogue_version < 1) {
-    return "Invalid catalogue_version";
-  }
-  if (!Array.isArray(manifest.releases) || manifest.releases.length === 0 || manifest.releases.length > 100) {
-    return "releases must be a non-empty array (max 100)";
-  }
-  const seenIds = new Set();
-  for (const rel of manifest.releases) {
-    if (!rel || typeof rel !== "object") return "Invalid release entry";
-    if (typeof rel.release_id !== "string" || !/^[a-z0-9._-]{1,80}$/.test(rel.release_id)) {
-      return "Invalid release_id";
-    }
-    if (seenIds.has(rel.release_id)) return `Duplicate release_id: ${rel.release_id}`;
-    seenIds.add(rel.release_id);
-    if (typeof rel.display_name !== "string" || !rel.display_name.trim() || rel.display_name.length > 120) {
-      return `Invalid display_name for ${rel.release_id}`;
-    }
-    if (!rel.image || typeof rel.image !== "object") return `Missing image for ${rel.release_id}`;
-    if (!Array.isArray(rel.image.mirrors) || rel.image.mirrors.length === 0) {
-      return `Missing mirrors for ${rel.release_id}`;
-    }
-    for (const m of rel.image.mirrors) {
-      let u;
-      try { u = new URL(m); } catch { return `Invalid mirror URL for ${rel.release_id}`; }
-      if (u.protocol !== "https:") return `Non-HTTPS mirror rejected for ${rel.release_id}`;
-      if (/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/i.test(u.hostname)) {
-        return `Private/loopback mirror host rejected for ${rel.release_id}`;
-      }
-    }
-    if (rel.image.sha256 !== undefined && rel.image.sha256 !== null) {
-      if (typeof rel.image.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(rel.image.sha256)) {
-        return `Invalid SHA-256 for ${rel.release_id}`;
-      }
-    }
-    if (rel.status !== undefined && !["active", "disabled", "deprecated", "revoked"].includes(rel.status)) {
-      return `Invalid status for ${rel.release_id}`;
-    }
-  }
-  return null;
-}
-
 async function adminTelemetry(request, env, db) {
-  const denied = requireAdmin(request, env);
-  if (denied) return denied;
   const errors = (await db.prepare(
     `SELECT day, source, app_version, stage, error_code, hw_sig, signature, occurrence_count
      FROM error_aggregates ORDER BY day DESC, occurrence_count DESC LIMIT ?`
@@ -592,7 +528,7 @@ async function adminTelemetry(request, env, db) {
   );
 }
 
-async function publicCatalogue(db) {
+async function publicCatalogue(db, env) {
   const row = await db.prepare(
     `SELECT revision, manifest_json, signature_b64, published_at
      FROM catalogue_revisions WHERE status='published' ORDER BY revision DESC LIMIT 1`
@@ -600,20 +536,21 @@ async function publicCatalogue(db) {
   if (!row) return new Response(null, { status: 404 });
   let manifest;
   try { manifest = JSON.parse(row.manifest_json); } catch { return new Response(null, { status: 500 }); }
+  if (manifest.catalogue_version !== row.revision || !valid(manifest) || !await signed(row,env))
+    return failure(503,"No trustworthy catalogue");
   return Response.json(
     {
       revision: row.revision,
+      manifest_json: row.manifest_json,
       published_at: row.published_at,
       signature_b64: row.signature_b64 || null,
       manifest,
     },
-    { headers: { "Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff" } }
+    { headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } }
   );
 }
 
 async function adminCatalogueList(request, env, db) {
-  const denied = requireAdmin(request, env);
-  if (denied) return denied;
   const revisions = (await db.prepare(
     `SELECT revision, status, actor, summary, manifest_json, signature_b64, created_at, published_at
      FROM catalogue_revisions ORDER BY revision DESC LIMIT ?`
@@ -624,104 +561,57 @@ async function adminCatalogueList(request, env, db) {
   );
 }
 
-async function adminCatalogueDraft(request, env, db, now) {
-  const denied = requireAdmin(request, env);
-  if (denied) return denied;
-  const raw = await readBoundedBody(request, MAX_CATALOGUE_BYTES);
-  if (typeof raw === "number") return new Response(null, { status: raw });
-  let body;
-  try { body = JSON.parse(raw); } catch { return new Response(null, { status: 400 }); }
-  const err = validateCatalogueManifest(body.manifest);
-  if (err) return Response.json({ error: err }, { status: 400, headers: { "Cache-Control": "no-store" } });
-  const actor = cleanStr(
-    request.headers.get("cf-access-authenticated-user-email") || body.actor || "maintainer",
-    64,
-    "maintainer"
-  );
-  const summary = cleanStr(body.summary || "Catalogue draft update", 200, "Catalogue draft update");
-  const maxRow = await db.prepare("SELECT COALESCE(MAX(revision), 0) AS max_rev FROM catalogue_revisions").first();
-  const nextRev = Number(maxRow?.max_rev || 0) + 1;
-  const manifest = { ...body.manifest, catalogue_version: nextRev };
-  const createdAt = now.toISOString();
-  await db.prepare(
-    `INSERT INTO catalogue_revisions(revision, status, actor, summary, manifest_json, signature_b64, created_at, published_at)
-     VALUES(?, 'validated', ?, ?, ?, NULL, ?, NULL)`
-  ).bind(nextRev, actor, summary, JSON.stringify(manifest), createdAt).run();
-  return Response.json(
-    { revision: nextRev, status: "validated", actor, summary, created_at: createdAt },
-    { status: 201, headers: { "Cache-Control": "no-store" } }
-  );
+function failure(status, error) {
+  return Response.json({error}, {status, headers:{"Cache-Control":"no-store"}});
 }
 
-async function adminCataloguePublish(request, env, db, now) {
-  const denied = requireAdmin(request, env);
-  if (denied) return denied;
-  const raw = await readBoundedBody(request, 8192);
-  if (typeof raw === "number") return new Response(null, { status: raw });
+async function changeCatalogue(request, env, actor, action) {
+  const raw = await readBoundedBody(request, action === "draft" ? MAX_CATALOGUE_BYTES : 8192);
+  if (typeof raw === "number") return failure(raw,"Invalid request");
   let body;
-  try { body = JSON.parse(raw); } catch { return new Response(null, { status: 400 }); }
-  if (body.confirm !== true || !Number.isInteger(body.revision) || body.revision < 1) {
-    return Response.json({ error: "Explicit confirm:true and integer revision required" }, { status: 400 });
+  try { body = JSON.parse(raw); } catch { return failure(400,"Invalid JSON"); }
+  const db = env.DB;
+  const now = new Date();
+  const max = (await db.prepare("SELECT COALESCE(MAX(revision),0) AS n FROM catalogue_revisions").first()).n;
+  let manifest, summary;
+  if (action === "draft") {
+    manifest = body?.manifest;
+    summary = cleanStr(body?.summary || "Catalogue draft",200,"Catalogue draft");
+  } else {
+    const revision = action === "publish" ? body?.revision : body?.target_revision;
+    if (!Number.isSafeInteger(revision) || revision < 1 || body.confirm !== true)
+      return failure(400,"Confirm the revision explicitly");
+    const row = await db.prepare("SELECT * FROM catalogue_revisions WHERE revision=?").bind(revision).first();
+    if (!row) return failure(404,"Unknown revision");
+    manifest = JSON.parse(row.manifest_json);
+    if (manifest.catalogue_version !== revision || !valid(manifest)) return failure(400,"Invalid or expired revision");
+    if (action === "publish") {
+      if (row.status !== "validated" || revision !== max) return failure(409,"Stale revision");
+      if (!await signed({...row,signature_b64:body.signature_b64}, env)) return failure(403,"Invalid signature");
+      const result = await db.prepare(
+        `UPDATE catalogue_revisions SET status='published',signature_b64=?,published_at=?
+         WHERE revision=? AND status='validated' AND manifest_json=?
+         AND revision=(SELECT MAX(revision) FROM catalogue_revisions)`
+      ).bind(body.signature_b64,now.toISOString(),revision,row.manifest_json).run();
+      if (result.meta.changes !== 1) return failure(409,"Revision changed");
+      return Response.json({revision,status:"published",published_at:now.toISOString()});
+    }
+    if (row.status !== "superseded" || !await signed(row,env)) return failure(403,"Untrusted rollback source");
+    summary = "Rollback to revision " + revision;
   }
-  const target = await db.prepare(
-    "SELECT revision, status, manifest_json FROM catalogue_revisions WHERE revision=?"
-  ).bind(body.revision).first();
-  if (!target) return new Response(null, { status: 404 });
-  if (target.status === "published") return Response.json({ error: "Already published" }, { status: 409 });
-  let manifest;
-  try { manifest = JSON.parse(target.manifest_json); } catch { return new Response(null, { status: 500 }); }
-  const err = validateCatalogueManifest(manifest);
-  if (err) return Response.json({ error: err }, { status: 400 });
-  const sig = optCleanStr(body.signature_b64, 512);
-  const publishedAt = now.toISOString();
-  await db.batch([
-    db.prepare("UPDATE catalogue_revisions SET status='superseded' WHERE status='published'").bind(),
-    db.prepare("UPDATE catalogue_revisions SET status='published', signature_b64=?, published_at=? WHERE revision=?")
-      .bind(sig, publishedAt, body.revision),
-  ]);
-  return Response.json(
-    { revision: body.revision, status: "published", published_at: publishedAt },
-    { headers: { "Cache-Control": "no-store" } }
-  );
-}
-
-async function adminCatalogueRollback(request, env, db, now) {
-  const denied = requireAdmin(request, env);
-  if (denied) return denied;
-  const raw = await readBoundedBody(request, 4096);
-  if (typeof raw === "number") return new Response(null, { status: raw });
-  let body;
-  try { body = JSON.parse(raw); } catch { return new Response(null, { status: 400 }); }
-  if (body.confirm !== true || !Number.isInteger(body.target_revision) || body.target_revision < 1) {
-    return Response.json({ error: "Explicit confirm:true and target_revision required" }, { status: 400 });
-  }
-  const source = await db.prepare(
-    "SELECT revision, manifest_json, signature_b64 FROM catalogue_revisions WHERE revision=?"
-  ).bind(body.target_revision).first();
-  if (!source) return new Response(null, { status: 404 });
-  let manifest;
-  try { manifest = JSON.parse(source.manifest_json); } catch { return new Response(null, { status: 500 }); }
-  const maxRow = await db.prepare("SELECT COALESCE(MAX(revision), 0) AS max_rev FROM catalogue_revisions").first();
-  const nextRev = Number(maxRow?.max_rev || 0) + 1;
-  manifest.catalogue_version = nextRev;
-  const actor = cleanStr(
-    request.headers.get("cf-access-authenticated-user-email") || body.actor || "maintainer",
-    64,
-    "maintainer"
-  );
-  const summary = `Rollback to revision ${body.target_revision}`;
-  const ts = now.toISOString();
-  await db.batch([
-    db.prepare("UPDATE catalogue_revisions SET status='superseded' WHERE status='published'").bind(),
-    db.prepare(
-      `INSERT INTO catalogue_revisions(revision, status, actor, summary, manifest_json, signature_b64, created_at, published_at)
-       VALUES(?, 'published', ?, ?, ?, ?, ?, ?)`
-    ).bind(nextRev, actor, summary, JSON.stringify(manifest), optCleanStr(body.signature_b64, 512), ts, ts),
-  ]);
-  return Response.json(
-    { revision: nextRev, rolled_back_from: body.target_revision, status: "published", published_at: ts },
-    { status: 201, headers: { "Cache-Control": "no-store" } }
-  );
+  if (!valid(manifest)) return failure(400,"Invalid catalogue. Check publisher, image, evidence and expiry.");
+  const revision = Math.max(max+1, manifest.catalogue_version+1);
+  manifest.catalogue_version = revision;
+  for (const release of manifest.releases) release.trusted_catalogue_version = revision;
+  const json = JSON.stringify(manifest);
+  if (!valid(manifest) || new TextEncoder().encode(json).length > MAX_CATALOGUE_BYTES)
+    return failure(400,"Invalid revision");
+  const result = await db.prepare(
+    `INSERT INTO catalogue_revisions(revision,status,actor,summary,manifest_json,created_at)
+     SELECT ?, 'validated', ?, ?, ?, ? WHERE (SELECT COALESCE(MAX(revision),0) FROM catalogue_revisions)=?`
+  ).bind(revision,actor,summary,json,now.toISOString(),max).run();
+  if (result.meta.changes !== 1) return failure(409,"Refresh and retry");
+  return Response.json({revision,status:"validated",actor,summary,manifest_json:json},{status:201});
 }
 
 export default {
@@ -736,22 +626,22 @@ export default {
         return await statsV2(env.DB, new Date());
       }
       if (url.pathname === "/v1/catalogue" && request.method === "GET") {
-        return await publicCatalogue(env.DB);
+        return await publicCatalogue(env.DB, env);
       }
-      if (url.pathname === "/v2/admin/telemetry" && request.method === "GET") {
-        return await adminTelemetry(request, env, env.DB);
-      }
-      if (url.pathname === "/v1/admin/catalogue" && request.method === "GET") {
-        return await adminCatalogueList(request, env, env.DB);
-      }
-      if (url.pathname === "/v1/admin/catalogue/draft" && request.method === "POST") {
-        return await adminCatalogueDraft(request, env, env.DB, new Date());
-      }
-      if (url.pathname === "/v1/admin/catalogue/publish" && request.method === "POST") {
-        return await adminCataloguePublish(request, env, env.DB, new Date());
-      }
-      if (url.pathname === "/v1/admin/catalogue/rollback" && request.method === "POST") {
-        return await adminCatalogueRollback(request, env, env.DB, new Date());
+      if (url.pathname.includes("/admin/")) {
+        const actor = await identity(request,env);
+        if (!actor) return failure(401,"Access denied");
+        if (url.pathname === "/v2/admin/telemetry" && request.method === "GET")
+          return await adminTelemetry(request,env,env.DB);
+        if (url.pathname === "/v1/admin/catalogue" && request.method === "GET")
+          return await adminCatalogueList(request,env,env.DB);
+        const route = url.pathname.match(/^\/v1\/admin\/catalogue\/(draft|publish|rollback)$/);
+        if (route && request.method === "POST") {
+          const response = await changeCatalogue(request,env,actor,route[1]);
+          response.headers.set("Cache-Control","no-store");
+          return response;
+        }
+        return failure(404,"Unknown operation");
       }
       if (url.pathname === "/v1/events" && request.method === "POST") {
         const event = await parseV1(request);

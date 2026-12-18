@@ -28,6 +28,15 @@ while [ ! -S /run/velru/helper.sock ] && [ "$i" -lt 45 ]; do
     sleep 1
 done
 systemctl is-active --quiet velrud.service
+k=0
+while [ ! -S /run/velru-health/health.sock ] && [ "$k" -lt 30 ]; do
+    k=$((k + 1))
+    sleep 1
+done
+systemctl is-active --quiet velru-healthd.service
+test -S /run/velru-health/health.sock
+test "$(stat -c '%u:%a' /run/velru-health)" = "1000:700"
+/usr/local/bin/velru-check-ethernet
 test -S /run/velru/helper.sock
 sock_mode=$(stat -c '%a' /run/velru/helper.sock)
 sock_uid=$(stat -c '%u' /run/velru/helper.sock)

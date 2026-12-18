@@ -155,3 +155,27 @@ class Snapshot(unittest.TestCase):
 
 def fail(*_):
     raise TimeoutError
+
+
+class PublicationGate(unittest.TestCase):
+    def test_only_exact_published_assets(self):
+        from build import validate_release, RELEASES_URL
+        tag = "v0.2.1"
+        names = ["velru-flasher_0.2.1_amd64.deb", "velru-launcher-0.2.1-amd64.iso",
+                 "velru-flasher-0.2.1-windows-x86_64.zip", "SHA256SUMS", "SHA256SUMS.sig",
+                 "velru-release-manifest.json", "velru-release-manifest.json.sig"]
+
+        def asset(name):
+            return dict(state="uploaded", name=name, size=100,
+                        browser_download_url=f"{RELEASES_URL}/download/{tag}/{name}")
+        assets = list(map(asset, names))
+        release = dict(tag_name=tag, published_at="2026-12-13T00:00:00Z", assets=assets,
+                       draft=False, prerelease=False)
+        validate_release(release, tag)
+        for patch in [dict(draft=True), dict(prerelease=True), dict(published_at=None),
+                      dict(assets=assets[1:]), dict(assets=assets[:-1]),
+                      dict(assets=assets+[asset("velru-flasher-0.2.10-windows-x86_64.zip")])]:
+            with self.assertRaises(ValueError):
+                validate_release({**release, **patch}, tag)
+        with self.assertRaises(ValueError):
+            validate_release(release, "v0.2.2")

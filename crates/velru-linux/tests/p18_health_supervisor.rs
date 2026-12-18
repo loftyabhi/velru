@@ -237,7 +237,14 @@ fn telemetry_v3_consent_offline_preview_and_bounded_queue() {
     let mut s = healthy_sample();
     s.usb_present = Some(false);
     let dec = sup.evaluate(&s, Instant::now());
-    let ev = alert_to_telemetry_v3(&dec.alerts[0], "0.2.1", "normal", "downloading", KernelCategory::UsbIo, 2000);
+    let ev = alert_to_telemetry_v3(
+        &dec.alerts[0],
+        "0.2.1",
+        "normal",
+        "downloading",
+        KernelCategory::UsbIo,
+        2000,
+    );
     validate_telemetry_event_v3(&ev).unwrap();
 }
 

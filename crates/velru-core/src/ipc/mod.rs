@@ -129,6 +129,10 @@ pub enum HelperRequest {
         expected_sha256: Option<String>,
         acknowledge_unverified: bool,
     },
+    HealthPulse {
+        hold: bool,
+        pause_job_id: Option<String>,
+    },
     TransferProgress,
     PauseActiveTransfer,
     TelemetryGet,
@@ -197,6 +201,18 @@ pub enum HelperPayload {
     },
     Job(Box<JobRecord>),
     LocalIsos(Vec<String>),
+    Health {
+        snapshot: Box<TransferProgressSnapshot>,
+        received: u64,
+        written: u64,
+        durable: u64,
+        http_pct: u8,
+        ipc_pct: u8,
+        power_pending: bool,
+        kernel: Option<String>,
+        free_mib: Option<u64>,
+        pause_requested: bool,
+    },
     Progress {
         written_bytes: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,6 +319,11 @@ pub fn validate_helper_request(env: &HelperRequestEnvelope) -> Result<(), VelruE
                         "Expected SHA-256 must be 64 hexadecimal characters",
                     ));
                 }
+            }
+        }
+        HelperRequest::HealthPulse { pause_job_id, .. } => {
+            if let Some(id) = pause_job_id {
+                validate_opaque_id(id, "job_id")?;
             }
         }
         HelperRequest::CancelJob { job_id } | HelperRequest::ResumeJob { job_id } => {
@@ -765,6 +786,10 @@ pub fn dispatch_helper_request_with_observer(
             job: Box::new(redact_job_for_ipc(job)),
             receipt: Box::new(receipt),
         }),
+        HelperRequest::HealthPulse { .. } => Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Health requires the local helper",
+        )),
         HelperRequest::TransferProgress => Ok(HelperPayload::Progress {
             written_bytes: 0,
             snapshot: None,

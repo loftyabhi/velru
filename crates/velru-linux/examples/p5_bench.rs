@@ -327,6 +327,8 @@ fn run_production_cell(
         let dt = t0.elapsed().as_secs_f64();
         srv.join().unwrap();
         assert_eq!(out.total_written_bytes, payload_bytes as u64);
+        let (received, written, durable, _) = http.stream_metrics();
+        assert_eq!([received, written, durable], [payload_bytes as u64; 3]);
 
         let th = Instant::now();
         let (hashed_len, _) = stream_sha256_file(&part_path).unwrap();
@@ -448,6 +450,9 @@ fn run_production_crash_and_timebound_checks(base_dir: &Path) {
     let durable_after_crash = sink1.durable_bytes;
     let disk_len_after_crash = fs::metadata(&part_path).unwrap().len();
     assert_eq!(durable_after_crash, disk_len_after_crash);
+    let (received, written, durable, _) = http.stream_metrics();
+    assert!(received >= written && written >= durable);
+    assert_eq!(durable, durable_after_crash);
     assert!(durable_after_crash >= 4 * 1024 * 1024);
 
     let mut sink2 = ProdBenchSink::new(part_path.clone(), meta_path.clone(), 256 * 1024);

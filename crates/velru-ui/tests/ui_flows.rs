@@ -2719,3 +2719,27 @@ fn issue_33_ui_async_queue_timeout_and_pause_failure_surface_cleanly() {
         "late timed-out queue response must be ignored"
     );
 }
+
+#[test]
+fn issue_38_watchdog_distinguishes_missing_updates_and_slow_writes() {
+    let mut tracker = TransferMetricsTracker::default();
+    let mut sample = TransferProgressSnapshot {
+        stage: TransferStage::Publishing,
+        live_bytes: 4096,
+        ..Default::default()
+    };
+    tracker.on_snapshot(&sample, Duration::ZERO);
+    assert!(tracker
+        .watchdog_note(Duration::from_secs(11))
+        .unwrap()
+        .contains("Waiting"));
+    tracker.on_snapshot(&sample, Duration::from_secs(31));
+    assert!(tracker
+        .watchdog_note(Duration::from_secs(31))
+        .unwrap()
+        .contains("responding"));
+    assert_eq!(tracker.stage, TransferStage::Publishing);
+    sample.durable_bytes = 4096;
+    tracker.on_snapshot(&sample, Duration::from_secs(32));
+    assert!(tracker.watchdog_note(Duration::from_secs(32)).is_none());
+}

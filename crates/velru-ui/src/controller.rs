@@ -152,6 +152,8 @@ pub struct TransferMetricsTracker {
     last_sample_at: Option<Duration>,
     last_sample_bytes: u64,
     last_progress_at: Option<Duration>,
+    last_response: Option<Duration>,
+    last_change: Duration,
     pub smoothed_bps: Option<f64>,
     pub samples: u32,
 }
@@ -173,6 +175,8 @@ impl Default for TransferMetricsTracker {
             last_sample_at: None,
             last_sample_bytes: 0,
             last_progress_at: None,
+            last_response: None,
+            last_change: Duration::ZERO,
             smoothed_bps: None,
             samples: 0,
         }
@@ -190,6 +194,20 @@ impl TransferMetricsTracker {
     }
 
     pub fn on_snapshot(&mut self, snap: &TransferProgressSnapshot, now: Duration) {
+        self.last_response = Some(now);
+        if (
+            self.stage,
+            self.live_bytes,
+            self.durable_bytes,
+            self.attempt,
+        ) != (
+            snap.stage,
+            snap.live_bytes,
+            snap.durable_bytes,
+            snap.attempt,
+        ) {
+            self.last_change = now;
+        }
         let identity_changed = snap.job_id.is_some() && snap.job_id != self.job_id;
         let attempt_changed = snap.attempt != self.attempt;
         let offset_changed =
@@ -338,6 +356,18 @@ impl TransferMetricsTracker {
         }
     }
 
+    // Observe only. A quiet sync or verification must never trigger a
+    // second transfer, forced unmount, or process restart.
+    pub fn watchdog_note(&self, now: Duration) -> Option<&'static str> {
+        if now.saturating_sub(self.last_response.unwrap_or_default()) >= Duration::from_secs(10) {
+            Some("Waiting for helper updates. Keep the USB connected.")
+        } else if now.saturating_sub(self.last_change) >= Duration::from_secs(30) {
+            Some("Helper responding, progress unchanged for 30 seconds. Keep the USB connected.")
+        } else {
+            None
+        }
+    }
+
     pub fn status_note(&self) -> String {
         if matches!(
             self.stage,
@@ -463,6 +493,7 @@ const QUEUE_IPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ControllerState {
     clock: Arc<dyn UiClock>,
+    health: crate::health::Panel,
     telemetry: TelemetryDispatcher,
     backend: Arc<dyn VelruBackend>,
     snapshot: SystemSnapshot,
@@ -535,6 +566,15 @@ impl AppController {
         clock: Arc<dyn UiClock>,
     ) -> Result<Self, VelruError> {
         let snapshot = backend.snapshot()?;
+        Ok(Self::attach_snapshot(window, backend, clock, snapshot))
+    }
+
+    fn attach_snapshot(
+        window: &AppWindow,
+        backend: Arc<dyn VelruBackend>,
+        clock: Arc<dyn UiClock>,
+        snapshot: SystemSnapshot,
+    ) -> Self {
         let default_selected = pick_default_selected(&snapshot.catalogue, "Smart");
         let (initial_net, active_wifi_ssid, wifi_networks) = if let Some(net) = &snapshot.network {
             let kind_str = match net.kind {
@@ -554,6 +594,7 @@ impl AppController {
         let telemetry = TelemetryDispatcher::init(backend.clone(), &snapshot);
         let state = Rc::new(RefCell::new(ControllerState {
             clock: Arc::clone(&clock),
+            health: Default::default(),
             telemetry,
             backend,
             snapshot,
@@ -660,6 +701,11 @@ impl AppController {
                         && s.network_rx.is_none()
                         && !s.network_worker_active.load(Ordering::SeqCst);
                     s.telemetry.online(avail);
+ let previous=s.health.alert.clone();
+ if s.health.poll(avail){
+ if !s.health.alert.is_empty()&&previous!=s.health.alert{s.toast=s.health.alert.clone();}
+ if let Some(ui)=weak_ui.upgrade(){sync_window(&ui,&s);}
+ }
                     let now = s.clock.now();
                     if now.saturating_sub(last) >= Duration::from_secs(30)
                         && s.transfer_rx.is_none()
@@ -674,7 +720,47 @@ impl AppController {
             );
         }
         controller.sync_ui();
-        Ok(controller)
+        controller
+    }
+
+    /// Keep the launcher drawable even when a previous transfer still owns the USB.
+    /// Retry only the read-only snapshot, with at most one worker in flight.
+    pub fn start(window: &AppWindow, backend: Arc<dyn VelruBackend>) {
+        let weak = window.as_weak();
+        window.on_retry_startup({
+            let backend = backend.clone();
+            move || {
+                if let Some(window) = weak.upgrade() {
+                    Self::load_initial(&window, backend.clone());
+                }
+            }
+        });
+        Self::load_initial(window, backend);
+    }
+
+    fn load_initial(window: &AppWindow, backend: Arc<dyn VelruBackend>) {
+        window.set_startup_retry(false);
+        window.set_startup_message("Checking USB and helper status…".into());
+        let weak = window.as_weak();
+        std::thread::spawn(move || {
+            let result = backend.snapshot();
+            let _ = weak.upgrade_in_event_loop(move |window| match result {
+                Ok(snapshot) => {
+                    window.set_startup_message("".into());
+                    let controller = Self::attach_snapshot(
+                        &window,
+                        backend,
+                        Arc::new(MonotonicClock::default()),
+                        snapshot,
+                    );
+                    controller.probe_network();
+                }
+                Err(err) => {
+                    window.set_startup_message(err.message.into());
+                    window.set_startup_retry(true);
+                }
+            });
+        });
     }
 
     /// Read existing link state after the live window is attached. Never
@@ -780,6 +866,28 @@ impl AppController {
             });
         }
         {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_set_health_reporting(move |enabled| {
+                let mut s = st.borrow_mut();
+                if s.page == "settings" && live(&s.snapshot) {
+                    s.health.set(enabled);
+                }
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+            let st = Rc::clone(&self.state);
+            logic.on_send_health(move || {
+                let mut s = st.borrow_mut();
+                if s.page == "settings"
+                    && live(&s.snapshot)
+                    && s.network != "Offline"
+                    && s.network_rx.is_none()
+                {
+                    s.health.send();
+                }
+            });
             let st = Rc::clone(&self.state);
             let weak = self.ui.clone();
             logic.on_set_reporting(move |enabled| {
@@ -967,6 +1075,7 @@ impl AppController {
                     }
                     s.network = "Offline".to_string();
                     s.telemetry.online(false);
+                    s.health.offline();
                     if is_live_helper_session(&s) && !busy_worker {
                         spawn_session_task(&st, &weak, &mut s, SessionTask::SetOffline);
                     } else if is_live_helper_session(&s) {
@@ -2374,6 +2483,7 @@ fn spawn_session_task(
     if matches!(task, SessionTask::SetOffline) {
         s.network = "Offline".to_string();
         s.telemetry.online(false);
+        s.health.offline();
     }
     s.operation = match &task {
         SessionTask::Power {
@@ -3222,6 +3332,7 @@ fn poll_live_queue(s: &mut ControllerState) -> (bool, bool) {
                 s.toast = "Added ISO to persistent USB download queue.".to_string();
                 start_next = true;
             }
+            Err(err) if err.code == ErrorCode::HelperBusy => s.toast = err.message,
             Err(err) => s.toast = format!("Queue add failed: {}", err.message),
         },
         QueueOutcome::Reorder(res) => match res {
@@ -3229,6 +3340,7 @@ fn poll_live_queue(s: &mut ControllerState) -> (bool, bool) {
                 s.snapshot.queue = queue;
                 s.toast.clear();
             }
+            Err(err) if err.code == ErrorCode::HelperBusy => s.toast = err.message,
             Err(err) => s.toast = format!("Reorder failed: {}", err.message),
         },
         QueueOutcome::PauseToggle {
@@ -3249,6 +3361,7 @@ fn poll_live_queue(s: &mut ControllerState) -> (bool, bool) {
                     start_next = true;
                 }
             }
+            Err(err) if err.code == ErrorCode::HelperBusy => s.toast = err.message,
             Err(err) => s.toast = format!("Queue pause/toggle failed: {}", err.message),
         },
         QueueOutcome::ItemAction {
@@ -3266,6 +3379,7 @@ fn poll_live_queue(s: &mut ControllerState) -> (bool, bool) {
                     start_next = true;
                 }
             }
+            Err(err) if err.code == ErrorCode::HelperBusy => s.toast = err.message,
             Err(err) => s.toast = format!("Queue update failed: {}", err.message),
         },
     }
@@ -3416,6 +3530,13 @@ fn poll_live_transfer(s: &mut ControllerState) -> (bool, bool) {
                 s.page = "library".to_string();
             }
             s.toast = format!("{} saved to USB library. {trust_label}.", outcome.label);
+        }
+        Err(err) if err.code == ErrorCode::HelperBusy => {
+            // Admission failed before dispatch. Preserve the persisted queue
+            // and checkpoint identity. Do not infer failure or replay a write.
+            s.job = None;
+            s.toast = err.message;
+            s.page = "library".into();
         }
         Err(err) => {
             s.telemetry.record(Activity::Error {
@@ -4079,6 +4200,9 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
     } else {
         "".into()
     });
+    data.set_health_enabled(s.health.enabled);
+    data.set_health_preview(s.health.preview.as_str().into());
+    data.set_health_status(format!("{} {}", s.health.alert, s.health.status).into());
     data.set_reporting_available(available);
     data.set_reporting_busy(s.telemetry.busy);
     data.set_reporting_status(s.telemetry.status.into());
@@ -4318,7 +4442,16 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
             data.set_job_total_known(s.transfer_metrics.total_known());
             data.set_job_transferred_label(s.transfer_metrics.transferred_label().into());
             data.set_job_rate_label(s.transfer_metrics.rate_label(now).into());
-            data.set_job_status_note(s.transfer_metrics.status_note().into());
+            let warning = s
+                .transfer_metrics
+                .watchdog_note(now)
+                .filter(|_| s.transfer_rx.is_some());
+            data.set_job_status_note(
+                warning
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| s.transfer_metrics.status_note())
+                    .into(),
+            );
         }
     } else {
         data.set_has_job(false);

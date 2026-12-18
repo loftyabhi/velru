@@ -9,16 +9,20 @@ Velru is an open-source multi-OS live installer built on upstream Ventoy, a mini
 - [`crates/velru-core`](crates/velru-core): `#![forbid(unsafe_code)]`; domain models, internal disk safety preflight (`S-01`), sealed USB boot-source provenance (`S-02`), managed path guard, URL/SSRF policy, signed catalogue/trust verification, RFC 9110 range/resume download engine, detached & clearsigned `gpgv` verification parsers, crash-recoverable publish transactions, Ventoy config / guided boot plan hand-off, PII-scrubbed telemetry schema (`v2`), and helper IPC protocol.
 - [`crates/velru-linux`](crates/velru-linux): `#![deny(unsafe_code)]` (FFI restricted strictly to `fs_stat.rs` and `peer_cred.rs`); `/proc` / sysfs / udev hardware & USB probes, single-mount `/dev/mapper/VentoyPart` control, streaming HTTPS/TLS client (`ureq` + `rustls`), isolated `gpgv` verifier, `fsync`-backed durable USB store, OS reboot/poweroff adapter, `SO_PEERCRED` Unix-socket helper daemon client/server, and read-only recovery scanner.
 - [`crates/velru-cli`](crates/velru-cli): `#![forbid(unsafe_code)]`; unprivileged/helper-aware `velru` CLI (`status`, `doctor`, `recovery`, `catalogue`, `stage-launcher`, `download`, `jobs`, `library`, `import-url`, `ventoy`, `prepare`, `reboot`) and privileged `velrud` helper daemon.
-- [`crates/velru-ui`](crates/velru-ui): Native Rust + Slint `1.8.0` desktop/live-session GUI (`renderer-winit-software`), WCAG AA Light/Dark themes, asynchronous downloads/Wi-Fi/USB operations, background 30s automatic telemetry flush when opted in, and manual report preview/send-once controls.
+- [`crates/velru-ui`](crates/velru-ui): Native Rust + Slint `1.8.0` desktop/live-session GUI (`renderer-winit-software`), WCAG AA Light/Dark themes, Ethernet downloads, offline USB operations, local health alerts and separately reviewed incident reports, background 30s automatic telemetry flush when opted in, and manual report preview/send-once controls.
 - [`crates/velru-flasher`](crates/velru-flasher): Cross-platform one-click USB creator (`velru-flasher` for Linux `.deb` / AppDir / AppImage and Windows `.exe`) with strict removable-USB safety filters, Ventoy `1.1.19` provisioning, post-write ISO SHA-256 readback, one-click signed Flasher & Launcher ISO updater, and opt-out telemetry preference persistence (`state/telemetry.json`).
-- [`live/`](live/README.md): Debian 13 (`trixie`) `live-build` recipes (`build-p1.sh` console baseline + `build-launcher.sh` desktop session bundling `velru`, `velrud.service`, and `velru-ui`).
+- [`live/`](live/README.md): Debian 13 (`trixie`) `live-build` recipes (`build-p1.sh` console baseline + `build-launcher.sh` desktop session bundling `velru`, `velrud.service`, `velru-healthd.service` and `velru-ui`).
 - [`catalogue/`](catalogue/): Pinned OpenPGP trust root (`trust-root.json`, `trust-root.json.sig`, `keys/velru-trust-root.gpg`), signed distro metadata (`catalogue.json`, `catalogue.json.sig`), and distro signing keyrings.
-- [`telemetry/`](telemetry/README.md) & [`site/`](site/index.html): Privacy-preserving Cloudflare Workers + D1 collector (`/v1/*`, `/v2/*`, secret-gated `/v2/admin/telemetry`) and static GitHub Pages publisher ([`tools/p12/build.py`](tools/p12/build.py)).
+- [`telemetry/`](telemetry/README.md) & [`site/`](site/index.html): Privacy-preserving Cloudflare Workers + D1 collector (`/v1/*`, `/v2/*`, Access-protected `/v2/admin/telemetry`) and static GitHub Pages publisher ([`tools/p12/build.py`](tools/p12/build.py)).
 
 ## Release & distribution model
 
-- **Unified signed releases:** [`.github/workflows/release.yml`](.github/workflows/release.yml) auto-bumps patch versions on releasable `main` changes, builds Linux packages (`.deb`, portable `-AppDir.tar.gz`, binaries), the graphical Debian Live ISO (`velru-launcher-<ver>-amd64.iso`), Windows USB creator ZIP, CycloneDX 1.5 SBOMs, and detached OpenPGP signatures (`SHA256SUMS.sig`, `velru-release-manifest.json.sig`), then publishes a signed GitHub Release.
-- **No unsigned previews:** [`.github/workflows/pages.yml`](.github/workflows/pages.yml) and `velru-flasher` publish and consume **only** signed GitHub Releases verified against the embedded OpenPGP trust root.
+Build with Rust 1.83 or newer. CI uses 1.85.0. The graphical launcher currently supports Ethernet and offline operation. Wireless testing is suspended during [freeze containment](docs/experiments/2026-12-16-freeze-38.md).
+
+[CI, Build, Test & Release](.github/workflows/release.yml) reads the reviewed workspace version and checks the Linux and Windows packages and launcher ISO. Only an explicitly approved manual run on main may sign and publish. Configure required reviewers on the release environment and store the signing key there. The final step compares the uploaded draft assets with the verified local files.
+
+[Pages](.github/workflows/pages.yml) refreshes after publication, on schedule or by manual request. It requires a complete published release. The flasher verifies signatures against its OpenPGP trust root. The [private admin panel](admin/README.md) has a separate signing policy.
+
 - **One-click in-app updates:** Running `velru-flasher` checks GitHub Releases for newer signed Flasher packages and newer Launcher ISOs and applies verified updates cleanly.
 
 ## Documentation
@@ -37,7 +41,7 @@ Velru is an open-source multi-OS live installer built on upstream Ventoy, a mini
 
 - **P1–P8 (Core, Linux, CLI, Handoff, Fault Benchmarks, IPC, Signed Catalogue, Slint UI & Packaging):** Implemented and verified across workspace suites, QEMU/OVMF/SeaBIOS boot tests, SBOM/licence audits (`THIRD_PARTY_NOTICES.md`), and container package tests.
 - **P9–P14 (GUI Hardening, Flasher Safety, Trust Bundle, Signed Release Automation & Site):** Trust root & delegated CI OpenPGP signing provisioned; unified signed Release CI + signed-only GitHub Pages + one-click Flasher/ISO updater wired cleanly.
-- **P17 (Expanded Telemetry & Dynamic Boot Compatibility):** Privacy-safe hardware/timing/error telemetry (`flasher` + `launcher`), pre-checked Flasher consent toggle persisted on USB, 30s background flush with client/server deduplication, permanent `boot_compatibility` (`>= 5` reports), rolling 30-day public stats (`k >= 20` threshold), and `ADMIN_TOKEN`-gated maintainer endpoint live on Cloudflare Workers + D1.
+- **P17 (Expanded Telemetry & Dynamic Boot Compatibility):** Privacy-safe hardware/timing/error telemetry (`flasher` + `launcher`), pre-checked Flasher consent toggle persisted on USB, 30s background flush with client/server deduplication, permanent `boot_compatibility` (`>= 5` reports), rolling 30-day public stats (`k >= 20` threshold), and an Access-protected maintainer endpoint for Cloudflare Workers + D1.
 - **Still pending full end-to-end validation:** Physical multi-machine hardware tests, live Windows USB provisioning VM test, and full multi-GB Mint/Ubuntu/Fedora installer VM completion runs.
 
 ## Local verification

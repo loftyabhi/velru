@@ -1,4 +1,4 @@
-"""Assemble a candidate from one P8 run. Only 'publish' can create a GitHub Release."""
+"""Assemble a candidate from one P8 run. Only the approved publish stage can expose a verified draft."""
 import argparse
 import hashlib
 import json
@@ -17,7 +17,7 @@ MANIFEST = "velru-release-manifest.json"
 SUMS = "SHA256SUMS"
 PORTABLE = [f"velru-flasher-{VERSION}-x86_64{s}" for s in ("-AppDir.tar.gz", ".AppImage")]
 COMMITS = ["velru-linux.commit", "velru-windows.commit", "velru-launcher.commit"]
-REQUIRED = COMMITS + [MANIFEST, ISO, f"velru-flasher_{VERSION}_amd64.deb",
+REQUIRED = COMMITS + [MANIFEST, ISO, f"velru-linux-x86_64-{VERSION}.tar.gz", f"velru-flasher_{VERSION}_amd64.deb",
             f"velru-flasher-{VERSION}-windows-x86_64.zip",
             "velru-sbom.cdx.json", "velru-windows-sbom.cdx.json"]
 
@@ -99,7 +99,7 @@ def verify(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["assemble", "verify", "publish"])
+    parser.add_argument("action", choices=["assemble", "verify", "stage", "publish"])
     parser.add_argument("directory", type=Path)
     parser.add_argument("--artifacts", type=Path)
     args = parser.parse_args()
@@ -115,7 +115,7 @@ def main():
         (directory / SUMS).write_bytes(checksums(directory))
         return
     assets = verify(directory)
-    if args.action == "publish":
+    if args.action in ("stage", "publish"):
         def git(*cmd):
             return subprocess.check_output(["git", *cmd], cwd=ROOT, text=True).strip()
         if git("status", "--porcelain") or git("rev-parse", TAG + "^{commit}") != git("rev-parse", "HEAD"):
@@ -124,8 +124,29 @@ def main():
                      f"refs/tags/{TAG}", f"refs/tags/{TAG}^{{}}")
         if not remote or remote.splitlines()[-1].split()[0] != git("rev-parse", "HEAD"):
             raise ValueError("Remote release tag must point to this checkout")
-        subprocess.run(["gh", "release", "create", TAG, "--repo", REPO, "--verify-tag",
-                        "--generate-notes", *map(str, assets)], check=True)
+        if args.action == "stage":
+            subprocess.run(["gh", "release", "create", TAG, "--repo", REPO, "--verify-tag",
+                            "--draft", "--generate-notes", *map(str, assets)], check=True)
+            return
+        releases = json.loads(subprocess.check_output(["gh","api",f"repos/{REPO}/releases?per_page=100"]))
+        drafts = [r for r in releases if r["draft"] and r["tag_name"] == TAG]
+        if len(drafts) != 1:
+            raise ValueError("Expected exactly one staged draft")
+        draft = drafts[0]
+        verify_upload(draft, assets)
+        head = subprocess.check_output(["gh","api",f"repos/{REPO}/commits/main","--jq",".sha"], text=True).strip()
+        if head != git("rev-parse","HEAD"):
+            raise ValueError("Stale source revision")
+        subprocess.run(["gh","api","--method","PATCH",f"repos/{REPO}/releases/{draft['id']}",
+                        "-F","draft=false"],check=True)
+
+
+def verify_upload(draft, assets):
+    expected = {p.name: ("sha256:" + digest(p), p.stat().st_size) for p in assets}
+    uploaded = {a["name"]: (a.get("digest"), a["size"]) for a in draft["assets"] if a["state"]=="uploaded"}
+    if (not draft["draft"] or draft["prerelease"] or draft["tag_name"] != TAG
+            or len(draft["assets"]) != len(expected) or uploaded != expected):
+        raise ValueError("Unverified draft or remote asset mismatch")
 
 
 if __name__ == "__main__":

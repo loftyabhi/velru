@@ -24,6 +24,18 @@ use zeroize::Zeroize;
 
 const EPHEMERAL_WIFI_CON: &str = "velru-live-wifi";
 
+// Temporary launcher policy (#38). Ordinary host installations are not affected.
+fn launcher_wifi_disabled() -> bool {
+    std::path::Path::new("/etc/velru-wifi-disabled").exists()
+}
+
+fn wifi_disabled_error() -> VelruError {
+    VelruError::new(
+        ErrorCode::PolicyRejected,
+        "Wi-Fi is temporarily disabled in Velru. Use Ethernet or continue offline.",
+    )
+}
+
 /// Unprivileged host NetworkManager adapter (`P9-03`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxNetworkAdapter;
@@ -367,6 +379,18 @@ impl LinuxNetworkAdapter {
             ],
             cancel,
         )?;
+        if launcher_wifi_disabled() {
+            let ethernet = raw
+                .lines()
+                .filter(|line| {
+                    split_nmcli_terse_fields(line)
+                        .get(1)
+                        .is_some_and(|kind| kind == "ethernet")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok(summary(&ethernet, vec![]));
+        }
         let aps = if parse_nmcli_has_wifi_device(&raw) {
             access_points(false, cancel)?
         } else {
@@ -384,6 +408,9 @@ impl LinuxNetworkAdapter {
         &self,
         cancel: &AtomicBool,
     ) -> Result<NetworkStatusSummary, VelruError> {
+        if launcher_wifi_disabled() {
+            return Err(wifi_disabled_error());
+        }
         let raw = nm_cancellable(
             "Device status",
             4,
@@ -443,13 +470,16 @@ impl LinuxNetworkAdapter {
         passphrase: String,
         cancel: &AtomicBool,
     ) -> Result<(), VelruError> {
+        let pass = zeroize::Zeroizing::new(passphrase);
+        if launcher_wifi_disabled() {
+            return Err(wifi_disabled_error());
+        }
         if cancel.load(Ordering::SeqCst) {
             return Err(VelruError::new(
                 ErrorCode::CommitInterrupted,
                 "Wi-Fi connection cancelled before start",
             ));
         }
-        let pass = zeroize::Zeroizing::new(passphrase);
         let ssid = validate_wifi_ssid(ssid)?;
         ensure_radio(cancel)?;
         if cancel.load(Ordering::SeqCst) {

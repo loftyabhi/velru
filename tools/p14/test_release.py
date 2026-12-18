@@ -31,3 +31,16 @@ class Candidate(unittest.TestCase):
             (folder / release.PORTABLE[1]).write_bytes(b"duplicate")
             with self.assertRaisesRegex(ValueError, "exactly one"):
                 release.asset_paths(folder)
+
+    def test_only_complete_matching_draft_is_publishable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = Path(tmp) / "fixture"
+            asset.write_bytes(b"verified")
+            row = dict(name=asset.name, state="uploaded", size=8, digest="sha256:"+release.digest(asset))
+            draft = dict(draft=True, prerelease=False, tag_name=release.TAG, assets=[row])
+            release.verify_upload(draft, [asset])
+            for patch in [dict(draft=False), dict(prerelease=True), dict(tag_name="stale"),
+                          dict(assets=[]), dict(assets=[dict(row, digest=None)]),
+                          dict(assets=[dict(row, state="starter")])]:
+                with self.assertRaises(ValueError):
+                    release.verify_upload({**draft, **patch}, [asset])

@@ -28,6 +28,7 @@ pub enum ErrorCode {
     CommitInterrupted,
     PolicyRejected,
     AcknowledgmentRequired,
+    HelperBusy,
     CommandFailed,
     Io,
 }
@@ -57,6 +58,7 @@ impl ErrorCode {
             Self::CommitInterrupted => "COMMIT_INTERRUPTED",
             Self::PolicyRejected => "POLICY_REJECTED",
             Self::AcknowledgmentRequired => "ACKNOWLEDGMENT_REQUIRED",
+            Self::HelperBusy => "HELPER_BUSY",
             Self::CommandFailed => "COMMAND_FAILED",
             Self::Io => "IO",
         }
@@ -90,6 +92,7 @@ impl ErrorCode {
             Self::CommitInterrupted => "Publishing downloaded ISO to Ventoy was interrupted.",
             Self::PolicyRejected => "Download URL or redirect was rejected by safety policy.",
             Self::AcknowledgmentRequired => "Explicit verification acknowledgment is required.",
+            Self::HelperBusy => "Helper busy. Retry when the current operation finishes.",
             Self::CommandFailed => "System helper command failed.",
             Self::Io => "USB storage read/write error.",
         }
@@ -144,6 +147,7 @@ impl VelruError {
             | ErrorCode::HttpError
             | ErrorCode::TlsInvalid
             | ErrorCode::HttpRangeInvalid => 7,
+            ErrorCode::HelperBusy => 75,
             ErrorCode::BootConfigInvalid | ErrorCode::CommandFailed | ErrorCode::Io => 1,
         }
     }

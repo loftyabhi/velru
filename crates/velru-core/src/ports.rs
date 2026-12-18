@@ -89,6 +89,11 @@ pub struct StreamTransferOutcome {
 
 /// Network HTTP/HTTPS adapter enforcing TLS, redirect validation, identity encoding, and RFC 9110 resume (`P3-02`, `P3-03`).
 pub trait HttpDownloadPort {
+    /// Received, written, durable bytes and worker occupancy percentage.
+    fn stream_metrics(&self) -> (u64, u64, u64, u8) {
+        (0, 0, 0, 0)
+    }
+
     /// Measure latency/health of reviewed mirrors within a bounded budget, sorted best-first (`#32`).
     fn rank_mirrors(&self, mirrors: &[String], _policy: &UrlPolicy) -> Vec<String> {
         mirrors.to_vec()

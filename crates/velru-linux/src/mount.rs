@@ -268,6 +268,15 @@ impl UsbMountPort for LinuxMountAdapter {
     }
 
     fn free_bytes(&self, mountpoint: &Path) -> Result<u64, VelruError> {
-        statvfs_available_bytes(mountpoint)
+        let bytes = statvfs_available_bytes(mountpoint)?;
+        if mountpoint == Path::new("/run/velru/data") {
+            FREE_MIB.store(bytes / 1048576, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(bytes)
     }
 }
+
+// Populated only by the existing USB capacity probe. Health IPC never
+// performs synchronous filesystem I/O against a potentially blocked drive.
+pub(crate) static FREE_MIB: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);

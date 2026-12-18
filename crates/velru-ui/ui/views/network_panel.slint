@@ -49,97 +49,18 @@ export component NetworkPanel inherits VerticalLayout {
                     color: Theme.ink;
                     vertical-alignment: center;
                 }
-                if AppData.live-helper: VelruButton {
-                    label: AppData.operation == "Scanning" ? "Scanning…" : AppData.localized("Scan Wi-Fi", "WLAN suchen", "Rechercher des réseaux", "वाई-फ़ाई खोजें");
-                    quiet: true;
-                    enabled: !AppData.network-busy;
-                    clicked => { AppLogic.refresh-network(); }
+                StatusTag {
+                    label: "Temporarily disabled";
+                    tone: "warn";
                 }
             }
 
-            if !AppData.live-helper: VerticalLayout {
-                spacing: 10px;
-                HorizontalLayout {
-                    spacing: 12px;
-                    alignment: space-between;
-                    Text {
-                        text: "Wireless network";
-                        font-size: 14px;
-                        color: Theme.muted;
-                        vertical-alignment: center;
-                    }
-                    VelruButton {
-                        label: AppData.network-state == "Wi-Fi" ? "Connected (preview)" : "Connect";
-                        pressed-state: AppData.network-state == "Wi-Fi";
-                        clicked => { AppLogic.open-wifi-modal(); }
-                    }
-                }
-
-                Rectangle { height: 1px; background: Theme.hairline; }
-
-                HorizontalLayout {
-                    spacing: 12px;
-                    alignment: space-between;
-                    Text {
-                        text: "Secondary wireless network";
-                        font-size: 14px;
-                        color: Theme.muted;
-                        vertical-alignment: center;
-                    }
-                    VelruButton {
-                        label: AppData.localized("Connect", "Verbinden", "Se connecter", "जुड़ें");
-                        clicked => { AppLogic.open-wifi-modal(); }
-                    }
-                }
+            Text {
+                text: "Wi-Fi is temporarily disabled during stability testing. Use Ethernet or continue offline with saved images.";
+                font-size: 14px;
+                color: Theme.muted;
+                wrap: word-wrap;
             }
-
-            if AppData.live-helper && AppData.wifi-networks.length == 0: HorizontalLayout {
-                spacing: 12px;
-                alignment: space-between;
-                Text {
-                    text: AppData.active-wifi-ssid != "" ? "Connected: " + AppData.active-wifi-ssid : "No wireless networks detected yet";
-                    font-size: 14px;
-                    color: Theme.muted;
-                    vertical-alignment: center;
-                }
-                VelruButton {
-                    label: AppData.localized("Enter SSID", "SSID eingeben", "Saisir le SSID", "SSID दर्ज करें");
-                    clicked => { AppLogic.open-wifi-modal(); }
-                }
-            }
-
-            if AppData.live-helper && AppData.wifi-networks.length > 0: VerticalLayout {
-                spacing: 8px;
-                for ap in AppData.wifi-networks: VerticalLayout {
-                    spacing: 8px;
-                    HorizontalLayout {
-                        spacing: 12px;
-                        alignment: space-between;
-                        VerticalLayout {
-                            spacing: 2px;
-                            Text {
-                                text: ap.ssid;
-                                font-size: 14px;
-                                font-weight: 600;
-                                color: Theme.ink;
-                            }
-                            Text {
-                                text: ap.detail;
-                                font-size: 12px;
-                                color: Theme.muted;
-                            }
-                        }
-                        VelruButton {
-                            label: ap.active ? "Connected" : "Connect";
-                            pressed-state: ap.active;
-                            enabled: !AppData.network-busy;
-                            clicked => { AppLogic.connect-wifi-ssid(ap.ssid); }
-                        }
-                    }
-                    Rectangle { height: 1px; background: Theme.hairline; }
-                }
-            }
-
             Text {
                 text: "Offline pauses network use in Velru. Your system connections stay active.";
                 font-size: 12px;

@@ -4,6 +4,22 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import worker from "./worker.mjs";
 
+import { generateKeyPairSync, sign } from "node:crypto";
+const access = generateKeyPairSync("rsa",{modulusLength:2048});
+const signer = generateKeyPairSync("ed25519");
+const config = {
+  ACCESS_PUBLIC_JWK: JSON.stringify({...access.publicKey.export({format:"jwk"}),kid:"key1"}),
+  ACCESS_ISSUER:"https://team.cloudflareaccess.com",ACCESS_AUD:"admin",ADMIN_EMAILS:"admin@example.org",
+  ADMIN_ORIGIN:"https://example.org",
+  CATALOGUE_PUBLIC_KEY_B64: Buffer.from(signer.publicKey.export({format:"jwk"}).x,"base64url").toString("base64")
+};
+function auth(extra={}) {
+  const now = Math.floor(Date.now()/1000);
+  const jwt = [{alg:"RS256",kid:"key1"},{type:"app",iss:config.ACCESS_ISSUER,aud:["admin"],
+    email:config.ADMIN_EMAILS,iat:now,exp:now+60,...extra}].map(x=>Buffer.from(JSON.stringify(x)).toString("base64url")).join(".");
+  return {"content-type":"application/json",origin:config.ADMIN_ORIGIN,
+    "cf-access-jwt-assertion":jwt+"."+sign("sha256",Buffer.from(jwt),access.privateKey).toString("base64url")};
+}
 function fixture() {
   const sql = new DatabaseSync(":memory:");
   const schema = readFileSync(new URL("schema.sql", import.meta.url), "utf8");
@@ -34,7 +50,7 @@ function fixture() {
       }
     },
   };
-  return { DB, sql };
+  return { DB, sql, ...config };
 }
 
 const base = "https://example.org/v1/";
@@ -139,7 +155,7 @@ test("empty, small, open and expired cells stay private; export and cleanup are 
 });
 
 test("v2 rejects PII/unknown keys, deduplicates idempotent events, protects admin route, and hides k<20", async () => {
-  const env = { ...fixture(), ADMIN_TOKEN: "secret-token" };
+  const env = fixture();
   const { sql } = env;
 
   assert.equal((await sendV2(env, { ...eventV2(10), ip: "1.2.3.4" })).status, 400);
@@ -218,11 +234,11 @@ test("v2 rejects PII/unknown keys, deduplicates idempotent events, protects admi
   assert.equal(populated.boot_compatibility["ubuntu-24.04.4-desktop-amd64"].uefi, 5);
   assert.equal(populated.boot_compatibility["ubuntu-24.04.4-desktop-amd64"].secure_boot_strict, 5);
 
-  // Admin endpoint requires Bearer token.
+  // Admin endpoint requires verified identity.
   assert.equal((await worker.fetch(new Request(baseV2 + "admin/telemetry"), env)).status, 401);
   const admin = await worker.fetch(
     new Request(baseV2 + "admin/telemetry", {
-      headers: { Authorization: "Bearer secret-token" },
+      headers: auth(),
     }),
     env
   );
@@ -290,7 +306,7 @@ const eventV3 = (i, overrides = {}) => ({
 
 test("v3 rejects PII/unknown keys, deduplicates, rolls up privately, and expires at 3 months", async () => {
   const env = fixture();
-  env.ADMIN_TOKEN = "secret-admin-token";
+  env.ADMIN_ORIGIN = "https://telemetry.invalid";
 
   assert.equal((await sendV3(env, eventV3(1, { extra_key: 1 }))).status, 400);
   assert.equal((await sendV3(env, eventV3(1, { incident_type: "arbitrary" }))).status, 400);
@@ -304,7 +320,7 @@ test("v3 rejects PII/unknown keys, deduplicates, rolls up privately, and expires
   assert.equal(pub.incidents_v3, undefined);
 
   const admin = await worker.fetch(new Request("https://telemetry.invalid/v2/admin/telemetry", {
-    headers: { authorization: "Bearer secret-admin-token" },
+    headers: auth(),
   }), env);
   assert.equal(admin.status, 200);
   const adminJson = await admin.json();
@@ -318,108 +334,101 @@ test("v3 rejects PII/unknown keys, deduplicates, rolls up privately, and expires
   assert.equal(env.sql.prepare("SELECT COUNT(*) AS n FROM incidents_v3").get().n, 0);
 });
 
-test("admin catalogue workflow enforces auth, HTTPS/mirror policy, confirm, and monotonic rollback", async () => {
+test("Access identity, strict publisher pins, mandatory signatures and monotonic rollback", async () => {
   const env = fixture();
-  env.ADMIN_TOKEN = "secret-admin-token";
-  env.ADMIN_EMAILS = "maintainer@example.org";
-
-  // Public catalogue is 404 before any published revision.
-  assert.equal((await worker.fetch(new Request("https://telemetry.invalid/v1/catalogue"), env)).status, 404);
-
-  // Unauthorized and missing Access identity rejected.
-  assert.equal((await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue"), env)).status, 401);
-  assert.equal((await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue", {
-    headers: { authorization: "Bearer secret-admin-token" },
-  }), env)).status, 403);
-
-  const authHeaders = {
-    "content-type": "application/json",
-    authorization: "Bearer secret-admin-token",
-    "cf-access-authenticated-user-email": "maintainer@example.org",
+  const get = () => worker.fetch(new Request(base+"catalogue"),env);
+  const post = (action,body,headers=auth())=>worker.fetch(new Request(base+"admin/catalogue/"+action,
+    {method:"POST",body:JSON.stringify(body),headers}),env);
+  const signature = row => sign(null,Buffer.from("Velru catalogue v1\n"+row.manifest_json),signer.privateKey).toString("base64");
+  const publish = (row,sig=signature(row))=>post("publish",{revision:row.revision,confirm:true,signature_b64:sig});
+  assert.equal((await get()).status,404);
+  for (const headers of [{authorization:"Bearer secret","cf-access-authenticated-user-email":config.ADMIN_EMAILS},
+    auth({exp:0}),auth({nbf:2147483647}),auth({iss:"elsewhere"}),auth({aud:["other"]}),auth({email:"other@example.org"}),
+    {...auth(),origin:"https://untrusted.example"}, {...auth(),"cf-access-jwt-assertion":"x.y.z"}]) {
+    assert.equal((await post("draft",{},headers)).status,401);
+  }
+  const manifest = JSON.parse(readFileSync(new URL("../catalogue/catalogue.json",import.meta.url)));
+  manifest.published_at_unix = Math.floor(Date.now()/1000);
+  manifest.expires_at_unix = manifest.published_at_unix+86400;
+  for (const patch of [{mirrors:["http://localhost/file.iso"]},{mirrors:["https://evil.example/test.iso"]},
+    {size_bytes:0},{sha256:null},{extra:true}]) {
+    const bad = structuredClone(manifest);
+    Object.assign(bad.releases[0].image,patch);
+    assert.equal((await post("draft",{manifest:bad})).status,400);
+  }
+  const draft = async () => {
+    const res = await post("draft",{manifest,actor:"forged"});
+    assert.equal(res.status,201);
+    const row = await res.json();
+    assert.equal(row.actor,config.ADMIN_EMAILS);
+    return row;
   };
+  const first = await draft();
+  assert.equal((await post("publish",{revision:first.revision})).status,400);
+  assert.equal((await post("publish",{revision:first.revision,confirm:true})).status,403);
+  assert.equal((await publish(first,Buffer.alloc(64).toString("base64"))).status,403);
+  assert.equal((await publish(first)).status,200);
+  const stale = await draft();
+  manifest.releases[0].image.sha256 = "b".repeat(64);
+  const second = await draft();
+  assert.equal((await publish(stale)).status,409);
+  assert.equal((await publish(second)).status,200);
+  const rollback = await (await post("rollback",{target_revision:first.revision,confirm:true})).json();
+  assert.equal(rollback.revision,second.revision+1);
+  assert.equal((await (await get()).json()).revision,second.revision);
+  assert.equal((await publish(rollback,signature(first))).status,403);
+  assert.equal((await publish(rollback)).status,200);
+  const current = await (await get()).json();
+  assert.equal(current.manifest.catalogue_version,rollback.revision);
+  assert.equal(current.manifest.releases[0].image.sha256,JSON.parse(first.manifest_json).releases[0].image.sha256);
+  assert.equal(env.sql.prepare("SELECT COUNT(*) n FROM catalogue_revisions WHERE status='published'").get().n,1);
+  env.sql.exec("UPDATE catalogue_revisions SET signature_b64=NULL WHERE status='published'");
+  assert.equal((await get()).status,503);
+});
 
-  // Reject non-HTTPS and private mirror hosts.
-  const badDraft = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/draft", {
-    method: "POST",
-    headers: authHeaders,
-    body: JSON.stringify({
-      summary: "bad mirror",
-      manifest: {
-        schema_version: 1,
-        catalogue_version: 1,
-        releases: [{
-          release_id: "fedora-41-workstation",
-          display_name: "Fedora Workstation 41",
-          image: { mirrors: ["http://127.0.0.1/fedora.iso"] },
-        }],
-      },
-    }),
-  }), env);
-  assert.equal(badDraft.status, 400);
-
-  // Valid draft v1 -> publish -> draft v2 -> publish -> rollback to v1 (creates v3).
-  const makeManifest = (ver, sha) => ({
-    schema_version: 1,
-    catalogue_version: ver,
-    releases: [{
-      release_id: "debian-13-amd64",
-      display_name: "Debian 13",
-      status: "active",
-      image: {
-        mirrors: ["https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/debian-13.iso"],
-        sha256: sha,
-      },
-    }],
+test("maintainer panel loads, edits, reviews and signs the exact Worker draft", async () => {
+  const {runInNewContext} = await import("node:vm");
+  const {execFileSync} = await import("node:child_process");
+  const {mkdtempSync, writeFileSync, rmSync} = await import("node:fs");
+  const {tmpdir} = await import("node:os");
+  const {fileURLToPath} = await import("node:url");
+  const env = fixture();
+  const read = path => readFileSync(new URL(path,import.meta.url),"utf8");
+  const element = () => ({
+    addEventListener(event, fn) { this[event]=fn; }, appendChild(){}, append(){},
+    querySelector(){ return this; }, showModal(){this.open=true;}, close(){this.open=false;}
   });
-
-  const d1 = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/draft", {
-    method: "POST",
-    headers: authHeaders,
-    body: JSON.stringify({ summary: "Initial Debian 13", manifest: makeManifest(1, "a".repeat(64)) }),
-  }), env);
-  assert.equal(d1.status, 201);
-  const d1Json = await d1.json();
-  assert.equal(d1Json.revision, 1);
-
-  // Publish without confirm:true is rejected.
-  const noConfirm = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/publish", {
-    method: "POST",
-    headers: authHeaders,
-    body: JSON.stringify({ revision: 1 }),
-  }), env);
-  assert.equal(noConfirm.status, 400);
-
-  const pub1 = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/publish", {
-    method: "POST",
-    headers: authHeaders,
-    body: JSON.stringify({ revision: 1, confirm: true, signature_b64: "c2ln" }),
-  }), env);
-  assert.equal(pub1.status, 200);
-
-  const d2 = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/draft", {
-    method: "POST",
-    headers: authHeaders,
-    body: JSON.stringify({ summary: "Update SHA", manifest: makeManifest(2, "b".repeat(64)) }),
-  }), env);
-  assert.equal(d2.status, 201);
-  assert.equal((await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/publish", {
-    method: "POST",
-    headers: authHeaders,
-    body: JSON.stringify({ revision: 2, confirm: true }),
-  }), env)).status, 200);
-
-  // Rollback to revision 1 creates monotonic revision 3.
-  const rb = await worker.fetch(new Request("https://telemetry.invalid/v1/admin/catalogue/rollback", {
-    method: "POST",
-    headers: authHeaders,
-    body: JSON.stringify({ target_revision: 1, confirm: true }),
-  }), env);
-  assert.equal(rb.status, 201);
-  const rbJson = await rb.json();
-  assert.equal(rbJson.revision, 3);
-
-  const pubCat = await (await worker.fetch(new Request("https://telemetry.invalid/v1/catalogue"), env)).json();
-  assert.equal(pubCat.revision, 3);
-  assert.equal(pubCat.manifest.catalogue_version, 3);
-  assert.equal(pubCat.manifest.releases[0].image.sha256, "a".repeat(64));
+  const elements = Object.fromEntries(Array.from(read("../admin/index.html").matchAll(/\bid="([^"]+)"/g),m=>[m[1],element()]));
+  const ui = id => elements[id];
+  runInNewContext(read("../admin/admin.js"), {
+    location:{origin:config.ADMIN_ORIGIN}, URL,
+    document:{getElementById:ui,createElement:element,querySelectorAll:()=>[]},
+    fetch:async (url,options)=>{
+      assert.equal(new URL(url).origin,config.ADMIN_ORIGIN);
+      assert.equal(options.headers?.authorization,undefined);
+      return worker.fetch(new Request(url,{...options, headers:{...options.headers,...auth()}}), env);
+    }
+  });
+  ui("btn-demo").click();
+  await ui("btn-connect").click();
+  const m=JSON.parse(read("../catalogue/catalogue.json"));
+  m.published_at_unix=Math.floor(Date.now()/1000);
+  m.expires_at_unix=m.published_at_unix+3600;
+  ui("manifest").value=JSON.stringify(m);
+  ui("import").click();
+  await ui("btn-save-draft").click();
+  ui("btn-publish-rev").click();
+  assert.equal(ui("publish-dialog").open,true);
+  const dir=mkdtempSync(tmpdir()+"/velru-test-");
+  try {
+    writeFileSync(dir+"/draft",ui("sign-input").value);
+    writeFileSync(dir+"/key",signer.privateKey.export({type:"pkcs8",format:"pem"}),{mode:0o600});
+    ui("pub-sig").value=execFileSync(process.execPath,
+      [fileURLToPath(new URL("../tools/ci/sign_catalogue.mjs",import.meta.url)),dir+"/draft",dir+"/key"],{encoding:"utf8"}).trim();
+    ui("pub-confirm").checked=true;
+    await ui("publish-dialog").submit({preventDefault(){}});
+    const response=await worker.fetch(new Request(base+"catalogue"),env);
+    assert.equal(response.status,200);
+    assert.equal((await response.json()).manifest_json,ui("sign-input").value);
+  } finally { rmSync(dir,{recursive:true}); }
 });

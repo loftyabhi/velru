@@ -477,6 +477,22 @@ export component SettingsView inherits VerticalLayout {
                 color: Theme.muted;
             }
             if AppData.reporting-available: VerticalLayout {
+                spacing: 8px;
+                Text { text: "Health monitor · " + AppData.health-status; wrap: word-wrap; color: Theme.ink; }
+                Text { text: "Collect incidents in memory while online for this session. Review and send individually. Turning this off clears pending incidents. A send in progress may finish."; wrap: word-wrap; color: Theme.muted; font-size: 13px; }
+                VelruButton {
+                    label: AppData.health-enabled ? "Stop collecting incidents" : "Collect incidents";
+                    clicked => { AppLogic.set-health-reporting(!AppData.health-enabled); }
+                }
+                if AppData.health-preview != "": Text { text: AppData.health-preview; wrap: word-wrap; color: Theme.ink; font-size: 13px; }
+                if AppData.health-preview != "": VelruButton {
+                    label: "Send this incident";
+                    enabled: AppData.network-state != "Offline" && !AppData.network-busy;
+                    clicked => { AppLogic.send-health(); }
+                }
+                Text { text: "Activity reports"; color: Theme.ink; }
+            }
+            if AppData.reporting-available: VerticalLayout {
                 spacing: 10px;
                 HorizontalLayout {
                     spacing: 8px;

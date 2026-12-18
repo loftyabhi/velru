@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https://velru-telemetry.pdfworker.workers.dev https://api.github.com; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https://api.github.com; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Velru Control Center — Maintainer Admin</title>
   <link rel="stylesheet" href="admin.css">
@@ -17,10 +17,6 @@
     <span>velru <strong>control center</strong></span>
   </a>
   <div class="auth-bar" role="region" aria-label="Worker connection">
-    <label class="sr-only" for="worker-url">Worker URL</label>
-    <input id="worker-url" type="url" value="https://velru-telemetry.pdfworker.workers.dev" placeholder="https://your-worker.workers.dev" autocomplete="off">
-    <label class="sr-only" for="admin-token">Admin Bearer Token</label>
-    <input id="admin-token" type="password" placeholder="ADMIN_TOKEN (in memory only)" autocomplete="off">
     <button id="btn-connect" class="btn primary" type="button">Connect</button>
     <button id="btn-demo" class="btn" type="button">Load Demo</button>
     <span id="conn-badge" class="badge muted" aria-live="polite">Disconnected</span>
@@ -116,18 +112,14 @@
       </div>
 
       <div class="card">
+        <label>Complete manifest JSON
+          <textarea id="manifest" rows="9" spellcheck="false"></textarea>
+        </label>
+        <button type="button" id="import" class="btn">Load manifest into editor</button>
         <h2 id="editor-title">Edit Release Entry</h2>
         <form id="entry-form" novalidate>
           <label>Release ID <input id="f-id" type="text" required pattern="[a-z0-9._-]{1,80}" placeholder="fedora-41-workstation-amd64"></label>
           <label>Display Name <input id="f-name" type="text" required maxlength="120" placeholder="Fedora Workstation 41"></label>
-          <label>Status
-            <select id="f-status">
-              <option value="active">active</option>
-              <option value="disabled">disabled</option>
-              <option value="deprecated">deprecated</option>
-              <option value="revoked">revoked</option>
-            </select>
-          </label>
           <label>HTTPS Mirrors (one per line)
             <textarea id="f-mirrors" rows="3" placeholder="https://download.fedoraproject.org/pub/fedora/linux/releases/41/Workstation/x86_64/iso/Fedora-Workstation-Live-x86_64-41-1.4.iso"></textarea>
           </label>
@@ -247,7 +239,9 @@
   <form method="dialog" class="dialog-box">
     <h2 id="pub-title">Confirm Catalogue Publication</h2>
     <p id="pub-summary">Publishing makes this revision live on <code>/v1/catalogue</code>.</p>
-    <label>Detached Signature (base64, optional) <input id="pub-sig" type="text" maxlength="512" placeholder="Base64 minisign/GPG signature"></label>
+    <label>Exact manifest for offline signing
+        <textarea id="sign-input" readonly rows="5"></textarea></label>
+    <label>Ed25519 signature (base64, required) <input id="pub-sig" type="text" required maxlength="88" placeholder="Paste offline signature"></label>
     <label class="checkbox-row"><input id="pub-confirm" type="checkbox" required> I verified HTTPS mirrors, SHA-256 digests, and publisher evidence.</label>
     <div class="form-row">
       <button id="pub-submit" class="btn primary" type="submit">Publish Live</button>
@@ -258,7 +252,7 @@
 
 <footer>
   <strong>velru control center</strong>
-  <span>Private maintainer UI · Zero cookies · Token kept in memory only</span>
+  <span>Private maintainer UI · Access identity required · Offline catalogue signing</span>
 </footer>
 </body>
 </html>

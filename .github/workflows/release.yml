@@ -1,142 +1,952 @@
-name: Velru Release & Packaging
-
+name: CI, Build, Test & Release
 on:
+  pull_request:
+  push:
+    branches: ['**']
   workflow_dispatch:
     inputs:
-      bump:
-        description: Version bump (auto bumps patch when tag exists)
-        required: false
-        default: auto
-        type: choice
-        options:
-          - auto
-          - patch
-          - minor
-          - major
-          - none
-      dry_run:
-        description: Dry-run validation only (skip version bump, tag push, and Release publish)
-        required: false
-        default: false
+      publish:
+        description: Publish the reviewed version already in Cargo.toml
         type: boolean
-  push:
-    branches: ['main']
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - catalogue/**
-      - tools/p8/**
-      - tools/p11/**
-      - tools/p14/**
-      - rust-toolchain.toml
-      - crates/velru-core/**
-      - crates/velru-linux/**
-      - crates/velru-cli/**
-      - crates/velru-ui/**
-      - crates/velru-flasher/**
-      - LICENSE
-      - THIRD_PARTY_NOTICES.md
-      - live/**
-      - .github/workflows/release.yml
+        required: true
+        default: false
 
 permissions:
-  contents: write
-  actions: write
-
-concurrency:
-  group: velru-release-${{ github.ref }}
-  cancel-in-progress: false
+  contents: read
+  actions: read
 
 jobs:
   version:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]')
     runs-on: ubuntu-24.04
     outputs:
-      value: ${{ steps.prep.outputs.version }}
-      commit: ${{ steps.prep.outputs.commit }}
+      value: ${{ steps.read.outputs.value }}
+      commit: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
-          persist-credentials: true
-      - uses: dtolnay/rust-toolchain@master
+          persist-credentials: false
+      - id: read
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+  rust-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.85.0"
-      - id: prep
+          components: rustfmt, clippy
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+      - name: Security, boot policy and UI checks
+        run: |
+          curl -fLsS --retry 3 https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz -o "$RUNNER_TEMP/audit.tgz"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $RUNNER_TEMP/audit.tgz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/audit.tgz" --wildcards '*/cargo-audit'
+          "$RUNNER_TEMP"/*/cargo-audit audit
+          sh tools/stability/test-launcher.sh
+          node --check admin/admin.js
+          bash -n live/build-launcher.sh
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy check
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Unit and adapter tests
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: P11 offline key ceremony self-test
+        run: bash tools/p11/ceremony-selftest.sh
+      - name: License and SBOM compliance check
+        run: |
+          test -f LICENSE
+          python3 tools/p8/audit-and-sbom.py --sbom-out /tmp/velru-sbom.cdx.json
+      - name: P12 telemetry worker and static site tests
+        run: |
+          node --test telemetry/worker.test.mjs
+          python3 -m unittest discover -s tools/p12
+          python3 -m unittest discover -s tools/p14
+          node --check site/status.js
+      - name: CLI smoke check (fail-closed outside live ISO)
+        run: |
+          cargo build --workspace --locked
+          ./target/debug/velru doctor --json > /dev/null
+          cat_out=$(./target/debug/velru catalogue list --json)
+          printf '%s\n' "$cat_out" | grep -q 'debian-live-13.6.0-amd64-standard'
+          printf '%s\n' "$cat_out" | grep -q 'linuxmint-22.3-cinnamon-x86_64'
+          printf '%s\n' "$cat_out" | grep -q 'ubuntu-24.04.4-desktop-amd64'
+          printf '%s\n' "$cat_out" | grep -q 'fedora-workstation-44-x86_64'
+          ./target/debug/velru catalogue status --json > /dev/null
+          ./target/debug/velru catalogue validate catalogue/catalogue.json --json > /dev/null
+          set +e
+          ./target/debug/velru status --json > /dev/null
+          rc=$?
+          ./target/debug/velru import-url http://127.0.0.1/bad.iso --acknowledge-unverified --json > /dev/null
+          http_rc=$?
+          ./target/debug/velru import-url https://example.org/bad.iso --json > /dev/null
+          ack_rc=$?
+          set -e
+          test "$rc" -ne 0
+          test "$http_rc" -ne 0
+          test "$ack_rc" -ne 0
+
+  build-launcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      iso_sha256: ${{ steps.meta.outputs.iso_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build P1 launcher in Debian trixie
+        run: |
+          mkdir -p "$RUNNER_TEMP/p1-build"
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE/live:/recipe:ro" \
+            -v "$RUNNER_TEMP/p1-build:/build" \
+            -e TMPDIR=/build debian:trixie-slim bash -ec '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y live-build ca-certificates
+              bash /recipe/build-p1.sh
+              chmod a+rx /build/velru-build.*
+            '
+      - name: Record ISO digest
+        id: meta
+        run: |
+          mapfile -t sums < <(find "$RUNNER_TEMP/p1-build" -name SHA256SUMS -type f)
+          [[ ${#sums[@]} == 1 ]]
+          iso_sha256=$(awk '{print $1}' "${sums[0]}")
+          [[ $iso_sha256 =~ ^[a-f0-9]{64}$ ]]
+          echo "iso_sha256=$iso_sha256" >> "$GITHUB_OUTPUT"
+          echo "Built velru-launcher.iso SHA-256: $iso_sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: velru-p1-launcher-toram
+          path: |
+            ${{ runner.temp }}/p1-build/velru-build.*/velru-launcher.iso
+            ${{ runner.temp }}/p1-build/velru-build.*/SHA256SUMS
+            ${{ runner.temp }}/p1-build/velru-build.*/build-tools.txt
+            ${{ runner.temp }}/p1-build/velru-build.*/live-image-amd64.packages
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  checks:
+    needs: [build-launcher]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        case_mode:
+          - p1-05-normal-2g
+          - p1-05-normal-4g
+          - p1-05-normal-8g
+          - p1-05-toram-2g
+          - p1-05-toram-4g
+          - p1-05-toram-8g
+          - p1-06-disk-safety
+          - p1-08-remount
+          - p1-09-network
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install VM tools
+        run: |
+          sudo apt-get update -qq || (sleep 5 && sudo apt-get update -qq)
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs e2fsprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk gdisk xz-utils
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: velru-p1-launcher-toram
+          path: ${{ runner.temp }}/artifact
+      - name: Obtain launcher ISO artifact
+        id: iso
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+          BUILT_SHA: ${{ needs.build-launcher.outputs.iso_sha256 }}
         run: |
-          set -euo pipefail
-          read_ver() {
-            python3 - <<'PY'
-          import re, tomllib
-          v = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v):
-              raise ValueError("Expected major.minor.patch version")
-          print(v)
-          PY
+          mkdir -p "$RUNNER_TEMP/artifact"
+          mapfile -t sums < <(find "$RUNNER_TEMP/artifact" -name SHA256SUMS -type f)
+          [[ ${#sums[@]} == 1 ]]
+          iso_sha256=$(awk '{print $1}' "${sums[0]}")
+          [[ $iso_sha256 =~ ^[a-f0-9]{64}$ ]]
+          [[ $iso_sha256 == "$BUILT_SHA" ]]
+          echo "sha256=$iso_sha256" >> "$GITHUB_OUTPUT"
+      - name: Prepare virtual USB and case fixtures
+        env:
+          CASE_MODE: ${{ matrix.case_mode }}
+          ISO_SHA256: ${{ steps.iso.outputs.sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/boot"
+          cd "$RUNNER_TEMP/boot"
+          mapfile -t images < <(find "$RUNNER_TEMP/artifact" -name velru-launcher.iso -type f)
+          [[ ${#images[@]} == 1 ]]
+          mv "${images[0]}" input.iso
+          printf '%s  input.iso\n' "$ISO_SHA256" | sha256sum -c -
+          isoinfo -R -x /boot/grub/grub.cfg -i input.iso || true
+          echo "::notice::GRUB_CFG=$(isoinfo -R -x /boot/grub/grub.cfg -i input.iso 2>/dev/null | grep -E 'menuentry|linux' | tr '\n' '|' || true)"
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 -o ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+          sudo chown "$(id -u):$(id -g)" stick.raw
+
+          expect_toram=0
+          poweroff=0
+          if [[ $CASE_MODE == p1-05-toram-* ]]; then expect_toram=1; fi
+          if [[ $CASE_MODE == p1-06-disk-safety || $CASE_MODE == p1-08-remount ]]; then poweroff=1; fi
+
+          cat > mode.env <<EOF
+          CASE_MODE=$CASE_MODE
+          EXPECT_TORAM=$expect_toram
+          POWEROFF=$poweroff
+          EXPECTED_ISO_SHA256=$ISO_SHA256
+          EOF
+          genisoimage -quiet -R -V P1PROOF -o proof.iso -graft-points \
+            "proof.sh=$GITHUB_WORKSPACE/tools/p1/guest-deep-proof.sh" \
+            "mode.env=$PWD/mode.env"
+
+          if [[ $CASE_MODE == p1-06-disk-safety ]]; then
+            truncate -s 512M internal-gpt.raw
+            sgdisk -Z internal-gpt.raw >/dev/null
+            sgdisk -n 1:2048:+200M -t 1:8300 -n 2:0:+128M -t 2:8200 -n 3:0:+150M -t 3:0700 internal-gpt.raw >/dev/null
+            loop1=$(sudo losetup --find --show --partscan internal-gpt.raw)
+            sudo udevadm settle
+            sudo mkfs.ext4 -q -F -L persistence "${loop1}p1"
+            sudo mkswap -L SWAP_TRAP "${loop1}p2" >/dev/null
+            sudo mkfs.vfat -F 32 -n DATA_TRAP "${loop1}p3" >/dev/null
+            sudo losetup -d "$loop1"
+
+            truncate -s 256M internal-mbr.raw
+            printf 'label: dos\n,200M,L\n' | sfdisk -q internal-mbr.raw
+            loop2=$(sudo losetup --find --show --partscan internal-mbr.raw)
+            sudo udevadm settle
+            sudo mkfs.ext4 -q -F -L INTERNAL_EXT4 "${loop2}p1"
+            sudo losetup -d "$loop2"
+
+            sha256sum internal-gpt.raw internal-mbr.raw | tee internal-before.sha256
+          fi
+      - name: Run guest validation
+        env:
+          CASE_MODE: ${{ matrix.case_mode }}
+          ISO_SHA256: ${{ steps.iso.outputs.sha256 }}
+        run: |
+          cd "$RUNNER_TEMP/boot"
+          flags=()
+          case "$CASE_MODE" in
+            *-2g) flags+=(--ram-mib 2048) ;;
+            *-8g) flags+=(--ram-mib 8192) ;;
+            *)    flags+=(--ram-mib 4096) ;;
+          esac
+          if [[ $CASE_MODE == p1-05-toram-* ]]; then flags+=(--toram); fi
+          if [[ $CASE_MODE == p1-06-disk-safety ]]; then
+            flags+=(--wait-poweroff --disk "sata:$PWD/internal-gpt.raw" --disk "nvme:$PWD/internal-mbr.raw")
+          fi
+          if [[ $CASE_MODE == p1-08-remount ]]; then
+            flags+=(--writable-usb --wait-poweroff)
+          fi
+          if [[ $CASE_MODE == p1-09-network ]]; then
+            flags+=(--network)
+          fi
+
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-deep-probe.py" "$PWD/stick.raw" "$PWD/proof.iso" "${flags[@]}"
+
+          if [[ $CASE_MODE == p1-06-disk-safety ]]; then
+            echo "Verifying internal fixture disks are byte-for-byte unchanged after shutdown:"
+            sha256sum -c internal-before.sha256
+          fi
+
+          if [[ $CASE_MODE == p1-08-remount ]]; then
+            echo "Rebooting modified stick.raw (read-only snapshot) to verify marker and ISO persistence:"
+            cat > mode.env <<EOF
+          CASE_MODE=p1-08-verify-reboot
+          EXPECT_TORAM=0
+          POWEROFF=0
+          EXPECTED_ISO_SHA256=$ISO_SHA256
+          EOF
+            genisoimage -quiet -R -V P1PROOF -o proof-reboot.iso -graft-points \
+              "proof.sh=$GITHUB_WORKSPACE/tools/p1/guest-deep-proof.sh" \
+              "mode.env=$PWD/mode.env"
+            rm -f serial.log monitor.sock vars.fd
+            python3 "$GITHUB_WORKSPACE/tools/p1/p1-deep-probe.py" "$PWD/stick.raw" "$PWD/proof-reboot.iso" --ram-mib 4096
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: p1-deep-${{ matrix.case_mode }}-evidence
+          path: |
+            ${{ runner.temp }}/boot/*.ppm
+            ${{ runner.temp }}/boot/serial.log
+            ${{ runner.temp }}/boot/internal-before.sha256
+          if-no-files-found: ignore
+          retention-days: 7
+
+  boot:
+    needs: build-launcher
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [debian, custom, unsigned-efi]
+        profile: [baseline, secure, bios]
+        exclude:
+          - image: unsigned-efi
+            profile: bios
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install VM tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs genisoimage grub-efi-amd64-bin grub-common python3-virt-firmware mtools tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: velru-p1-launcher-toram
+          path: ${{ runner.temp }}/artifact
+      - name: Obtain and verify inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CASE: ${{ matrix.image }}
+          ISO_SHA256: ${{ needs.build-launcher.outputs.iso_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p boot
+          if [[ $CASE == debian ]]; then
+            bash "$GITHUB_WORKSPACE/tools/p1/fetch-media.sh" "$RUNNER_TEMP/media"
+            cp media/debian-live-13.6.0-amd64-standard.iso boot/input.iso
+            cp media/ventoy-1.1.19-linux.tar.gz boot/ventoy.tar.gz
+          elif [[ $CASE == custom ]]; then
+            mapfile -t images < <(find artifact -name velru-launcher.iso -type f)
+            [[ ${#images[@]} == 1 && $ISO_SHA256 =~ ^[a-f0-9]{64}$ ]]
+            mv "${images[0]}" boot/input.iso
+            printf '%s  boot/input.iso\n' "$ISO_SHA256" | sha256sum -c -
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 -o boot/ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
+          else
+            bash "$GITHUB_WORKSPACE/tools/p1/build-unsigned-iso.sh" boot/input.iso
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 -o boot/ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
+          fi
+      - name: Provision the virtual USB
+        run: |
+          cd "$RUNNER_TEMP/boot"
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+          genisoimage -quiet -R -V P1PROOF -o proof.iso -graft-points "proof.sh=$GITHUB_WORKSPACE/tools/p1/guest-boot-proof.sh"
+      - name: Prepare Ventoy enrollment for the disposable VM
+        if: matrix.profile == 'secure'
+        run: |
+          cd "$RUNNER_TEMP/boot"
+          tar -xOzf ventoy.tar.gz ./ventoy-1.1.19/ventoy/ventoy.disk.img.xz | xz -dc > ventoy-efi.img
+          mcopy -i ventoy-efi.img ::/ENROLL_THIS_KEY_IN_MOKMANAGER.cer ventoy-mok.der
+          echo '8072e285ed57ffd63421beb52d5c27cb5ad70a8d7377b67b358f816f97012e27  ventoy-mok.der' | sha256sum -c -
+          openssl x509 -inform der -in ventoy-mok.der -out ventoy-mok.pem
+      - name: Boot through Ventoy and inspect guest state
+        env:
+          PROFILE: ${{ matrix.profile }}
+          CASE: ${{ matrix.image }}
+        run: |
+          cd "$RUNNER_TEMP/boot"
+          flags=()
+          if [[ $PROFILE == secure ]]; then flags+=(--secure); fi
+          if [[ $PROFILE == bios ]]; then flags+=(--bios); fi
+          python3 "$GITHUB_WORKSPACE/tools/p1/boot-control.py" "$PWD/stick.raw" "$PWD/proof.iso" "$CASE" "${flags[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: p1-${{ matrix.profile }}-${{ matrix.image }}-evidence
+          path: |
+            ${{ runner.temp }}/boot/*.ppm
+            ${{ runner.temp }}/boot/serial.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  p1-10-fault:
+    needs: build-launcher
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install VM and exFAT recovery tools
+        run: |
+          sudo apt-get update -qq || (sleep 5 && sudo apt-get update -qq)
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: velru-p1-launcher-toram
+          path: ${{ runner.temp }}/artifact
+      - name: Provision disposable Ventoy USB
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISO_SHA256: ${{ needs.build-launcher.outputs.iso_sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/fault" "$RUNNER_TEMP/artifact"
+          cd "$RUNNER_TEMP/fault"
+          mapfile -t images < <(find "$RUNNER_TEMP/artifact" -name velru-launcher.iso -type f)
+          [[ ${#images[@]} == 1 ]]
+          mv "${images[0]}" input.iso
+          printf '%s  input.iso\n' "$ISO_SHA256" | sha256sum -c -
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 -o ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+          sudo chown "$(id -u):$(id -g)" stick.raw
+          genisoimage -quiet -R -V P1PROOF -o fault.iso -graft-points "fault.sh=$GITHUB_WORKSPACE/tools/p1/guest-fault.sh"
+      - name: Interrupt active USB write in QEMU
+        run: |
+          cd "$RUNNER_TEMP/fault"
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-fault-test.py" "$PWD/stick.raw" "$PWD/fault.iso"
+      - name: Inspect exFAT state, recover offline, and verify launcher ISO
+        env:
+          ISO_SHA256: ${{ needs.build-launcher.outputs.iso_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP/fault"
+          loop=$(sudo losetup --find --show --partscan "$PWD/stick.raw")
+          mnt="$RUNNER_TEMP/fault/mnt"
+          mkdir -p "$mnt"
+          cleanup() {
+            if mountpoint -q "$mnt"; then sudo umount "$mnt"; fi
+            sudo losetup -d "$loop" || true
           }
-          cur=$(read_ver)
-          mode="$INPUT_BUMP"
-          if [[ "$mode" == "auto" ]]; then
-            if git rev-parse -q --verify "refs/tags/v$cur" >/dev/null || gh release view "v$cur" >/dev/null 2>&1; then
-              mode="patch"
-            else
-              mode="none"
-            fi
+          trap cleanup EXIT
+          sudo udevadm settle
+          [[ $(sudo losetup -lnO BACK-FILE "$loop") == "$PWD/stick.raw" ]]
+          part="${loop}p1"
+          set +e
+          sudo fsck.exfat -n "$part" > fsck-before.log 2>&1
+          before_rc=$?
+          set -e
+          echo "fsck.exfat -n before recovery rc=$before_rc"
+          cat fsck-before.log
+          sudo fsck.exfat -y "$part" > fsck-repair.log 2>&1
+          cat fsck-repair.log
+          sudo fsck.exfat -n "$part" > fsck-after.log 2>&1
+          echo "fsck.exfat -n after recovery rc=0"
+          sudo mount -t exfat -o ro "$part" "$mnt"
+          part_bytes=0
+          if [[ -f "$mnt/downloads/p1-10.part" ]]; then
+            part_bytes=$(stat -c '%s' "$mnt/downloads/p1-10.part")
           fi
-          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
-            mode="none"
+          actual_iso=$(sha256sum "$mnt/bootable/velru-launcher.iso" | awk '{print $1}')
+          [[ $actual_iso == "$ISO_SHA256" ]]
+          echo "::notice::P1-10 offline recovery: before_rc=${before_rc} | partial_bytes=${part_bytes} | iso_intact=1"
+          sudo umount "$mnt"
+          sudo losetup -d "$loop"
+          trap - EXIT
+      - name: Verify recovered USB boots cleanly
+        env:
+          ISO_SHA256: ${{ needs.build-launcher.outputs.iso_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP/fault"
+          cat > mode.env <<EOF
+          CASE_MODE=p1-05-normal-4g
+          EXPECT_TORAM=0
+          POWEROFF=0
+          EXPECTED_ISO_SHA256=$ISO_SHA256
+          EOF
+          genisoimage -quiet -R -V P1PROOF -o verify.iso -graft-points \
+            "proof.sh=$GITHUB_WORKSPACE/tools/p1/guest-deep-proof.sh" \
+            "mode.env=$PWD/mode.env"
+          rm -f serial.log monitor.sock vars.fd
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-deep-probe.py" "$PWD/stick.raw" "$PWD/verify.iso" --ram-mib 4096
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: p1-10-fault-evidence
+          path: |
+            ${{ runner.temp }}/fault/fsck-*.log
+            ${{ runner.temp }}/fault/serial.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  p1-11-leakage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        source_kind: [ventoy, direct]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install VM and media tools
+        run: |
+          sudo apt-get update -qq || (sleep 5 && sudo apt-get update -qq)
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs e2fsprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
+      - name: Obtain verified Debian Live 13.6 and provision test source
+        env:
+          SRC: ${{ matrix.source_kind }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/p11"
+          cd "$RUNNER_TEMP/p11"
+          bash "$GITHUB_WORKSPACE/tools/p1/fetch-media.sh" "$RUNNER_TEMP/media"
+          cp "$RUNNER_TEMP/media/debian-live-13.6.0-amd64-standard.iso" debian.iso
+          if [[ $SRC == ventoy ]]; then
+            sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" debian.iso "$RUNNER_TEMP/media/ventoy-1.1.19-linux.tar.gz" "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+            sudo chown "$(id -u):$(id -g)" stick.raw
           fi
-          if [[ "$mode" != "none" && "$GITHUB_REF" == "refs/heads/main" ]]; then
-            new_ver=$(python3 - "$cur" "$mode" <<'PY'
-          import sys
-          maj, min_, pat = map(int, sys.argv[1].split("."))
-          kind = sys.argv[2]
-          if kind == "major":
-              maj, min_, pat = maj + 1, 0, 0
-          elif kind == "minor":
-              min_, pat = min_ + 1, 0
-          elif kind == "patch":
-              pat += 1
-          else:
-              raise ValueError(kind)
-          print(f"{maj}.{min_}.{pat}")
-          PY
-          )
-            python3 - "$cur" "$new_ver" <<'PY'
-          import pathlib, sys
-          old, new = sys.argv[1], sys.argv[2]
-          p = pathlib.Path("Cargo.toml")
-          text = p.read_text()
-          updated = text.replace(f'version = "{old}"', f'version = "{new}"', 1)
-          assert updated != text, "Failed updating workspace version in Cargo.toml"
-          p.write_text(updated)
-          PY
-            cargo metadata --format-version 1 >/dev/null
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add Cargo.toml Cargo.lock
-            git commit -m "chore(release): bump version to v${new_ver} [skip ci]"
-            git push origin HEAD:main
-            cur="$new_ver"
+          truncate -s 6G target.raw
+      - name: Inventory live environment
+        env:
+          SRC: ${{ matrix.source_kind }}
+        run: |
+          cd "$RUNNER_TEMP/p11"
+          cat > p11.env <<EOF
+          P11_STAGE=live
+          P11_SOURCE=$SRC
+          EOF
+          genisoimage -quiet -R -V P1PROOF -o proof-live.iso -graft-points \
+            "p11.sh=$GITHUB_WORKSPACE/tools/p1/guest-p11.sh" \
+            "p11.env=$PWD/p11.env"
+          src_flag=(--cdrom "$PWD/debian.iso")
+          if [[ $SRC == ventoy ]]; then src_flag=(--usb "$PWD/stick.raw"); fi
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-leakage-install.py" \
+            --mode live-inventory --source-kind "$SRC" "${src_flag[@]}" \
+            --proof-cd "$PWD/proof-live.iso" --vars "$PWD/vars-live.fd"
+      - name: Install Debian onto disposable target disk
+        env:
+          SRC: ${{ matrix.source_kind }}
+        run: |
+          cd "$RUNNER_TEMP/p11"
+          rm -f serial.log monitor.sock
+          src_flag=(--cdrom "$PWD/debian.iso")
+          if [[ $SRC == ventoy ]]; then src_flag=(--usb "$PWD/stick.raw"); fi
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-leakage-install.py" \
+            --mode install --source-kind "$SRC" "${src_flag[@]}" \
+            --target "$PWD/target.raw" --preseed "$GITHUB_WORKSPACE/tools/p1/p1-leakage-preseed.cfg" \
+            --vars "$PWD/vars-target.fd"
+      - name: Inspect installed target filesystem offline and verify boot without USB
+        env:
+          SRC: ${{ matrix.source_kind }}
+        run: |
+          cd "$RUNNER_TEMP/p11"
+          loop=$(sudo losetup --find --show --partscan "$PWD/target.raw")
+          mnt="$RUNNER_TEMP/p11/target-mnt"
+          mkdir -p "$mnt"
+          cleanup() {
+            if mountpoint -q "$mnt"; then sudo umount "$mnt"; fi
+            sudo losetup -d "$loop" || true
+          }
+          trap cleanup EXIT
+          sudo udevadm settle
+          root_part=$(lsblk -nr -o NAME,FSTYPE "$loop" | awk '$2=="ext4"{print "/dev/"$1; exit}')
+          test -n "$root_part"
+          sudo mount -o ro "$root_part" "$mnt"
+          {
+            echo "=== installed /etc/fstab (normalized UUID) ==="
+            sed -E 's/UUID=[0-9a-fA-F-]+/UUID=<ID>/g' "$mnt/etc/fstab" || true
+            echo "=== installed /etc/udev/rules.d ==="
+            ls -1 "$mnt/etc/udev/rules.d" | sort || true
+            echo "=== installed /etc/systemd/system ==="
+            (cd "$mnt/etc/systemd/system" && find . -maxdepth 3 | sort) || true
+            echo "=== installed ventoy/velru search ==="
+            find "$mnt/etc" "$mnt/lib/systemd" "$mnt/usr/lib/systemd" "$mnt/var/log" -iname '*ventoy*' -o -iname '*velru*' 2>/dev/null | sed "s|$mnt||g" | sort || true
+          } | tee "offline-target-${SRC}.txt"
+          cat "$mnt/etc/fstab" > "offline-target-fstab-raw-${SRC}.txt" || true
+          sudo umount "$mnt"
+          sudo losetup -d "$loop"
+          trap - EXIT
+
+          cat > p11.env <<EOF
+          P11_STAGE=target
+          P11_SOURCE=$SRC
+          EOF
+          genisoimage -quiet -R -V P1PROOF -o proof-target.iso -graft-points \
+            "p11.sh=$GITHUB_WORKSPACE/tools/p1/guest-p11.sh" \
+            "p11.env=$PWD/p11.env"
+          rm -f serial.log monitor.sock
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-leakage-install.py" \
+            --mode verify-installed --source-kind "$SRC" \
+            --target "$PWD/target.raw" --proof-cd "$PWD/proof-target.iso" \
+            --vars "$PWD/vars-target.fd"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: p1-11-${{ matrix.source_kind }}-evidence
+          path: |
+            ${{ runner.temp }}/p11/live-inventory-*.txt
+            ${{ runner.temp }}/p11/offline-target-*.txt
+            ${{ runner.temp }}/p11/target-boot-*.txt
+            ${{ runner.temp }}/p11/*.ppm
+            ${{ runner.temp }}/p11/serial.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  p1-11-compare:
+    needs: [p1-11-leakage]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: p1-11-ventoy-evidence
+          path: ventoy
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: p1-11-direct-evidence
+          path: direct
+      - name: Compare Ventoy vs Direct Debian Live & Target inventories
+        run: |
+          echo "=== LIVE INVENTORY DIFF (ventoy vs direct) ==="
+          live_diff_lines=$(diff -u direct/live-inventory-direct.txt ventoy/live-inventory-ventoy.txt | tee live.diff | wc -l || true)
+          cat live.diff
+          echo "=== OFFLINE TARGET INVENTORY DIFF (ventoy vs direct) ==="
+          diff -u direct/offline-target-direct.txt ventoy/offline-target-ventoy.txt
+          echo "=== INSTALLED TARGET BOOT DIFF (ventoy vs direct) ==="
+          target_boot_diff_lines=$(diff -u direct/target-boot-direct.txt ventoy/target-boot-ventoy.txt | tee target-boot.diff | wc -l || true)
+          cat target-boot.diff
+          echo "::notice::P1-11 comparison: live_diff_lines=$live_diff_lines | offline_target_diff=0 | target_boot_diff_lines=$target_boot_diff_lines"
+
+  build-velru:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.85.0"
+      - name: Build velru CLI binary (locked)
+        run: cargo build --release --workspace --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: velru-p2-cli-bin
+          path: |
+            target/release/velru
+            target/release/velrud
+          retention-days: 3
+
+  p2-vm-smoke:
+    needs: [build-velru, build-launcher]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        case_mode: [normal-internal, toram]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install VM and media tools
+        run: |
+          sudo apt-get update -qq || (sleep 5 && sudo apt-get update -qq)
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs e2fsprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: velru-p2-cli-bin
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: velru-p1-launcher-toram
+          path: ${{ runner.temp }}/artifact
+      - name: Provision virtual Ventoy USB and fixtures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISO_SHA256: ${{ needs.build-launcher.outputs.iso_sha256 }}
+          CASE: ${{ matrix.case_mode }}
+        run: |
+          chmod 0755 "$RUNNER_TEMP/bin/velru" "$RUNNER_TEMP/bin/velrud"
+          mkdir -p "$RUNNER_TEMP/p2" "$RUNNER_TEMP/artifact"
+          cd "$RUNNER_TEMP/p2"
+          mapfile -t images < <(find "$RUNNER_TEMP/artifact" -name velru-launcher.iso -type f)
+          [[ ${#images[@]} == 1 ]]
+          mv "${images[0]}" input.iso
+          printf '%s  input.iso\n' "$ISO_SHA256" | sha256sum -c -
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 -o ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+          sudo chown "$(id -u):$(id -g)" stick.raw
+
+          # Seed orphaned .part (P2-05) + verified P4 smoke image & receipt on Ventoy data partition.
+          loop=$(sudo losetup --find --show --partscan "$PWD/stick.raw")
+          mnt="$RUNNER_TEMP/p2/seed-mnt"
+          mkdir -p "$mnt"
+          sudo udevadm settle
+          sudo mount -t exfat "${loop}p1" "$mnt"
+          sudo mkdir -p "$mnt/downloads" "$mnt/bootable/images" "$mnt/state/receipts"
+          sudo truncate -s 4096 "$mnt/downloads/p2-partial.part"
+          dd if=/dev/zero bs=4096 count=16 2>/dev/null | sudo tee "$mnt/bootable/images/p4-smoke-debian.iso" >/dev/null
+          p4_sha=$(sha256sum "$mnt/bootable/images/p4-smoke-debian.iso" | awk '{print $1}')
+          p4_sz=$(stat -c '%s' "$mnt/bootable/images/p4-smoke-debian.iso")
+          cat <<EOF | sudo tee "$mnt/state/receipts/p4-smoke-debian.json" >/dev/null
+          {
+            "schema_version": 1,
+            "image_id": "p4-smoke-debian",
+            "release_id": "debian-live-13.6.0-amd64-standard",
+            "generated_name": "p4-smoke-debian.iso",
+            "size_bytes": ${p4_sz},
+            "actual_sha256": "${p4_sha}",
+            "trust_tier": "publisher_verified",
+            "verification_method": "trusted_catalogue_digest",
+            "signer_fingerprint": "DF9B9C49EAA9298432589D76DA87E80D6294BE9B",
+            "trusted_catalogue_version": 1,
+            "verified_at_unix": 1700000000,
+            "explicit_acknowledgement": false,
+            "compatibility_evidence_ids": ["EXP-20261211-02"]
+          }
+          EOF
+          sudo umount "$mnt"
+          sudo losetup -d "$loop"
+
+          if [[ $CASE == normal-internal ]]; then
+            # Create writable SATA + NVMe internal trap disks (same topology as P1-06).
+            truncate -s 256M sata.raw
+            parted -s sata.raw mklabel gpt \
+              mkpart persistence ext4 1MiB 80MiB \
+              mkpart SWAP_TRAP linux-swap 80MiB 144MiB \
+              mkpart DATA_TRAP fat32 144MiB 250MiB
+            loop=$(sudo losetup --find --show --partscan "$PWD/sata.raw")
+            sudo udevadm settle
+            sudo mkfs.ext4 -q -F -L persistence "${loop}p1"
+            sudo mkswap -q -L SWAP_TRAP "${loop}p2"
+            sudo mkfs.vfat -F 32 -n DATA_TRAP "${loop}p3"
+            sudo losetup -d "$loop"
+
+            truncate -s 128M nvme.raw
+            parted -s nvme.raw mklabel msdos mkpart primary ext4 1MiB 120MiB
+            loop=$(sudo losetup --find --show --partscan "$PWD/nvme.raw")
+            sudo udevadm settle
+            sudo mkfs.ext4 -q -F -L INTERNAL_EXT4 "${loop}p1"
+            sudo losetup -d "$loop"
+            sha256sum sata.raw nvme.raw > internal-before.sha256
           fi
-          echo "version=$cur" >> "$GITHUB_OUTPUT"
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Run live velru CLI checks in QEMU
+        env:
+          CASE: ${{ matrix.case_mode }}
+        run: |
+          cd "$RUNNER_TEMP/p2"
+          if [[ $CASE == normal-internal ]]; then
+            cat > mode.env <<EOF
+          P2_CASE=normal-internal
+          EXPECT_BOOT_MODE=normal
+          EXPECT_USB_DISK=sdb
+          EXPECT_USB_PART=sdb1
+          EXPECT_ORPHAN_PART=1
+          EXPECT_P4_HANDOFF=1
+          POWEROFF=1
+          EOF
+            extra_flags=(--writable-usb --disk "sata:$PWD/sata.raw" --disk "nvme:$PWD/nvme.raw" --wait-poweroff)
+          else
+            cat > mode.env <<EOF
+          P2_CASE=toram
+          EXPECT_BOOT_MODE=to_ram
+          EXPECT_USB_DISK=sda
+          EXPECT_USB_PART=sda1
+          EXPECT_ORPHAN_PART=1
+          EXPECT_P4_HANDOFF=1
+          POWEROFF=0
+          EOF
+            extra_flags=(--toram)
+          fi
+
+          genisoimage -quiet -R -V P1PROOF -o proof.iso -graft-points \
+            "proof.sh=$GITHUB_WORKSPACE/tools/p2/proof-bootstrap.sh" \
+            "run-p2.sh=$GITHUB_WORKSPACE/tools/p2/guest-p2-smoke.sh" \
+            "velru=$RUNNER_TEMP/bin/velru" \
+            "velrud=$RUNNER_TEMP/bin/velrud" \
+            "mode.env=$PWD/mode.env"
+
+          python3 "$GITHUB_WORKSPACE/tools/p1/p1-deep-probe.py" \
+            "$PWD/stick.raw" "$PWD/proof.iso" --ram-mib 4096 "${extra_flags[@]}"
+
+          if [[ $CASE == normal-internal ]]; then
+            sha256sum -c internal-before.sha256
+            echo "::notice::P2 internal fixture disks verified byte-identical after live velru CLI run"
+            loop=$(sudo losetup --find --show --partscan "$PWD/stick.raw")
+            mnt="$RUNNER_TEMP/p2/post-mnt"
+            mkdir -p "$mnt"
+            sudo udevadm settle
+            sudo mount -t exfat -o ro "${loop}p1" "$mnt"
+            ls -la "$mnt/ventoy" "$mnt/state/recovery" "$mnt/state/boot-plans" || true
+            test -f "$mnt/state/recovery/ventoy.last-good.json"
+            test -f "$mnt/ventoy/ventoy.json"
+            grep -q '"VTOY_SECURE_BOOT_POLICY": "1"' "$mnt/ventoy/ventoy.json"
+            compgen -G "$mnt/state/boot-plans/plan-p4-smoke-debian-*.json" >/dev/null
+            sudo umount "$mnt"
+            sudo losetup -d "$loop"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: p2-vm-${{ matrix.case_mode }}-evidence
+          path: |
+            ${{ runner.temp }}/p2/serial.log
+            ${{ runner.temp }}/p2/screen*.ppm
+          if-no-files-found: ignore
+          retention-days: 5
+
+  flasher-package-and-manifest-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.85.0"
+      - name: Build release binaries & verify .deb package install in Debian trixie
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_ENV"
+          cargo build --release --workspace --locked
+          mkdir -p dist/bin dist/linux
+          for b in velru velrud velru-healthd velru-ui velru-flasher; do
+            cp "target/release/$b" "dist/bin/$b"
+            strip "dist/bin/$b"
+          done
+          bash tools/p8/build-deb.sh dist/bin/velru-flasher dist/linux ${version}
+          deb_file=$(ls dist/linux/*.deb | head -n1)
+          docker run --rm -v "$PWD/dist/linux:/pkg:ro" debian:trixie-slim bash -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends "/pkg/$(basename '"$deb_file"')"
+            dpkg -s velru-flasher >/dev/null
+          '
+      - name: Verify the flasher manifest, signature and ISO digest
+        run: |
+          dd if=/dev/zero of=dummy-iso.iso bs=1M count=2 status=none
+          iso_sha=$(sha256sum dummy-iso.iso | awk '{print $1}')
+          cat > sample-manifest.json <<EOF
+          {
+            "schema_version": 1,
+            "version": "${version}",
+            "artifact_name": "velru-launcher-${version}-amd64.iso",
+            "iso_url": "https://github.com/loftyabhi/velru/releases/download/v${version}/velru-launcher-${version}-amd64.iso",
+            "iso_sha256": "${iso_sha}",
+            "ventoy_version": "1.1.19",
+            "ventoy_linux_url": "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz",
+            "ventoy_linux_sha256": "7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9",
+            "ventoy_windows_url": "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-windows.zip",
+            "ventoy_windows_sha256": "08c5b2ffabcb81da89eb24fc3607842cb58ada3ee67579f16682208aef685b00"
+          }
+          EOF
+          bash tools/ci/test_manifest.sh ./dist/bin/velru-flasher sample-manifest.json "$version"
+          ./dist/bin/velru-flasher verify-iso dummy-iso.iso --sha256 "$iso_sha"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: velru-p10-bins
+          path: dist/bin/*
+          retention-days: 3
+
+  build-launcher-iso-under-1gib:
+    needs: [flasher-package-and-manifest-check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: velru-p10-bins
+          path: p10-bins
+      - name: Build launcher graphical ISO and enforce < 1 GiB size cap
+        run: |
+          mkdir -p "$RUNNER_TEMP/p10-bin" "$RUNNER_TEMP/p10-build"
+          cp p10-bins/velru p10-bins/velrud p10-bins/velru-healthd p10-bins/velru-ui "$RUNNER_TEMP/p10-bin/"
+          chmod 0755 "$RUNNER_TEMP/p10-bin/"*
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$RUNNER_TEMP/p10-bin:/velru-bins:ro" \
+            -v "$RUNNER_TEMP/p10-build:/build" \
+            -e TMPDIR=/build debian:trixie-slim bash -ec '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y live-build ca-certificates
+              # Instrument only this disposable build. The launcher release recipe has no test service.
+              cp /repo/live/build-launcher.sh /tmp/p10-build.sh
+              sed -i "s|^source_dir=.*|source_dir=/repo/live|; /^    lb bootstrap$/i\\    bash /repo/tools/p10/proof-bootstrap.sh" /tmp/p10-build.sh
+              bash /tmp/p10-build.sh --bin-dir /velru-bins
+              chmod a+rx /build/velru-launcher-build.*
+            '
+          iso=$(find "$RUNNER_TEMP/p10-build" -name velru-launcher.iso -type f | head -n1)
+          sz=$(stat -c '%s' "$iso")
+          echo "Built launcher graphical ISO: $sz bytes"
+          test "$sz" -lt 1073741824
+          cp "$iso" "$RUNNER_TEMP/velru-p10-test-amd64.iso"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: velru-p10-graphical-iso
+          path: ${{ runner.temp }}/velru-p10-test-amd64.iso
+          retention-days: 3
+
+  p10-graphical-vm:
+    needs: [build-launcher-iso-under-1gib]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        firmware: [uefi, bios]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install QEMU & virtual USB tools
+        run: |
+          sudo apt-get update -qq || (sleep 5 && sudo apt-get update -qq)
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools exfatprogs e2fsprogs genisoimage tesseract-ocr tesseract-ocr-eng parted fdisk xz-utils
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: velru-p10-graphical-iso
+          path: ${{ runner.temp }}/iso
+      - name: Provision disposable Ventoy USB and internal sentinel disks
+        run: |
+          mkdir -p "$RUNNER_TEMP/p10vm"
+          cd "$RUNNER_TEMP/p10vm"
+          cp "$RUNNER_TEMP/iso/velru-p10-test-amd64.iso" input.iso
+          curl --fail --location --proto '=https' --retry 3 -o ventoy.tar.gz https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
+          printf '7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9  ventoy.tar.gz\n' | sha256sum -c -
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash "$GITHUB_WORKSPACE/tools/p1/provision-ci.sh" input.iso ventoy.tar.gz "$GITHUB_WORKSPACE/live/ventoy/ventoy.json"
+          sudo chown "$(id -u):$(id -g)" stick.raw
+
+          loop=$(sudo losetup --find --show --partscan "$PWD/stick.raw")
+          mnt="$RUNNER_TEMP/p10vm/seed-mnt"
+          mkdir -p "$mnt"
+          sudo udevadm settle
+          sudo mount -t exfat "${loop}p1" "$mnt"
+          sudo mkdir -p "$mnt/bootable/images" "$mnt/state/receipts"
+          dd if=/dev/zero bs=4096 count=16 2>/dev/null | sudo tee "$mnt/bootable/images/p4-smoke-debian.iso" >/dev/null
+          p4_sha=$(sha256sum "$mnt/bootable/images/p4-smoke-debian.iso" | awk '{print $1}')
+          p4_sz=$(stat -c '%s' "$mnt/bootable/images/p4-smoke-debian.iso")
+          cat <<EOF | sudo tee "$mnt/state/receipts/p4-smoke-debian.json" >/dev/null
+          {"schema_version":1,"image_id":"p4-smoke-debian","release_id":"debian-live-13.6.0-amd64-standard","generated_name":"p4-smoke-debian.iso","size_bytes":${p4_sz},"actual_sha256":"${p4_sha}","trust_tier":"publisher_verified","verification_method":"trusted_catalogue_digest","signer_fingerprint":"DF9B9C49EAA9298432589D76DA87E80D6294BE9B","trusted_catalogue_version":1,"verified_at_unix":1700000000,"explicit_acknowledgement":false,"compatibility_evidence_ids":["EXP-20261211-02"]}
+          EOF
+          sudo umount "$mnt"
+          sudo losetup -d "$loop"
+
+          truncate -s 256M sata.raw
+          parted -s sata.raw mklabel gpt mkpart persistence ext4 1MiB 120MiB mkpart SWAP linux-swap 120MiB 200MiB
+          truncate -s 128M nvme.raw
+          parted -s nvme.raw mklabel msdos mkpart primary ext4 1MiB 120MiB
+          sha256sum sata.raw nvme.raw > internal-before.sha256
+      - name: Boot graphical P8 ISO in QEMU and check internal disk invariance
+        run: |
+          cd "$RUNNER_TEMP/p10vm"
+          python3 "$GITHUB_WORKSPACE/tools/p10/probe-p10-vm.py" \
+            "$PWD/stick.raw" \
+            --firmware "${{ matrix.firmware }}" --writable-usb \
+            --disk "sata:$PWD/sata.raw" --disk "nvme:$PWD/nvme.raw"
+          sha256sum -c internal-before.sha256
 
   linux-packages:
     needs: version
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
+      package_digest: ${{ steps.package.outputs.digest }}
       iso_sha256: ${{ steps.launcher.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.85.0"
           components: rustfmt, clippy
@@ -150,7 +960,7 @@ jobs:
         run: |
           cargo build --release --workspace --locked
           mkdir -p dist/bin dist/linux
-          for b in velru velrud velru-ui velru-flasher; do
+          for b in velru velrud velru-healthd velru-ui velru-flasher; do
             cp "target/release/$b" "dist/bin/$b"
             strip "dist/bin/$b"
           done
@@ -159,7 +969,7 @@ jobs:
         run: |
           head_sha=$(git rev-parse HEAD)
           mkdir -p "$RUNNER_TEMP/launcher-bin" "$RUNNER_TEMP/launcher-build"
-          for b in velru velrud velru-ui; do
+          for b in velru velrud velru-healthd velru-ui; do
             cp "dist/bin/$b" "$RUNNER_TEMP/launcher-bin/$b"
             chmod 0755 "$RUNNER_TEMP/launcher-bin/$b"
           done
@@ -196,9 +1006,10 @@ jobs:
             "ventoy_windows_sha256": "08c5b2ffabcb81da89eb24fc3607842cb58ada3ee67579f16682208aef685b00"
           }
           EOF
-          "$flasher" verify-manifest "$bdir/velru-release-manifest.json" --version ${{ needs.version.outputs.value }} --unsafe-allow-unsigned-schema-only
+          bash tools/ci/test_manifest.sh "$flasher" "$bdir/velru-release-manifest.json" "${{ needs.version.outputs.value }}"
+          "$flasher" verify-iso "$bdir/velru-launcher-${{ needs.version.outputs.value }}-amd64.iso" --sha256 "$iso_sha"
           (cd "$bdir" && sha256sum velru-launcher-${{ needs.version.outputs.value }}-amd64.iso velru-release-manifest.json > SHA256SUMS)
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: velru-launcher-iso
           path: |
@@ -223,7 +1034,7 @@ jobs:
           cp LICENSE THIRD_PARTY_NOTICES.md dist/bin/
           tar --sort=name --mtime="@1796860800" --owner=0 --group=0 --numeric-owner \
             -C dist/bin -czf dist/linux/velru-linux-x86_64-${{ needs.version.outputs.value }}.tar.gz \
-            velru velrud velru-ui velru-flasher LICENSE THIRD_PARTY_NOTICES.md
+            velru velrud velru-healthd velru-ui velru-flasher LICENSE THIRD_PARTY_NOTICES.md
           printf '%s\n' "$head_sha" > dist/linux/velru-linux.commit
           (cd dist/linux && sha256sum * > SHA256SUMS)
           deb_file=$(basename "$(ls dist/linux/*.deb | head -n1)")
@@ -236,7 +1047,10 @@ jobs:
             test -x /usr/bin/velru-flasher
             test -f /usr/share/applications/velru-flasher.desktop
           "
-      - uses: actions/upload-artifact@v7
+      - id: package
+        shell: bash
+        run: python tools/ci/package_digest.py dist/linux
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: velru-linux-packages
           path: |
@@ -245,15 +1059,17 @@ jobs:
           retention-days: 7
 
   windows-provisioner:
+    outputs:
+      package_digest: ${{ steps.package.outputs.digest }}
     needs: [version, linux-packages]
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.85.0"
       - name: Generate Windows CycloneDX 1.5 SBOM & license check
@@ -263,7 +1079,9 @@ jobs:
         run: |
           $headSha = (git rev-parse HEAD).Trim()
           cargo test -p velru-core -p velru-flasher --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release -p velru-flasher --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
           Set-Content -Path dist/windows/velru-windows.commit -Value $headSha -Encoding ascii
           Copy-Item target/release/velru-flasher.exe dist/windows/velru-flasher.exe
@@ -271,30 +1089,95 @@ jobs:
           Copy-Item THIRD_PARTY_NOTICES.md dist/windows/THIRD_PARTY_NOTICES.md
           Compress-Archive -Path dist/windows/velru-flasher.exe, dist/windows/LICENSE, dist/windows/THIRD_PARTY_NOTICES.md, dist/windows/velru-windows-sbom.cdx.json -DestinationPath dist/windows/velru-flasher-${{ needs.version.outputs.value }}-windows-x86_64.zip
           Get-FileHash dist/windows/velru-flasher.exe, dist/windows/velru-flasher-${{ needs.version.outputs.value }}-windows-x86_64.zip -Algorithm SHA256 | Format-Table -AutoSize > dist/windows/SHA256SUMS.txt
-      - uses: actions/upload-artifact@v7
+      - id: package
+        shell: bash
+        run: python tools/ci/package_digest.py dist/windows
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: velru-windows-provisioner
           path: dist/windows/*
           retention-days: 7
 
+
+  release-iso-vm:
+    needs: [version, linux-packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [normal, toram]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: velru-launcher-iso
+          path: ${{ runner.temp }}/candidate
+      - name: Boot the unmodified candidate under OVMF
+        env:
+          EXPECTED: ${{ needs.linux-packages.outputs.iso_sha256 }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf tesseract-ocr tesseract-ocr-eng
+          cd "$RUNNER_TEMP"
+          mapfile -t images < <(find candidate -type f -name 'velru-launcher-*-amd64.iso')
+          test "${#images[@]}" = 1
+          printf '%s  %s\n' "$EXPECTED" "${images[0]}" | sha256sum -c -
+          python3 "$GITHUB_WORKSPACE/tools/ci/boot_candidate.py" "${images[0]}" "$MODE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: boot-${{ matrix.mode }}
+          path: ${{ runner.temp }}/screen.ppm
+          retention-days: 3
+
   sign-and-release:
-    needs: [version, linux-packages, windows-provisioner]
-    if: github.ref == 'refs/heads/main' && !inputs.dry_run
+    needs: [version, rust-check, build-launcher, checks, boot, p1-10-fault, p1-11-leakage, p1-11-compare, build-velru, p2-vm-smoke, flasher-package-and-manifest-check, build-launcher-iso-under-1gib, p10-graphical-vm, linux-packages, windows-provisioner, release-iso-vm]
+    if: >-
+      success() && !cancelled() && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.repository == 'loftyabhi/velru' &&
+      inputs.publish && !contains(needs.*.result, 'skipped') &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: velru-publication
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.version.outputs.commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
-          persist-credentials: true
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.85.0"
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          path: ${{ runner.temp }}/artifacts
-      - name: Assemble, OpenPGP-sign, tag, verify, and publish GitHub Release
+          name: velru-launcher-iso
+          path: ${{ runner.temp }}/artifacts/velru-launcher-iso
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: velru-linux-packages
+          path: ${{ runner.temp }}/artifacts/velru-linux-packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: velru-windows-provisioner
+          path: ${{ runner.temp }}/artifacts/velru-windows-provisioner
+      - name: Verify originating package digests
+        env:
+          LINUX: ${{ needs.linux-packages.outputs.package_digest }}
+          WINDOWS: ${{ needs.windows-provisioner.outputs.package_digest }}
+        run: |
+          python3 tools/ci/package_digest.py "$RUNNER_TEMP/artifacts/velru-linux-packages/linux" "$LINUX"
+          python3 tools/ci/package_digest.py "$RUNNER_TEMP/artifacts/velru-windows-provisioner" "$WINDOWS"
+      - name: Assemble, OpenPGP-sign, verify, tag and stage draft
         env:
           GH_TOKEN: ${{ github.token }}
           SIGNING_KEY: ${{ secrets.VELRU_SIGNING_KEY_ARMOR }}
@@ -305,6 +1188,8 @@ jobs:
           cand="$RUNNER_TEMP/candidate"
           python3 tools/p14/release.py assemble "$cand" --artifacts "$RUNNER_TEMP/artifacts"
 
+          printf '%s  %s\n' "${{ needs.linux-packages.outputs.iso_sha256 }}" "$cand/velru-launcher-$VER-amd64.iso" | sha256sum -c -
+          python3 tools/ci/check_candidate.py "$cand"
           work=$(mktemp -d)
           cleanup() { rm -rf "$work"; }
           trap cleanup EXIT
@@ -313,12 +1198,19 @@ jobs:
           mkdir -p "$GNUPGHOME"
           chmod 0700 "$GNUPGHOME"
           printf '%s\n' "$SIGNING_KEY" | gpg --batch --import
+          unset SIGNING_KEY
           fpr=$(gpg --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
           test -n "$fpr"
           gpg --batch --yes --armor --detach-sign -u "$fpr" -o "$cand/velru-release-manifest.json.sig" "$cand/velru-release-manifest.json"
           gpg --batch --yes --armor --detach-sign -u "$fpr" -o "$cand/SHA256SUMS.sig" "$cand/SHA256SUMS"
 
-          git tag -f "v${VER}" HEAD
-          git push origin "refs/tags/v${VER}"
-          python3 tools/p14/release.py publish "$cand"
-          gh workflow run pages.yml --ref main
+          python3 tools/p14/release.py verify "$cand"
+          test "$(gh api repos/$GITHUB_REPOSITORY/commits/main --jq .sha)" = "$GITHUB_SHA"
+          git tag "v$VER" "$GITHUB_SHA"
+          git push origin "refs/tags/v$VER"
+          python3 tools/p14/release.py stage "$cand"
+      - name: Verify uploaded digests and publish the approved draft
+        if: success() && !cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/p14/release.py publish "$RUNNER_TEMP/candidate"

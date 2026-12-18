@@ -1,10 +1,9 @@
 name: Velru Pages
 on:
-  push:
+  workflow_run:
+    workflows: ["CI, Build, Test & Release"]
+    types: [completed]
     branches: [main]
-    paths: ['site/**', 'telemetry/**', 'tools/p12/**', 'catalogue/catalogue.json', '.github/workflows/pages.yml']
-  release:
-    types: [published, edited, unpublished]
   schedule:
     - cron: '27 */6 * * *'
   workflow_dispatch:
@@ -16,31 +15,62 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main' || github.event_name == 'release'
+    if: >-
+      github.repository == 'loftyabhi/velru' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    outputs:
+      ready: ${{ steps.gate.outputs.ready }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
       contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          ref: main
-      - uses: actions/setup-node@v7
+          ref: ${{ github.sha }}
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          SOURCE: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "EXPECTED_RELEASE=$tag" >> "$GITHUB_ENV"
+          if [[ -n "$RUN_ID" ]]; then
+            published=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name=="sign-and-release" and .conclusion=="success")] | length')
+            if [[ "$published" != 1 ]]; then exit 0; fi
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$SOURCE"
+          fi
+          echo ready=true >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: steps.gate.outputs.ready == 'true'
         with:
           node-version: '24'
       - run: node telemetry/worker.test.mjs
+        if: steps.gate.outputs.ready == 'true'
       - run: python3 -m unittest discover -s tools/p12
+        if: steps.gate.outputs.ready == 'true'
       - run: python3 tools/p12/smoke.py
-        continue-on-error: true
+        if: steps.gate.outputs.ready == 'true'
       - run: python3 tools/p12/build.py
+        if: steps.gate.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-      - uses: actions/upload-pages-artifact@v5
+          REQUIRE_RELEASE: "1"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
+        if: steps.gate.outputs.ready == 'true'
         with:
           path: build/pages
   deploy:
     needs: build
+    if: needs.build.outputs.ready == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -51,7 +81,7 @@ jobs:
       url: ${{ steps.publish.outputs.page_url }}
     steps:
       - id: publish
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
 
   verify:
     needs: [build, deploy]
@@ -59,9 +89,10 @@ jobs:
     timeout-minutes: 12
     permissions:
       contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          ref: main
+          ref: ${{ github.sha }}
       - run: python3 tools/p12/check_site.py

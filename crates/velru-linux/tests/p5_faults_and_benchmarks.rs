@@ -1023,9 +1023,17 @@ fn p5_09_http_phase_deadlines_redirects_slow_body_stalls_and_cancellable_pauses(
     });
     let cancel_body = Arc::new(AtomicBool::new(false));
     let cancel_body_bg = Arc::clone(&cancel_body);
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(80));
+    // Trigger the body pause after the first write, never in the header phase.
+    // Keep the original end-to-end response time bound, including setup.
+    let progress = http_5s.clone();
+    let pause = thread::spawn(move || {
+        let start = Instant::now();
+        while progress.stream_metrics().1 != 5 && start.elapsed() < Duration::from_millis(350) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let point = progress.stream_metrics();
         cancel_body_bg.store(true, Ordering::SeqCst);
+        assert_eq!((point.0, point.1, point.2), (5, 5, 0));
     });
     let mut s_pause_body = CancelAwareSink {
         inner: PartSink::new(dir.join("pause-body.part")),
@@ -1045,7 +1053,9 @@ fn p5_09_http_phase_deadlines_redirects_slow_body_stalls_and_cancellable_pauses(
         )
         .unwrap();
     assert!(!out_pb.completed);
+    pause.join().unwrap();
     assert_eq!(out_pb.total_written_bytes, 5);
+    assert_eq!(http_5s.stream_metrics().2, 5);
     assert!(
         t_pb.elapsed() < Duration::from_millis(400),
         "body pause took {:?}",
@@ -1065,4 +1075,32 @@ fn p5_09_http_phase_deadlines_redirects_slow_body_stalls_and_cancellable_pauses(
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue_38_slow_metadata_has_one_overall_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/metadata", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut req = [0; 512];
+        let _ = socket.read(&mut req);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n")
+            .unwrap();
+        for _ in 0..20 {
+            if socket.write_all(b"a").is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let http = LinuxHttpAdapter::with_timeout(Duration::from_millis(250));
+    let start = std::time::Instant::now();
+    let error = http
+        .fetch_bounded_bytes(&url, &UrlPolicy::TestLoopbackOnly, 32)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::NetworkTimeout);
+    assert!(start.elapsed() < Duration::from_millis(750));
+    server.join().unwrap();
 }

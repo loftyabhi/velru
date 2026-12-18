@@ -288,12 +288,24 @@ impl VelruBackend for LiveBackend {
         let mounter = LinuxMountAdapter;
         let store = LinuxDurableStore::default();
 
-        let (catalogue_freshness, catalogue) = list_active_catalogue(&probe, &mounter, &store)?;
-
         if let Some(client) = self.helper_client() {
-            if let Ok(HelperPayload::Doctor(doctor)) = client.call(HelperRequest::Doctor) {
+            // A busy helper is still authoritative. Never replace the last good
+            // queue, library or checkpoints with an empty host snapshot.
+            let started = std::time::Instant::now();
+            let query = |req| {
+                let remaining = Duration::from_secs(10).saturating_sub(started.elapsed());
+                match client.call_with_timeout(req, remaining) {
+                    Err(e)
+                        if matches!(e.code, ErrorCode::HelperBusy | ErrorCode::NetworkTimeout) =>
+                    {
+                        Err(e)
+                    }
+                    result => Ok(result),
+                }
+            };
+            if let Ok(HelperPayload::Doctor(doctor)) = query(HelperRequest::Doctor)? {
                 let (catalogue_freshness, catalogue, notice) =
-                    match client.call(HelperRequest::CatalogueList) {
+                    match query(HelperRequest::CatalogueList)? {
                         Ok(HelperPayload::CatalogueList(f, items)) => (f, items, None),
                         Ok(_) => {
                             return Err(VelruError::new(
@@ -307,23 +319,23 @@ impl VelruBackend for LiveBackend {
                             Some(format!("Catalogue unavailable: {}", e.message)),
                         ),
                     };
-                let recovery = match client.call(HelperRequest::RecoverySnapshot) {
+                let recovery = match query(HelperRequest::RecoverySnapshot)? {
                     Ok(HelperPayload::RecoveryStatus(r)) => Some(*r),
                     _ => None,
                 };
-                let jobs = match client.call(HelperRequest::JobsList) {
+                let jobs = match query(HelperRequest::JobsList)? {
                     Ok(HelperPayload::JobsList(j)) => j,
                     _ => Vec::new(),
                 };
-                let library = match client.call(HelperRequest::LibraryList) {
+                let library = match query(HelperRequest::LibraryList)? {
                     Ok(HelperPayload::LibraryList(l)) => l,
                     _ => Vec::new(),
                 };
-                let queue = match client.call(HelperRequest::QueueGet) {
+                let queue = match query(HelperRequest::QueueGet)? {
                     Ok(HelperPayload::Queue(q)) => *q,
                     _ => DownloadQueue::default(),
                 };
-                let ventoy_status = match client.call(HelperRequest::VentoyStatus) {
+                let ventoy_status = match query(HelperRequest::VentoyStatus)? {
                     Ok(HelperPayload::VentoyStatus(v)) => Some(v),
                     _ => None,
                 };
@@ -344,6 +356,7 @@ impl VelruBackend for LiveBackend {
             }
         }
 
+        let (catalogue_freshness, catalogue) = list_active_catalogue(&probe, &mounter, &store)?;
         let doctor = inspect_doctor(&probe)?;
         Ok(SystemSnapshot {
             doctor,

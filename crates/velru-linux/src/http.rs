@@ -3,7 +3,8 @@
 use std::error::Error as _;
 use std::io::Read;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::{mpsc, Arc, Weak};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,12 +21,93 @@ use velru_core::ports::{DownloadSink, HttpDownloadPort, StreamTransferOutcome};
 const CHUNK_BYTES: usize = 256 * 1024;
 const CHECKPOINT_INTERVAL_BYTES: u64 = 16 * 1024 * 1024;
 const CHECKPOINT_INTERVAL_MAX_ELAPSED: Duration = Duration::from_secs(5);
-const STREAM_READAHEAD_CHUNKS: usize = 8;
+const MAX_POOL: usize = 8 * 1024 * 1024;
+
+// Count bytes only after read/write/checkpoint succeeds. A detached reader
+// owns the counters for its attempt and cannot update the next attempt.
+#[derive(Debug, Default)]
+struct Pipeline {
+    received: AtomicU64,
+    written: AtomicU64,
+    durable: AtomicU64,
+}
+
+fn pool_size(available_kib: Option<u64>, pressure: Option<f32>, chunk: usize) -> (usize, usize) {
+    let chunk = chunk.clamp(4096, 1024 * 1024);
+    match (available_kib, pressure) {
+        (Some(free), Some(psi)) if free >= 2 * 1024 * 1024 && psi < 1.0 => {
+            (chunk, (MAX_POOL / chunk).min(32))
+        }
+        (Some(free), Some(psi)) if free >= 512 * 1024 && psi < 10.0 => {
+            (chunk, ((2 * 1024 * 1024) / chunk).min(16))
+        }
+        _ => (chunk.min(65536), 2),
+    }
+}
+
+fn memory_budget(chunk: usize) -> (usize, usize) {
+    let sample = crate::health::sample_proc_health(None);
+    let mut free = sample.mem_available_kib;
+    // Account for a tighter cgroup v2 limit when one is configured.
+    if let Ok(max) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+        if max.trim() != "max" {
+            let used = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            free = free
+                .zip(max.trim().parse::<u64>().ok())
+                .zip(used)
+                .map(|((ram, cap), used)| ram.min(cap.saturating_sub(used) / 1024));
+        }
+    }
+    pool_size(free, sample.psi_memory.map(|p| p.some_avg10), chunk)
+}
+
+// A short final range needs neither the whole pool nor a full-sized chunk.
+fn transfer_budget(chunk: usize, remaining: u64) -> (usize, usize) {
+    let remaining = usize::try_from(remaining).unwrap_or(usize::MAX).max(1);
+    if remaining <= 65536 {
+        return (remaining, 1);
+    }
+    let (chunk, slots) = memory_budget(chunk);
+    (chunk.min(remaining), slots.min(remaining.div_ceil(chunk)))
+}
+
+fn allocate_pool(chunk: usize, count: usize) -> Option<Vec<Vec<u8>>> {
+    (0..count)
+        .map(|_| {
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(chunk).ok()?;
+            buffer.resize(chunk, 0);
+            Some(buffer)
+        })
+        .collect()
+}
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+// Cancellation drops the receiver, but DNS or a socket read may still be
+// blocked. Keep the permit in the actual worker until that call returns.
+const MAX_HTTP_WORKERS: usize = 8;
+
+enum RequestKind {
+    Probe,
+    Metadata,
+    Stream,
+}
+
+struct HttpPermit(Arc<AtomicUsize>);
+
+impl Drop for HttpPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Production HTTPS client enforcing TLS certificate validation, bounded buffers, and strict redirect control.
 #[derive(Debug, Clone)]
 pub struct LinuxHttpAdapter {
+    workers: Arc<AtomicUsize>,
+    pipeline: Arc<Mutex<Arc<Pipeline>>>,
     timeout: Duration,
     chunk_bytes: usize,
     checkpoint_bytes: u64,
@@ -39,8 +121,32 @@ impl Default for LinuxHttpAdapter {
 }
 
 impl LinuxHttpAdapter {
+    fn spawn_worker(&self, task: impl FnOnce() + Send + 'static) -> Result<(), VelruError> {
+        self.workers
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_HTTP_WORKERS).then_some(n + 1)
+            })
+            .map_err(|_| {
+                VelruError::new(
+                    ErrorCode::NetworkTimeout,
+                    "Previous network operations still draining. Retry shortly.",
+                )
+            })?;
+        let permit = HttpPermit(self.workers.clone());
+        thread::Builder::new()
+            .name("velru-http".into())
+            .spawn(move || {
+                let _permit = permit;
+                task();
+            })
+            .map_err(|_| VelruError::new(ErrorCode::Io, "Cannot start network worker"))?;
+        Ok(())
+    }
+
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
+            workers: Arc::default(),
+            pipeline: Arc::default(),
             timeout,
             chunk_bytes: CHUNK_BYTES,
             checkpoint_bytes: CHECKPOINT_INTERVAL_BYTES,
@@ -55,6 +161,8 @@ impl LinuxHttpAdapter {
         checkpoint_max_elapsed: Duration,
     ) -> Self {
         Self {
+            workers: Arc::default(),
+            pipeline: Arc::default(),
             timeout,
             chunk_bytes: chunk_bytes.max(4096),
             checkpoint_bytes: checkpoint_bytes.max(64 * 1024),
@@ -133,31 +241,50 @@ impl LinuxHttpAdapter {
         }
     }
 
-    fn open_with_redirects(
-        &self,
-        initial_url: &str,
-        policy: &UrlPolicy,
-        extra_headers: &[(&str, &str)],
-    ) -> Result<(ureq::Response, String), VelruError> {
-        let deadline = Instant::now() + self.timeout;
-        self.request_with_redirects("GET", initial_url, policy, extra_headers, deadline, None)
+    fn read_metadata(resp: ureq::Response, max_bytes: usize) -> Result<Vec<u8>, VelruError> {
+        let status = resp.status();
+        if status != 200 {
+            return Err(VelruError::new(
+                ErrorCode::NetworkOffline,
+                format!("Expected HTTP 200 for metadata, got {status}"),
+            ));
+        }
+        if let Some(len_s) = resp.header("Content-Length") {
+            if let Ok(len) = len_s.trim().parse::<usize>() {
+                if len > max_bytes {
+                    return Err(VelruError::new(
+                        ErrorCode::PolicyRejected,
+                        format!("Metadata size {len} exceeds limit {max_bytes}"),
+                    ));
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take(max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| VelruError::new(Self::map_read_io_err(&e), format!("Read error: {e}")))?;
+        if buf.len() > max_bytes {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                format!("Metadata response exceeded {max_bytes} bytes"),
+            ));
+        }
+        Ok(buf)
     }
 
     fn request_with_redirects(
         &self,
-        method: &str,
+        kind: RequestKind,
         initial_url: &str,
         policy: &UrlPolicy,
         extra_headers: &[(&str, &str)],
         deadline: Instant,
-        caller: Option<Weak<()>>,
+        caller: Weak<()>,
     ) -> Result<(ureq::Response, String), VelruError> {
         let mut current = validate_url(initial_url, policy)?;
         let check_caller = || {
-            if caller
-                .as_ref()
-                .is_some_and(|token| token.strong_count() == 0)
-            {
+            if caller.strong_count() == 0 {
                 return Err(VelruError::new(
                     ErrorCode::CommitInterrupted,
                     "Download paused",
@@ -184,6 +311,11 @@ impl LinuxHttpAdapter {
                 .timeout_read(remaining)
                 .timeout_write(remaining)
                 .build();
+            let method = if matches!(kind, RequestKind::Probe) {
+                "HEAD"
+            } else {
+                "GET"
+            };
             let mut req = agent
                 .request(method, current.as_str())
                 .set("Accept-Encoding", "identity")
@@ -192,6 +324,11 @@ impl LinuxHttpAdapter {
                 req = req.set(k, v);
             }
 
+            // Probes and metadata have an overall deadline, whereas ISO
+            // bodies use the no-progress timeout and checkpoint protocol.
+            if !matches!(kind, RequestKind::Stream) {
+                req = req.timeout(remaining);
+            }
             let resp = match req.call() {
                 Ok(r) => r,
                 Err(ureq::Error::Status(_code, r)) => r,
@@ -245,21 +382,21 @@ impl LinuxHttpAdapter {
         let lifetime = Arc::new(());
         let caller = Arc::downgrade(&lifetime);
         let (hdr_tx, hdr_rx) = mpsc::sync_channel(1);
-        thread::spawn(move || {
+        self.spawn_worker(move || {
             let header_refs: Vec<(&str, &str)> = headers_owned
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             let res = cloned.request_with_redirects(
-                "GET",
+                RequestKind::Stream,
                 &url_owned,
                 &policy_owned,
                 &header_refs,
                 deadline,
-                Some(caller),
+                caller,
             );
             let _ = hdr_tx.send(res);
-        });
+        })?;
 
         loop {
             if sink.is_cancelled() {
@@ -295,39 +432,67 @@ impl LinuxHttpAdapter {
         max_bytes: u64,
         active_etag: Option<String>,
     ) -> Result<StreamTransferOutcome, VelruError> {
-        let chunk_bytes = self.chunk_bytes;
-        let (body_tx, body_rx) =
-            mpsc::sync_channel::<Result<Option<Vec<u8>>, std::io::Error>>(STREAM_READAHEAD_CHUNKS);
-        thread::spawn(move || loop {
-            let mut buf = vec![0u8; chunk_bytes];
-            match reader.read(&mut buf) {
-                Ok(0) => {
-                    let _ = body_tx.send(Ok(None));
-                    break;
-                }
-                Ok(n) => {
-                    buf.truncate(n);
-                    if body_tx.send(Ok(Some(buf))).is_err() {
-                        break;
+        let remaining = expected_total
+            .unwrap_or(max_bytes)
+            .min(max_bytes)
+            .saturating_sub(start_offset);
+        let (chunk, count) = transfer_budget(self.chunk_bytes, remaining);
+        let pool = allocate_pool(chunk, count)
+            .or_else(|| allocate_pool(chunk.min(65536), count.min(2)))
+            .ok_or_else(|| VelruError::new(ErrorCode::Io, "Cannot allocate streaming buffers"))?;
+        let mut slots = pool.len();
+        let (free, available) = mpsc::sync_channel(slots);
+        for buf in pool {
+            free.send(buf).expect("receiver still local");
+        }
+        let (body_tx, body_rx) = mpsc::sync_channel(slots);
+        let progress = Arc::new(Pipeline {
+            received: AtomicU64::new(start_offset),
+            written: AtomicU64::new(start_offset),
+            durable: AtomicU64::new(start_offset),
+        });
+        *self.pipeline.lock().unwrap() = progress.clone();
+        let ingress = progress.clone();
+        let mut check = Instant::now();
+        let mut target = slots;
+        self.spawn_worker(move || {
+            while let Ok(mut buf) = available.recv() {
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = body_tx.send(Ok(None));
+                            return;
+                        }
+                        Ok(n) => {
+                            ingress.received.fetch_add(n as u64, Ordering::Relaxed);
+                            if body_tx.send(Ok(Some((buf, n)))).is_err() {
+                                return;
+                            }
+                            break;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            if body_tx.send(Err(e)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = body_tx.send(Err(e));
+                            return;
+                        }
                     }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    if body_tx.send(Err(e)).is_err() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    let _ = body_tx.send(Err(e));
-                    break;
                 }
             }
-        });
-
+        })?;
+        let checkpoint = |sink: &mut dyn DownloadSink| -> Result<u64, VelruError> {
+            let offset = sink.flush_checkpoint()?;
+            progress.durable.store(offset, Ordering::Relaxed);
+            Ok(offset)
+        };
         let mut total_written = start_offset;
         let mut since_checkpoint = 0u64;
         let mut last_checkpoint = Instant::now();
@@ -337,7 +502,7 @@ impl LinuxHttpAdapter {
         loop {
             if sink.is_cancelled() {
                 drop(body_rx);
-                let flushed = sink.flush_checkpoint()?;
+                let flushed = checkpoint(sink)?;
                 return Ok(StreamTransferOutcome {
                     total_written_bytes: flushed,
                     strong_etag: active_etag,
@@ -347,12 +512,12 @@ impl LinuxHttpAdapter {
 
             match body_rx.recv_timeout(CANCEL_POLL_INTERVAL) {
                 Ok(Ok(None)) => break,
-                Ok(Ok(Some(chunk))) => {
-                    last_data = Instant::now();
+                Ok(Ok(Some((buffer, n)))) => {
+                    let chunk = &buffer[..n];
                     let next_total = total_written.saturating_add(chunk.len() as u64);
                     if next_total > max_bytes {
                         drop(body_rx);
-                        sink.flush_checkpoint()?;
+                        checkpoint(sink)?;
                         return Err(VelruError::new(
                             ErrorCode::PolicyRejected,
                             format!("Download exceeded max cap ({max_bytes} bytes)"),
@@ -361,7 +526,7 @@ impl LinuxHttpAdapter {
                     if let Some(exp) = expected_total {
                         if next_total > exp {
                             drop(body_rx);
-                            sink.flush_checkpoint()?;
+                            checkpoint(sink)?;
                             return Err(VelruError::new(
                                 ErrorCode::ImageHashMismatch,
                                 format!(
@@ -370,18 +535,30 @@ impl LinuxHttpAdapter {
                             ));
                         }
                     }
-                    sink.write_chunk(&chunk)?;
+                    sink.write_chunk(chunk)?;
+                    progress.written.store(next_total, Ordering::Relaxed);
+                    if check.elapsed() >= Duration::from_secs(1) {
+                        target = target.min(memory_budget(buffer.len()).1);
+                        check = Instant::now();
+                    }
+                    if slots > target {
+                        slots -= 1;
+                    } else {
+                        let _ = free.send(buffer);
+                    }
+                    last_data = Instant::now();
                     total_written = next_total;
                     sink.on_bytes_written(total_written);
                     last_heartbeat = Instant::now();
-                    since_checkpoint = since_checkpoint.saturating_add(chunk.len() as u64);
+                    since_checkpoint = since_checkpoint.saturating_add(n as u64);
                     if since_checkpoint >= self.checkpoint_bytes
                         || (since_checkpoint > 0
                             && last_checkpoint.elapsed() >= self.checkpoint_max_elapsed)
                     {
-                        let _ = sink.flush_checkpoint()?;
+                        let _ = checkpoint(sink)?;
                         since_checkpoint = 0;
                         last_checkpoint = Instant::now();
+                        last_data = last_checkpoint;
                     }
                 }
                 Ok(Err(e))
@@ -392,7 +569,7 @@ impl LinuxHttpAdapter {
                 {
                     if last_data.elapsed() >= self.timeout {
                         drop(body_rx);
-                        let flushed = sink.flush_checkpoint()?;
+                        let flushed = checkpoint(sink)?;
                         return Err(VelruError::new(
                             ErrorCode::NetworkTimeout,
                             format!("Stream interrupted after {flushed} bytes: {e}"),
@@ -403,7 +580,7 @@ impl LinuxHttpAdapter {
                     let err_code = Self::map_read_io_err(&e);
                     drop(body_rx);
                     // Propagate flush/sync error rather than fabricating durable offset.
-                    let flushed = sink.flush_checkpoint()?;
+                    let flushed = checkpoint(sink)?;
                     return Err(VelruError::new(
                         err_code,
                         format!("Stream interrupted after {flushed} bytes: {e}"),
@@ -412,7 +589,7 @@ impl LinuxHttpAdapter {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     drop(body_rx);
-                    let flushed = sink.flush_checkpoint()?;
+                    let flushed = checkpoint(sink)?;
                     return Err(VelruError::new(
                         ErrorCode::StreamInterrupted,
                         format!("Stream interrupted after {flushed} bytes: stream reader exited"),
@@ -422,7 +599,7 @@ impl LinuxHttpAdapter {
 
             if sink.is_cancelled() {
                 drop(body_rx);
-                let flushed = sink.flush_checkpoint()?;
+                let flushed = checkpoint(sink)?;
                 return Ok(StreamTransferOutcome {
                     total_written_bytes: flushed,
                     strong_etag: active_etag,
@@ -430,7 +607,7 @@ impl LinuxHttpAdapter {
                 });
             }
             if since_checkpoint > 0 && last_checkpoint.elapsed() >= self.checkpoint_max_elapsed {
-                let _ = sink.flush_checkpoint()?;
+                let _ = checkpoint(sink)?;
                 since_checkpoint = 0;
                 last_checkpoint = Instant::now();
             }
@@ -440,7 +617,7 @@ impl LinuxHttpAdapter {
             }
             if last_data.elapsed() >= self.timeout {
                 drop(body_rx);
-                let flushed = sink.flush_checkpoint()?;
+                let flushed = checkpoint(sink)?;
                 return Err(VelruError::new(
                     ErrorCode::NetworkTimeout,
                     format!("Stream timed out after {flushed} bytes waiting for body data"),
@@ -448,7 +625,7 @@ impl LinuxHttpAdapter {
             }
         }
 
-        let flushed = sink.flush_checkpoint()?;
+        let flushed = checkpoint(sink)?;
         if let Some(exp) = expected_total {
             if flushed != exp {
                 return Err(VelruError::new(
@@ -467,46 +644,65 @@ impl LinuxHttpAdapter {
 }
 
 impl HttpDownloadPort for LinuxHttpAdapter {
+    fn stream_metrics(&self) -> (u64, u64, u64, u8) {
+        let p = self.pipeline.lock().unwrap();
+        let durable = p.durable.load(Ordering::Relaxed);
+        let written = p.written.load(Ordering::Relaxed);
+        (
+            p.received.load(Ordering::Relaxed),
+            written,
+            durable,
+            (self.workers.load(Ordering::Relaxed) * 100 / MAX_HTTP_WORKERS) as u8,
+        )
+    }
+
     fn rank_mirrors(&self, mirrors: &[String], policy: &UrlPolicy) -> Vec<String> {
         if mirrors.len() <= 1 {
             return mirrors.to_vec();
         }
         let probe_timeout = self.timeout.min(Duration::from_millis(1800));
-        let mut scored: Vec<(usize, u128, String)> = Vec::with_capacity(mirrors.len());
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = mirrors
-                .iter()
-                .enumerate()
-                .map(|(idx, mirror)| {
-                    scope.spawn(move || {
-                        let started = std::time::Instant::now();
-                        let ok = self
-                            .request_with_redirects(
-                                "HEAD",
-                                mirror,
-                                policy,
-                                &[],
-                                Instant::now() + probe_timeout,
-                                None,
-                            )
-                            .is_ok_and(|(resp, _)| matches!(resp.status(), 200 | 206));
-                        let rtt = if ok {
-                            started.elapsed().as_micros()
-                        } else {
-                            u128::MAX
-                        };
-                        (idx, rtt, mirror.clone())
-                    })
-                })
-                .collect();
-            for handle in handles {
-                if let Ok(item) = handle.join() {
-                    scored.push(item);
+        // DNS may outlive a socket timeout. Do not join a blocked resolver
+        // or create a worker per catalogue entry. Leave capacity for the GET.
+        let deadline = Instant::now() + probe_timeout;
+        let lifetime = Arc::new(());
+        let (tx, rx) = mpsc::sync_channel(MAX_HTTP_WORKERS);
+        let mut scores = vec![Duration::MAX; mirrors.len()];
+        for (index, url) in mirrors.iter().take(MAX_HTTP_WORKERS / 2).enumerate() {
+            let http = self.clone();
+            let tx = tx.clone();
+            let url = url.clone();
+            let policy = policy.clone();
+            let caller = Arc::downgrade(&lifetime);
+            let worker = self.spawn_worker(move || {
+                let start = Instant::now();
+                if http
+                    .request_with_redirects(
+                        RequestKind::Probe,
+                        &url,
+                        &policy,
+                        &[],
+                        deadline,
+                        caller,
+                    )
+                    .is_ok_and(|(resp, _)| matches!(resp.status(), 200 | 206))
+                {
+                    let _ = tx.send((index, start.elapsed()));
                 }
+            });
+            if worker.is_err() {
+                break;
             }
-        });
-        scored.sort_by_key(|(idx, rtt, _)| (*rtt, *idx));
-        scored.into_iter().map(|(_, _, url)| url).collect()
+        }
+        drop(tx);
+        while let Ok((index, elapsed)) =
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            scores[index] = elapsed;
+        }
+        // Stable order retains unprobed mirrors as fallbacks.
+        let mut ranked: Vec<_> = mirrors.iter().enumerate().collect();
+        ranked.sort_by_key(|(index, _)| scores[*index]);
+        ranked.into_iter().map(|(_, url)| url.clone()).collect()
     }
 
     fn fetch_bounded_bytes(
@@ -515,36 +711,26 @@ impl HttpDownloadPort for LinuxHttpAdapter {
         policy: &UrlPolicy,
         max_bytes: usize,
     ) -> Result<Vec<u8>, VelruError> {
-        let (resp, _) = self.open_with_redirects(url, policy, &[])?;
-        let status = resp.status();
-        if status != 200 {
-            return Err(VelruError::new(
-                ErrorCode::NetworkOffline,
-                format!("Expected HTTP 200 for metadata, got {status}"),
-            ));
-        }
-        if let Some(len_s) = resp.header("Content-Length") {
-            if let Ok(len) = len_s.trim().parse::<usize>() {
-                if len > max_bytes {
-                    return Err(VelruError::new(
-                        ErrorCode::PolicyRejected,
-                        format!("Metadata size {len} exceeds limit {max_bytes}"),
-                    ));
-                }
-            }
-        }
-        let mut buf = Vec::new();
-        resp.into_reader()
-            .take((max_bytes + 1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(|e| VelruError::new(ErrorCode::NetworkOffline, format!("Read error: {e}")))?;
-        if buf.len() > max_bytes {
-            return Err(VelruError::new(
-                ErrorCode::PolicyRejected,
-                format!("Metadata response exceeded {max_bytes} bytes"),
-            ));
-        }
-        Ok(buf)
+        let deadline = Instant::now() + self.timeout;
+        let http = self.clone();
+        let url = url.to_owned();
+        let policy = policy.clone();
+        let lifetime = Arc::new(());
+        let caller = Arc::downgrade(&lifetime);
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.spawn_worker(move || {
+            let result = http
+                .request_with_redirects(RequestKind::Metadata, &url, &policy, &[], deadline, caller)
+                .and_then(|(resp, _)| Self::read_metadata(resp, max_bytes));
+            let _ = tx.send(result);
+        })?;
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| {
+                VelruError::new(
+                    ErrorCode::NetworkTimeout,
+                    "Metadata request did not complete",
+                )
+            })?
     }
 
     fn download_stream(
@@ -649,5 +835,47 @@ impl HttpDownloadPort for LinuxHttpAdapter {
             max_bytes,
             active_etag,
         )
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn memory_pressure_reduces_pool() {
+        assert_eq!(transfer_budget(CHUNK_BYTES, 100), (100, 1));
+        assert_eq!(transfer_budget(CHUNK_BYTES, 0), (1, 1));
+        assert_eq!(pool_size(None, None, CHUNK_BYTES), (65536, 2));
+        assert_eq!(pool_size(Some(5000000), Some(11.), CHUNK_BYTES), (65536, 2));
+        for chunk in [4096, 65536, 262144, 1048576, usize::MAX] {
+            let (bytes, count) = pool_size(Some(5000000), Some(0.), chunk);
+            assert!(bytes * count <= MAX_POOL && count >= 2);
+        }
+    }
+    #[test]
+    fn detached_workers_share_budget_and_release_on_exit() {
+        let http = LinuxHttpAdapter::default();
+        let mut releases = Vec::new();
+        for _ in 0..MAX_HTTP_WORKERS {
+            let (tx, rx) = mpsc::channel::<()>();
+            releases.push(tx);
+            http.clone()
+                .spawn_worker(move || {
+                    let _ = rx.recv();
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            http.spawn_worker(|| {}).unwrap_err().code,
+            ErrorCode::NetworkTimeout
+        );
+        drop(releases);
+        let start = Instant::now();
+        while http.workers.load(Ordering::Relaxed) != 0 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        http.spawn_worker(|| {}).unwrap();
     }
 }
