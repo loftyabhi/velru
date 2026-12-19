@@ -118,6 +118,7 @@ def select_installer_menu(
     reader=recognize,
     sleep=time.sleep,
     timeout=150,
+    poll_interval=0.5,
     save_prefix="p11-menu",
     target_states=("grub-advanced",),
     action_key="a",
@@ -129,7 +130,7 @@ def select_installer_menu(
     previous = None
     seen = []
     while time.monotonic() < deadline:
-        sleep(0.25)
+        sleep(poll_interval)
         hmp("stop")
         try:
             hmp(f"screendump {screen}")

@@ -70,15 +70,17 @@ class BootMenu(unittest.TestCase):
             events.append("ocr")
             return next(frames)
 
+        sleeps = []
         select_installer_menu(
             events.append,
             events.append,
             "screen.ppm",
             reader=read,
-            sleep=lambda _: None,
+            sleep=sleeps.append,
             save_prefix="p11-install-ventoy",
         )
         self.assertEqual(events, ["stop", "screendump screen.ppm", "ocr", "cont"] * 5 + ["a"])
+        self.assertEqual(sleeps, [0.5] * 5)
         copy.assert_any_call("screen.ppm", "p11-install-ventoy-ventoy.ppm")
         copy.assert_any_call("screen.ppm", "p11-install-ventoy-grub.ppm")
         copy.assert_any_call("screen.ppm", "p11-install-ventoy-grub-advanced.ppm")

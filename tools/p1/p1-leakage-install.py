@@ -125,7 +125,7 @@ if args.target:
 print(f"Launching P1-11 mode={args.mode} source={args.source_kind} accel={accel}", flush=True)
 vm = subprocess.Popen(qemu_cmd)
 sock = socket.socket(socket.AF_UNIX)
-sock.settimeout(10)
+sock.settimeout(45)
 
 
 def read_prompt():
@@ -144,9 +144,11 @@ def read_prompt():
 def hmp(command):
     try:
         sock.sendall(command.encode() + b"\n")
+        read_prompt()
     except (BrokenPipeError, ConnectionResetError) as exc:
         raise MonitorClosedError("QEMU monitor closed") from exc
-    read_prompt()
+    except TimeoutError as exc:
+        raise TimeoutError(f"HMP command {command!r} timed out waiting for prompt") from exc
 
 
 def key(name):
@@ -176,7 +178,7 @@ def capture(psm="11", image=None):
     return recognize(target, psm=psm)
 
 
-def ppm_to_clean_pgm(src: Path, dst: Path, *, upscale: bool = True) -> None:
+def ppm_to_clean_pgm(src: Path, dst: Path, *, upscale=None) -> None:
     """Threshold bright GRUB menu/editor text into a black-on-white PGM for reliable OCR."""
     raw = src.read_bytes()
     pos = 0
@@ -196,12 +198,13 @@ def ppm_to_clean_pgm(src: Path, dst: Path, *, upscale: bool = True) -> None:
     if tokens[0] != b"P6":
         raise ValueError(f"Expected P6 PPM, got {tokens[0]!r}")
     w, h = int(tokens[1]), int(tokens[2])
+    do_upscale = (w <= 1024) if upscale is None else bool(upscale)
     rgb = raw[pos:]
     flat = bytes(
         0 if (r + g + b) >= 400 else 255
         for r, g, b in zip(rgb[0::3], rgb[1::3], rgb[2::3])
     )
-    if not upscale:
+    if not do_upscale:
         dst.write_bytes(f"P5\n{w} {h}\n255\n".encode() + flat)
         return
     # Double each pixel horizontally and vertically using fast slice operations.
