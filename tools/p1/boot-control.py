@@ -7,6 +7,12 @@ import socket
 import subprocess
 import time
 
+from boot_menu import (
+    MonitorClosedError,
+    check_unsigned_efi_monitor_close,
+    recognize,
+)
+
 REJECTION_MARKERS = (
     "ventoy security boot violation",
     "security violation",
@@ -111,15 +117,21 @@ sock.settimeout(10)
 def read_prompt():
     data = b""
     while not data.endswith(b"(qemu) "):
-        block = sock.recv(8192)
+        try:
+            block = sock.recv(8192)
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise MonitorClosedError("QEMU monitor closed") from exc
         if not block:
-            raise RuntimeError("QEMU monitor closed")
+            raise MonitorClosedError("QEMU monitor closed")
         data += block
     return data
 
 
 def hmp(command):
-    sock.sendall(command.encode() + b"\n")
+    try:
+        sock.sendall(command.encode() + b"\n")
+    except (BrokenPipeError, ConnectionResetError) as exc:
+        raise MonitorClosedError("QEMU monitor closed") from exc
     read_prompt()
 
 
@@ -137,11 +149,7 @@ def write_line(line):
 
 def capture():
     hmp(f"screendump {screen}")
-    state = subprocess.check_output(
-        ["tesseract", str(screen), "stdout", "--psm", "11"],
-        stderr=subprocess.DEVNULL,
-        text=True,
-    ).lower()
+    state = recognize(screen)
     if args.secure and args.case != "unsigned-efi":
         if any(msg in state for msg in REJECTION_MARKERS):
             raise RuntimeError("Secure Boot stopped the boot: " + state.strip())
@@ -154,6 +162,14 @@ def find_rejection(state, serial_data=""):
         if msg in combined:
             return msg
     return None
+
+
+def wait_short_for_exit():
+    if vm.poll() is None:
+        try:
+            vm.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def serial_text():
@@ -188,32 +204,60 @@ try:
         if vm.poll() is not None:
             break
         data = serial_text()
-        if args.case == "unsigned-efi" and "VELRU_UNSIGNED_EFI_STARTED" in data:
-            break
+        if args.case == "unsigned-efi":
+            if args.secure:
+                if "VELRU_UNSIGNED_EFI_STARTED" in data:
+                    raise RuntimeError("Unsigned EFI fixture executed despite Secure Boot enforcement")
+                rejection_reason = find_rejection("", data)
+                if rejection_reason:
+                    print(f"Negative control rejection captured: {rejection_reason}", flush=True)
+                    break
+            elif "VELRU_UNSIGNED_EFI_STARTED" in data:
+                break
         time.sleep(3)
         if vm.poll() is not None:
             break
+        if args.case == "unsigned-efi" and not args.secure and "VELRU_UNSIGNED_EFI_STARTED" in serial_text():
+            break
         try:
             state = capture()
-        except RuntimeError:
-            if args.case == "unsigned-efi" and not args.secure and "VELRU_UNSIGNED_EFI_STARTED" in serial_text():
-                break
-            raise
+        except (MonitorClosedError, BrokenPipeError, ConnectionResetError) as exc:
+            if args.case != "unsigned-efi":
+                raise
+            wait_short_for_exit()
+            rejection_reason = check_unsigned_efi_monitor_close(
+                exc, serial_text(), secure=args.secure, rejection_finder=find_rejection
+            )
+            if rejection_reason:
+                print(f"Negative control rejection captured: {rejection_reason}", flush=True)
+            break
         if index in (1, 4):
             shutil.copyfile(screen, f"boot-{index}.ppm")
         print(f"boot menu {index}: {state[-220:].strip()}", flush=True)
-        if args.case == "unsigned-efi" and args.secure:
-            rejection_reason = find_rejection(state, serial_text())
-            if rejection_reason:
-                shutil.copyfile(screen, "negative-reject.ppm")
-                print(f"Negative control rejection captured: {rejection_reason}", flush=True)
+        if args.case == "unsigned-efi":
+            data = serial_text()
+            if args.secure:
+                rejection_reason = find_rejection(state, data)
+                if rejection_reason:
+                    shutil.copyfile(screen, "negative-reject.ppm")
+                    print(f"Negative control rejection captured: {rejection_reason}", flush=True)
+                    break
+            elif "VELRU_UNSIGNED_EFI_STARTED" in data:
                 break
+        if vm.poll() is not None:
+            break
         try:
             key("ret")
-        except RuntimeError:
-            if args.case == "unsigned-efi" and not args.secure and "VELRU_UNSIGNED_EFI_STARTED" in serial_text():
-                break
-            raise
+        except (MonitorClosedError, BrokenPipeError, ConnectionResetError) as exc:
+            if args.case != "unsigned-efi":
+                raise
+            wait_short_for_exit()
+            rejection_reason = check_unsigned_efi_monitor_close(
+                exc, serial_text(), secure=args.secure, rejection_finder=find_rejection
+            )
+            if rejection_reason:
+                print(f"Negative control rejection captured: {rejection_reason}", flush=True)
+            break
 
     if args.case == "unsigned-efi":
         if args.secure:
@@ -227,13 +271,21 @@ try:
                     try:
                         capture()
                         shutil.copyfile(screen, "negative-reject.ppm")
-                    except RuntimeError:
+                    except (MonitorClosedError, BrokenPipeError, ConnectionResetError):
                         pass
                     print(f"Negative control rejection captured: {rejection_reason}", flush=True)
                     break
                 if vm.poll() is not None:
                     break
-                state = capture()
+                try:
+                    state = capture()
+                except (MonitorClosedError, BrokenPipeError, ConnectionResetError) as exc:
+                    wait_short_for_exit()
+                    rejection_reason = check_unsigned_efi_monitor_close(
+                        exc, serial_text(), secure=True, rejection_finder=find_rejection
+                    )
+                    print(f"Negative control rejection captured: {rejection_reason}", flush=True)
+                    break
                 print(f"secure wait: {state[-220:].strip()}", flush=True)
                 rejection_reason = find_rejection(state, serial_text())
                 if rejection_reason:
@@ -251,7 +303,9 @@ try:
             while time.monotonic() < deadline:
                 data = serial_text()
                 if "VELRU_UNSIGNED_EFI_STARTED" in data:
-                    print(data, flush=True)
+                    rc = vm.poll()
+                    if rc not in (None, 0):
+                        raise RuntimeError(f"Unsigned EFI fixture QEMU exited with status {rc}")
                     print(f"{time.monotonic()-started:.1f}s unsigned baseline verified", flush=True)
                     break
                 if vm.poll() is not None:
@@ -261,6 +315,8 @@ try:
                 raise RuntimeError("Unsigned EFI fixture did not start under disabled Secure Boot")
             if "VELRU_UNSIGNED_EFI_STARTED" not in serial_text():
                 raise RuntimeError("Unsigned EFI fixture exited without printing marker")
+            if vm.poll() not in (None, 0):
+                raise RuntimeError(f"Unsigned EFI fixture QEMU exited with status {vm.returncode}")
     else:
         marker = "VELRU_PROOF_" + args.case.upper() + "_OK"
         expected_fw = "FIRMWARE=BIOS" if args.bios else "FIRMWARE=UEFI"

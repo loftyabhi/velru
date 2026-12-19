@@ -10,6 +10,14 @@ import subprocess
 import threading
 import time
 
+from boot_menu import (
+    MonitorClosedError,
+    is_shell_prompt,
+    recognize,
+    select_installer_menu,
+    wait_for_grub_state,
+)
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--mode", required=True, choices=("live-inventory", "install", "verify-installed"))
 parser.add_argument("--source-kind", choices=("ventoy", "direct"), default="ventoy")
@@ -123,15 +131,21 @@ sock.settimeout(10)
 def read_prompt():
     data = b""
     while not data.endswith(b"(qemu) "):
-        block = sock.recv(8192)
+        try:
+            block = sock.recv(8192)
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise MonitorClosedError("QEMU monitor closed") from exc
         if not block:
-            raise RuntimeError("QEMU monitor closed")
+            raise MonitorClosedError("QEMU monitor closed")
         data += block
     return data
 
 
 def hmp(command):
-    sock.sendall(command.encode() + b"\n")
+    try:
+        sock.sendall(command.encode() + b"\n")
+    except (BrokenPipeError, ConnectionResetError) as exc:
+        raise MonitorClosedError("QEMU monitor closed") from exc
     read_prompt()
 
 
@@ -159,15 +173,11 @@ def capture(psm="11", image=None):
     target = image or screen
     if target == screen:
         hmp(f"screendump {screen}")
-    return subprocess.check_output(
-        ["tesseract", str(target), "stdout", "--psm", str(psm)],
-        stderr=subprocess.DEVNULL,
-        text=True,
-    ).lower()
+    return recognize(target, psm=psm)
 
 
-def ppm_to_clean_pgm(src: Path, dst: Path) -> None:
-    """Threshold bright GRUB menu/editor text into a 2x upscaled black-on-white PGM for reliable OCR."""
+def ppm_to_clean_pgm(src: Path, dst: Path, *, upscale: bool = True) -> None:
+    """Threshold bright GRUB menu/editor text into a black-on-white PGM for reliable OCR."""
     raw = src.read_bytes()
     pos = 0
     tokens = []
@@ -187,41 +197,34 @@ def ppm_to_clean_pgm(src: Path, dst: Path) -> None:
         raise ValueError(f"Expected P6 PPM, got {tokens[0]!r}")
     w, h = int(tokens[1]), int(tokens[2])
     rgb = raw[pos:]
-    out_rows = bytearray()
+    flat = bytes(
+        0 if (r + g + b) >= 400 else 255
+        for r, g, b in zip(rgb[0::3], rgb[1::3], rgb[2::3])
+    )
+    if not upscale:
+        dst.write_bytes(f"P5\n{w} {h}\n255\n".encode() + flat)
+        return
+    # Double each pixel horizontally and vertically using fast slice operations.
+    out = bytearray()
     for y in range(h):
-        row = bytearray(w * 2)
-        base = y * w * 3
-        for x in range(w):
-            i = base + x * 3
-            val = 0 if (rgb[i] + rgb[i + 1] + rgb[i + 2]) >= 400 else 255
-            row[x * 2] = val
-            row[x * 2 + 1] = val
-        out_rows.extend(row)
-        out_rows.extend(row)
-    dst.write_bytes(f"P5\n{w * 2} {h * 2}\n255\n".encode() + bytes(out_rows))
+        row = flat[y * w:(y + 1) * w]
+        doubled = bytearray(w * 2)
+        doubled[0::2] = row
+        doubled[1::2] = row
+        out.extend(doubled)
+        out.extend(doubled)
+    dst.write_bytes(f"P5\n{w * 2} {h * 2}\n255\n".encode() + bytes(out))
+
+
+def ocr_grub_frame(image: Path) -> str:
+    clean = Path("screen_clean.pgm")
+    ppm_to_clean_pgm(image, clean)
+    return recognize(clean, psm="6") + "\n" + recognize(clean, psm="11")
 
 
 def capture_grub():
     hmp(f"screendump {screen}")
-    clean = Path("screen_clean.pgm")
-    ppm_to_clean_pgm(screen, clean)
-    return capture(psm="6", image=clean) + "\n" + capture(psm="11", image=clean)
-
-
-def wait_for_grub(tokens, timeout=12.0, retry_key=None):
-    deadline = time.monotonic() + timeout
-    last_attempt = time.monotonic()
-    state = ""
-    while time.monotonic() < deadline:
-        time.sleep(0.8)
-        state = capture_grub()
-        if any(tok in state for tok in tokens):
-            return state
-        now = time.monotonic()
-        if retry_key and (now - last_attempt) >= 5.0:
-            key(retry_key)
-            last_attempt = now
-    return state
+    return ocr_grub_frame(screen)
 
 
 def serial_text():
@@ -230,16 +233,14 @@ def serial_text():
 
 def wait_boot_and_run_proof(username, password, expected_marker, press_boot_menu=True, use_sudo_pw=False):
     if press_boot_menu:
-        for index in range(12):
-            time.sleep(3)
-            state = capture()
-            in_ventoy = any(tok in state for tok in ("ventoy", "memdisk", "boot in normal", "return to previous"))
-            in_grub = (not in_ventoy) and any(tok in state for tok in ("live system", "advanced install", "utilities"))
-            if in_grub:
-                key("ret")
-                break
-            if index <= 2 or in_ventoy or index == 11:
-                key("ret")
+        select_installer_menu(
+            hmp,
+            key,
+            screen,
+            save_prefix=f"p11-live-{args.source_kind}",
+            target_states=("grub-advanced", "grub"),
+            action_key="ret",
+        )
     deadline = time.monotonic() + 360
     attempts = 0
     while time.monotonic() < deadline:
@@ -261,7 +262,7 @@ def wait_boot_and_run_proof(username, password, expected_marker, press_boot_menu
             write_line(username)
             time.sleep(2)
             write_line(password)
-        elif "~$" in last_line or "~#" in last_line or last_line.endswith(("$", "#")) or (attempts >= 20 and attempts % 3 == 0):
+        elif is_shell_prompt(last_line) or (attempts >= 20 and attempts % 3 == 0):
             key("ctrl-c")
             time.sleep(0.2)
             key("ctrl-u")
@@ -306,38 +307,60 @@ try:
         Path(f"target-boot-{args.source_kind}.txt").write_text(out)
         print(f"::notice::P1-11 installed target ({args.source_kind}) booted without USB in {time.monotonic()-started:.1f}s", flush=True)
     elif args.mode == "install":
-        # Navigate Ventoy (if ventoy) -> Debian GRUB -> Advanced install options -> Text installer -> Automated install -> edit
-        entered_grub = False
-        for index in range(14):
-            time.sleep(3)
-            state = capture()
-            in_ventoy = any(tok in state for tok in ("ventoy", "memdisk", "boot in normal", "return to previous"))
-            if (not in_ventoy) and any(tok in state for tok in ("live system", "advanced install", "utilities")):
-                entered_grub = True
-                break
-            if args.source_kind == "ventoy" and (index <= 2 or in_ventoy):
-                key("ret")
-        if not entered_grub:
-            raise RuntimeError("Did not reach Debian Live GRUB menu for installer")
+        # Wait for Ventoy's auto-boot into Debian Live GRUB and specifically see
+        # "Advanced install options" before sending 'a' (no speculative Enter keys).
+        select_installer_menu(
+            hmp,
+            key,
+            screen,
+            reader=ocr_grub_frame,
+            save_prefix=f"p11-install-{args.source_kind}",
+            target_states=("grub-advanced",),
+            action_key="a",
+        )
 
         # Enter Advanced install options -> Text installer -> select Automated install -> edit
-        key("a")
-        adv_state = wait_for_grub(("text installer", "graphical install"), retry_key="a")
-        if not any(tok in adv_state for tok in ("text installer", "graphical install")):
+        ok, adv_state = wait_for_grub_state(
+            ("text installer", "graphical install"),
+            hmp,
+            key,
+            screen,
+            reader=ocr_grub_frame,
+            timeout=20.0,
+            retry_key="a",
+            retry_tokens=("advanced install",),
+        )
+        if not ok:
             shutil.copyfile(screen, f"d-i-menu-{args.source_kind}.ppm")
             raise RuntimeError(f"Did not enter Advanced install options; OCR: {adv_state.strip()[:300]}")
 
         key("t")
-        txt_state = wait_for_grub(("automated install", "rescue mode"), retry_key="t")
+        ok, txt_state = wait_for_grub_state(
+            ("automated install", "rescue mode"),
+            hmp,
+            key,
+            screen,
+            reader=ocr_grub_frame,
+            timeout=20.0,
+            retry_key="t",
+            retry_tokens=("text installer", "graphical install"),
+        )
         shutil.copyfile(screen, f"d-i-menu-{args.source_kind}.ppm")
-        if "automated install" not in txt_state:
+        if not ok or "automated install" not in txt_state:
             raise RuntimeError(f"Did not enter Text installer menu; OCR: {txt_state.strip()[:300]}")
 
         for k in ("down", "down", "e"):
             key(k)
             time.sleep(0.5)
-        edit_box = wait_for_grub(("setparams", "vmlinuz", "initrd.gz"))
-        if not any(tok in edit_box for tok in ("setparams", "vmlinuz")):
+        ok, edit_box = wait_for_grub_state(
+            ("setparams", "vmlinuz", "initrd.gz"),
+            hmp,
+            key,
+            screen,
+            reader=ocr_grub_frame,
+            timeout=20.0,
+        )
+        if not ok or not any(tok in edit_box for tok in ("setparams", "vmlinuz")):
             shutil.copyfile(screen, f"d-i-cmdline-{args.source_kind}.ppm")
             raise RuntimeError(f"Did not enter GRUB edit screen; OCR: {edit_box.strip()[:300]}")
 
@@ -367,18 +390,27 @@ try:
                 break
             now = time.monotonic()
             if (not preseed_served.is_set()) and now > fetch_deadline:
-                capture()
-                shutil.copyfile(screen, f"d-i-timeout-{args.source_kind}.ppm")
-                raise RuntimeError("Debian Installer did not fetch preseed.cfg within 300s")
+                try:
+                    capture()
+                    shutil.copyfile(screen, f"d-i-timeout-{args.source_kind}.ppm")
+                except MonitorClosedError:
+                    break
+                raise RuntimeError("Debian Installer did not fetch preseed.cfg within 420s")
             if now - last_snap >= 60:
                 last_snap = now
-                state = capture()
+                try:
+                    state = capture()
+                except MonitorClosedError:
+                    rc = vm.wait(timeout=10)
+                    break
                 print(f"[{time.monotonic()-started:.0f}s] d-i screen tail: {state.strip()[-140:]!r}", flush=True)
             time.sleep(5)
         else:
             capture()
             shutil.copyfile(screen, f"d-i-timeout-{args.source_kind}.ppm")
             raise RuntimeError("Debian Installer timed out after 1800s")
+        if rc is None:
+            rc = vm.wait(timeout=10)
         if not preseed_served.is_set():
             raise RuntimeError("Debian Installer exited before fetching preseed.cfg")
         if rc != 0:
