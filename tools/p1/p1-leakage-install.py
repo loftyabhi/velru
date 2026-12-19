@@ -178,7 +178,7 @@ def capture(psm="11", image=None):
     return recognize(target, psm=psm)
 
 
-def ppm_to_clean_pgm(src: Path, dst: Path, *, upscale=None) -> None:
+def ppm_to_clean_pgm(src: Path, dst: Path, *, upscale: bool = True) -> None:
     """Threshold bright GRUB menu/editor text into a black-on-white PGM for reliable OCR."""
     raw = src.read_bytes()
     pos = 0
@@ -198,13 +198,12 @@ def ppm_to_clean_pgm(src: Path, dst: Path, *, upscale=None) -> None:
     if tokens[0] != b"P6":
         raise ValueError(f"Expected P6 PPM, got {tokens[0]!r}")
     w, h = int(tokens[1]), int(tokens[2])
-    do_upscale = (w <= 1024) if upscale is None else bool(upscale)
     rgb = raw[pos:]
     flat = bytes(
         0 if (r + g + b) >= 400 else 255
         for r, g, b in zip(rgb[0::3], rgb[1::3], rgb[2::3])
     )
-    if not do_upscale:
+    if not upscale:
         dst.write_bytes(f"P5\n{w} {h}\n255\n".encode() + flat)
         return
     # Double each pixel horizontally and vertically using fast slice operations.
