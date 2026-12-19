@@ -12,13 +12,15 @@ trap 'rc=$?; if [ "$rc" -ne 0 ]; then
     systemctl status velrud.service --no-pager || true
     ps -ef || true
     ls -la /run/velru || true
-    for f in /tmp/p10-*.json /tmp/velru-ui.log; do
+    journalctl -b --no-pager -n 30 -t velru-ui || true
+    for f in /tmp/p10-*.json; do
         if [ -f "$f" ]; then echo "=== $f ==="; cat "$f"; fi
     done
     echo "VELRU_P10_FAIL rc=$rc"
 fi' EXIT
 
 echo "VELRU_P10_BEGIN"
+. /usr/local/lib/velru/p10-helper-check.sh
 set -x
 
 # 1. Verify velrud systemd service & helper socket permissions (mode 660, UID 0)
@@ -54,24 +56,24 @@ ui_uid=$(ps -eo uid,comm | awk '$2 == "velru-ui" {print $1; exit}')
 test "$ui_uid" = "1000"
 
 # 3. Verify unprivileged live user can execute helper IPC flows without sudo
-su -s /bin/sh user -c 'velru --helper-socket /run/velru/helper.sock doctor --json' >/tmp/p10-doctor.json
+p10_check /tmp/p10-doctor.json doctor
 if grep -q 'VELRUNVME0' /tmp/p10-doctor.json; then
     echo "Raw NVMe serial leaked in P10 doctor output!" >&2
     exit 10
 fi
-su -s /bin/sh user -c 'velru --helper-socket /run/velru/helper.sock status --json' >/tmp/p10-status.json
+p10_check /tmp/p10-status.json status
 grep -q '"safe_to_operate": true' /tmp/p10-status.json
 
 # Mount/reconcile verified USB via helper & verify seeded P4/P10 local image
-su -s /bin/sh user -c 'velru --helper-socket /run/velru/helper.sock recovery status --mount --read-write --json' >/tmp/p10-recovery.json
+p10_check /tmp/p10-recovery.json recovery status --mount --read-write
 grep -q '"mountpoint": "/run/velru/data"' /tmp/p10-recovery.json
-su -s /bin/sh user -c 'velru --helper-socket /run/velru/helper.sock recovery reconcile --mount --json' >/tmp/p10-reconcile.json
-su -s /bin/sh user -c 'velru --helper-socket /run/velru/helper.sock library verify p4-smoke-debian --json' >/tmp/p10-verify.json
+p10_check /tmp/p10-reconcile.json recovery reconcile --mount
+p10_check /tmp/p10-verify.json library verify p4-smoke-debian
 grep -q '"trust_tier": "publisher_verified"' /tmp/p10-verify.json
-su -s /bin/sh user -c 'velru --helper-socket /run/velru/helper.sock prepare p4-smoke-debian --json' >/tmp/p10-prepare.json
+p10_check /tmp/p10-prepare.json prepare p4-smoke-debian
 plan_id=$(sed -n 's/.*"plan_id": "\([^"]*\)".*/\1/p' /tmp/p10-prepare.json | head -n1)
 test -n "$plan_id"
-su -s /bin/sh user -c "velru --helper-socket /run/velru/helper.sock reboot $plan_id --confirm --dry-run --json" >/tmp/p10-reboot.json
+p10_check /tmp/p10-reboot.json reboot "$plan_id" --confirm --dry-run
 grep -q '"state": "ready"' /tmp/p10-reboot.json
 
 # 4. Verify unprivileged terminal binary exists & user has no passwordless root shell trap

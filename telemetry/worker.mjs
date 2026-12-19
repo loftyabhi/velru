@@ -1,5 +1,5 @@
-import {identity, signed, valid} from "./admin-security.mjs";
 // @ts-check
+import {identity, signed, valid} from "./admin-security.mjs";
 // Standalone Cloudflare Worker for Velru v1 + P17 v2 telemetry, deduplication, and k >= 20 public stats. Zero dependencies.
 
 const MAX_V1_BYTES = 128;
@@ -73,7 +73,11 @@ async function readBoundedBody(request, limit) {
     merged.set(c, off);
     off += c.length;
   }
-  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(merged);
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(merged);
+  } catch {
+    return 400;
+  }
 }
 
 async function parseV1(request) {
@@ -625,7 +629,7 @@ export default {
       if (url.pathname === "/v2/stats" && request.method === "GET") {
         return await statsV2(env.DB, new Date());
       }
-      if (url.pathname === "/v1/catalogue" && request.method === "GET") {
+      if (env.CATALOGUE_PUBLIC_KEY_B64 && url.pathname === "/v1/catalogue" && request.method === "GET") {
         return await publicCatalogue(env.DB, env);
       }
       if (url.pathname.includes("/admin/")) {

@@ -101,7 +101,12 @@ try:
     while time.monotonic() < deadline:
         text = serial_text()
         if "VELRU_P10_FAIL" in text:
-            raise RuntimeError(f"Guest P10 check failed:\n{text[-4000:]}")
+            # The service/process dump can push the actual error out of the tail.
+            before_dump = text.partition("--- P10 GRAPHICAL DEBUG")[0]
+            raise RuntimeError(
+                f"Guest P10 check failed. Last commands:\n{before_dump[-2000:]}"
+                f"\nDiagnostics tail:\n{text[-4000:]}"
+            )
         if "VELRU_P10_OK" in text:
             print(text[text.index("VELRU_P10_BEGIN"):], flush=True)
             break

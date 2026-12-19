@@ -432,3 +432,14 @@ test("maintainer panel loads, edits, reviews and signs the exact Worker draft", 
     assert.equal((await response.json()).manifest_json,ui("sign-input").value);
   } finally { rmSync(dir,{recursive:true}); }
 });
+
+test("invalid UTF-8 is rejected before D1 and an unconfigured catalogue stays offline", async () => {
+  for (const version of [1, 2, 3]) {
+    const req = new Request(`https://example.org/v${version}/events`, {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: new Uint8Array([0x22, 0xff, 0x22]),
+    });
+    assert.equal((await worker.fetch(req, {})).status, 400);
+  }
+  assert.equal((await worker.fetch(new Request("https://example.org/v1/catalogue"), {})).status, 404);
+});
