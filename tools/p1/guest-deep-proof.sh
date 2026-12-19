@@ -38,7 +38,7 @@ grep -Fx 'Velru P1 custom launcher' /etc/velru-build
 # Mandatory internal disk safety checks across every P1 mode
 test "$(awk 'NR>1 {c++} END {print c+0}' /proc/swaps)" = 0
 if [ -e /proc/mdstat ]; then
-    ! grep -Eq '^md[0-9]+' /proc/mdstat
+    awk '/^md[0-9]+/ { print "Unexpected active RAID device:", $1; exit 1 }' /proc/mdstat
 fi
 
 if [ "${EXPECT_TORAM:-0}" = 1 ]; then
@@ -52,7 +52,7 @@ if [ "${EXPECT_TORAM:-0}" = 1 ]; then
         *) echo "Expected tmpfs/ramfs for toram, got $med_fstype" >&2; exit 1 ;;
     esac
 else
-    ! grep -qw 'toram' /proc/cmdline
+    awk '/(^|[[:space:]])toram([=[:space:]]|$)/ { print "Unexpected toram in normal mode"; exit 1 }' /proc/cmdline
     test "$(findmnt -n -o FSTYPE /run/live/medium)" = iso9660
 fi
 
@@ -147,7 +147,10 @@ case "$CASE_MODE" in
             sleep 2
         done
         nmcli general status
-        curl -fsSI --proto '=https' --proto-redir '=https' --max-time 25 https://deb.debian.org/debian/dists/trixie/Release | head -n 5
+        # A pipeline ending in head would hide a failed curl in /bin/sh.
+        status=$(curl -fsSIL --proto '=https' --proto-redir '=https' --max-time 25 \
+            -o /dev/null -w '%{http_code}' https://deb.debian.org/debian/dists/trixie/Release)
+        test "$status" = 200
         echo "NETWORK_HTTPS_OK=1"
         ;;
     *)

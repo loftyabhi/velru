@@ -7,6 +7,8 @@ import socket
 import subprocess
 import time
 
+from boot_menu import is_shell_prompt, recognize, select_mode
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("image", type=Path)
 parser.add_argument("proof_cd", type=Path)
@@ -106,17 +108,14 @@ def write_line(line):
 
 def capture():
     hmp(f"screendump {screen}")
-    return subprocess.check_output(
-        ["tesseract", str(screen), "stdout", "--psm", "11"],
-        stderr=subprocess.DEVNULL,
-        text=True,
-    ).lower()
+    return recognize(screen)
 
 
 def serial_text():
     return serial.read_text(errors="replace") if serial.exists() else ""
 
 
+toram_ocr = ""
 try:
     for _ in range(100):
         if monitor.exists():
@@ -134,73 +133,7 @@ try:
     else:
         raise RuntimeError("Firmware did not start the USB device")
 
-    toram_selected = False
-    normal_selected = False
-    toram_ocr = ""
-    last_menu_ocr = ""
-    ventoy_rets = 0
-    last_ret_at = -10.0
-    for index in range(45):
-        time.sleep(1.0)
-        state = capture()
-        last_menu_ocr = state[-220:].strip().replace("\n", " ")
-        if index in (2, 6, 10):
-            shutil.copyfile(screen, f"boot-{index}.ppm")
-        print(f"boot menu {index}: {state[-220:].strip()}", flush=True)
-        in_ventoy = any(
-            tok in state
-            for tok in (
-                "ventoy",
-                "memdisk",
-                "boot in normal",
-                "grub2 mode",
-                "return to previous",
-                "launcher.iso",
-                "f1 help",
-                "f2 browse",
-            )
-        )
-        in_grub = (not in_ventoy) and any(
-            tok in state
-            for tok in (
-                "toram",
-                "ram mode",
-                "live system",
-                "fail-safe",
-                "failsafe",
-                "velru p1 launcher",
-                "utilities",
-            )
-        )
-        now = time.monotonic()
-        if args.toram:
-            if not toram_selected and ("toram" in state or "ram mode" in state) and not in_ventoy:
-                shutil.copyfile(screen, "grub-toram.ppm")
-                toram_ocr = last_menu_ocr
-                key("r")
-                time.sleep(0.5)
-                toram_selected = True
-                break
-            if (in_ventoy and now - last_ret_at >= 2.0) or (
-                not in_grub and ventoy_rets < 2 and index >= 3 and now - last_ret_at >= 3.5
-            ):
-                key("ret")
-                ventoy_rets += 1
-                last_ret_at = now
-        else:
-            if in_grub and not normal_selected:
-                key("ret")
-                normal_selected = True
-                break
-            if (in_ventoy and now - last_ret_at >= 2.0) or (
-                not in_grub and ventoy_rets < 2 and index >= 3 and now - last_ret_at >= 3.5
-            ) or index == 44:
-                key("ret")
-                ventoy_rets += 1
-                last_ret_at = now
-
-    if args.toram and not toram_selected:
-        raise RuntimeError(f"Did not observe GRUB toram menu entry on screen (last_ocr={last_menu_ocr})")
+    toram_ocr = select_mode(args.toram, hmp, key, screen)
 
     deadline = time.monotonic() + (480 if args.toram else 360)
     attempts = 0
@@ -241,7 +174,7 @@ try:
             write_line("user")
             time.sleep(2)
             write_line("live")
-        elif "~$" in last_line or "~#" in last_line or last_line.endswith(("$", "#")) or (attempts >= 20 and attempts % 3 == 0):
+        elif is_shell_prompt(last_line) or (attempts >= 20 and attempts % 3 == 0):
             key("ctrl-c")
             time.sleep(0.2)
             key("ctrl-u")

@@ -52,6 +52,7 @@ jobs:
           tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/audit.tgz" --wildcards '*/cargo-audit'
           "$RUNNER_TEMP"/*/cargo-audit audit
           sh tools/stability/test-launcher.sh
+          python3 -m unittest discover -s tools/p1 -p test_boot_menu.py
           node --check admin/admin.js
           bash -n live/build-launcher.sh
       - name: Format check
@@ -1061,7 +1062,7 @@ jobs:
   windows-provisioner:
     outputs:
       package_digest: ${{ steps.package.outputs.digest }}
-    needs: [version, linux-packages]
+    needs: version
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
