@@ -41,6 +41,10 @@ snapshot=https://snapshot.debian.org/archive/debian/20261210T000000Z/
 wifi_block='module_blacklist=rtl8xxxu,cfg80211,mac80211'
 verbose_args="boot=live components live-config.noroot nopersistence noresume noprompt systemd.gpt_auto=0 log_buf_len=1M $wifi_block"
 boot_args="$verbose_args quiet splash fbcon=nodefer loglevel=3 systemd.show_status=auto"
+failsafe_args="$verbose_args memtest noapic noapm nodma nomce nosmp nosplash vga=788"
+
+# Exercise the installed Debian templates before the expensive image build.
+sh "$repo_root/tools/stability/test-launcher.sh" /usr/share/live/build/bootloaders
 
 lb config --distribution trixie --architecture amd64 --binary-image iso-hybrid \
     --bootloaders 'syslinux grub-efi' --uefi-secure-boot enable \
@@ -48,7 +52,7 @@ lb config --distribution trixie --architecture amd64 --binary-image iso-hybrid \
     --mirror-chroot "$snapshot" --security false --updates false \
     --apt-recommends false --apt-indices false --firmware-chroot false \
     --debian-installer none --bootappend-live "$boot_args" \
-    --bootappend-live-failsafe "$verbose_args memtest noapic noapm nodma nomce nosmp nosplash vga=788" \
+    --bootappend-live-failsafe "$failsafe_args" \
     --iso-volume VELRU_LIVE
 
 # Keep the console-only sudo dependency out of the graphical package list.
@@ -231,7 +235,7 @@ dpkg-query -W live-build debootstrap > build-tools.txt
     lb bootstrap
     lb chroot
 
-    bash "$source_dir/branding/menus.sh" /usr/share/live/build/bootloaders config/bootloaders "$verbose_args"
+    bash "$source_dir/branding/menus.sh" /usr/share/live/build/bootloaders config/bootloaders "$verbose_args" "$boot_args" "$failsafe_args"
     lb installer
     lb binary
 } 2>&1 | tee build.log

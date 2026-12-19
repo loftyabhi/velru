@@ -15,8 +15,8 @@ done
 test -f config/includes.chroot/usr/share/plymouth/themes/velru/brand.png
 grep -qx 'timeout 30' files/isolinux/isolinux.cfg
 grep -q 'menu default' files/isolinux/live.cfg.in
-grep -q '@APPEND_LIVE_FAILSAFE@' files/isolinux/live.cfg.in
-grep -q 'append @APPEND_LIVE@ toram' files/isolinux/live.cfg.in
+grep -q 'append boot=live nopersistence nomodeset$' files/isolinux/live.cfg.in
+grep -q 'append boot=live nopersistence quiet splash toram$' files/isolinux/live.cfg.in
 grep -q '^set timeout=3' files/grub-pc/grub.cfg
 grep -q '@LINUX_LIVE@' files/grub-pc/grub.cfg
 sed -e 's|@KERNEL_LIVE@|/live/vmlinuz|g' -e 's|@INITRD_LIVE@|/live/initrd.img|g' \

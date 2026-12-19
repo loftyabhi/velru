@@ -4,6 +4,8 @@ set -eu
 src=${1:?bootloader templates}
 out=${2:?output}
 verbose=${3:?verbose boot arguments}
+normal=${4:-"$verbose quiet splash"}
+failsafe=${5:-"$verbose nomodeset"}
 art=$(dirname "$0")/menu
 grub=$out/grub-pc
 bios=$out/isolinux
@@ -48,14 +50,20 @@ awk -v verbose="$verbose" '
 # Debian 13 expands syslinux_common/live.cfg.in after copying isolinux overrides.
 sed 's/^timeout .*/timeout 30/' "$src/isolinux/isolinux.cfg" > "$bios/isolinux.cfg"
 sed 's/^menu title Boot menu.*/menu title Velru USB/' "$src/syslinux_common/menu.cfg" > "$bios/menu.cfg"
-sed 's/\^Live system (@FLAVOUR@)$/^Start Velru/' "$src/syslinux_common/live.cfg.in" > "$bios/live.cfg.in"
+# Render every BIOS command before live-build copies the overrides. Only
+# kernel, initrd and flavour substitutions are left to binary_syslinux.
+awk -v normal="$normal" -v failsafe="$failsafe" '
+    /^[[:space:]]*append[[:space:]]+@APPEND_LIVE@$/ {print "    append " normal; next}
+    /^[[:space:]]*append[[:space:]]+@APPEND_LIVE_FAILSAFE@$/ {print "    append " failsafe; next}
+    {sub(/\^Live system \(@FLAVOUR@\)$/, "^Start Velru"); print}
+' "$src/syslinux_common/live.cfg.in" > "$bios/live.cfg.in"
 cat >> "$bios/live.cfg.in" <<EOF
 
 label velru-ram
     menu label Velru launcher (^RAM mode - toram)
     linux @LINUX@
     initrd @INITRD@
-    append @APPEND_LIVE@ toram
+    append $normal toram
 
 label velru-verbose
     menu label Velru launcher (^Verbose diagnostics)
