@@ -4,7 +4,7 @@ import time
 from urllib.request import Request, urlopen
 from build import AGENT, aggregate, aggregate_v2, fetch
 
-site = "https://loftyabhi.github.io/velru/"
+site = "https://loftyabhi.site/velru/"
 
 
 def check():
