@@ -63,6 +63,11 @@ pub struct SignedCatalogueManifest {
 pub enum CatalogueFreshness {
     /// Offline/default embedded trusted fixture catalogue (`P3-01` baseline).
     EmbeddedBaseline,
+    /// Offline-verifiable Worker envelope.
+    Live {
+        catalogue_version: u64,
+        expires_at_unix: u64,
+    },
     /// Verified signed USB cache within validity window.
     Fresh {
         catalogue_version: u64,

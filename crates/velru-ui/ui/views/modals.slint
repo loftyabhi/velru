@@ -113,13 +113,54 @@ export component ModalOverlay inherits Rectangle {
                 }
             }
 
+            if AppData.active-modal == "local-import" && AppData.windows-import: VerticalLayout {
+                spacing: 6px;
+                win := ComboBox {
+                    model: ["Windows 11", "Windows 10", "Windows 7"];
+                    selected(version) => { AppData.local-digest = ""; AppData.windows-licensed = false; }
+                }
+                Text {
+                    text: win.current-index == 2 ? "Windows 7 support ended in 2020. Use original licensed recovery media only."
+                        : win.current-index == 1 ? "Windows 10 standard support ended in 2025. Check ESU eligibility."
+                        : "Check CPU eligibility, TPM 2.0 and UEFI Secure Boot capability on the target PC.";
+                    wrap: word-wrap;
+                    color: Theme.warn;
+                }
+                if win.current-index != 2: Text {
+                    text: "https://www.microsoft.com/en-us/software-download/" + (win.current-index == 1 ? "windows10ISO" : "windows11");
+                    color: Theme.ink;
+                    font-size: 13px;
+                    wrap: char-wrap;
+                }
+                if win.current-index != 2: VelruButton {
+                    label: "Get from Microsoft";
+                    enabled: AppData.network-state != "Offline";
+                    clicked => { AppLogic.microsoft-download(win.current-index); }
+                }
+                Text {
+                    text: "Copy the ISO to imports/ on the USB. Use a trusted SHA-256 for that exact file. Import moves it into the library. Boot restrictions still apply.";
+                    wrap: word-wrap;
+                    font-size: 13px;
+                    color: Theme.muted;
+                }
+                if AppData.live-helper && AppData.usb-candidates.length > 0: VelruButton {
+                    label: AppData.windows-licensed ? "Permission confirmed · Undo" : "I have permission to use this Windows media";
+                    primary: AppData.windows-licensed;
+                    clicked => { AppData.windows-licensed = !AppData.windows-licensed; }
+                }
+            }
+
             if AppData.active-modal == "local-import" && AppData.live-helper: VerticalLayout {
                 spacing: 5px;
+                if AppData.usb-candidates.length > 0: VelruTextInput {
+                    placeholder-text: AppData.windows-import ? "Required SHA-256 (64 hex characters)" : "Optional SHA-256";
+                    text <=> AppData.local-digest;
+                }
                 if AppData.usb-candidates.length > 0: ComboBox {
                     model: AppData.usb-candidates;
-                    selected(path) => { AppData.modal-input = path; }
+                    selected(path) => { AppData.modal-input = path; AppData.local-digest = ""; AppData.windows-licensed = false; }
                 }
-                if AppData.modal-input != "": Text {
+                if AppData.modal-input != "" && !AppData.windows-import: Text {
                     text: AppData.modal-input;
                     font-size: 13px;
                     color: Theme.ink;
@@ -174,7 +215,7 @@ export component ModalOverlay inherits Rectangle {
                 if AppData.active-modal == "local-import": HorizontalLayout {
                     spacing: 9px;
                     VelruButton { label: AppData.localized("Cancel", "Abbrechen", "Annuler", "रद्द करें"); clicked => { AppLogic.close-modal(); } }
-                    VelruButton { label: "Accept and import"; enabled: !AppData.live-helper || (!AppData.usb-scanning && AppData.modal-input != ""); primary: true; clicked => { AppLogic.confirm-local-import(); } }
+                    VelruButton { label: "Accept and import"; enabled: (!AppData.windows-import || (AppData.live-helper && AppData.windows-licensed && AppData.local-digest != "")) && (!AppData.live-helper || (!AppData.usb-scanning && AppData.modal-input != "")); primary: true; clicked => { AppLogic.confirm-local-import(); } }
                 }
 
                 if AppData.active-modal == "report": VelruButton {

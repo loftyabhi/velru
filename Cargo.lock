@@ -3493,7 +3493,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "velru-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "serde_json",
@@ -3503,8 +3503,10 @@ dependencies = [
 
 [[package]]
 name = "velru-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
+ "base64",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -3514,7 +3516,7 @@ dependencies = [
 
 [[package]]
 name = "velru-flasher"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "i-slint-backend-testing",
@@ -3531,7 +3533,7 @@ dependencies = [
 
 [[package]]
 name = "velru-healthd"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3541,7 +3543,7 @@ dependencies = [
 
 [[package]]
 name = "velru-linux"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "nix",
@@ -3556,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "velru-ui"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "i-slint-backend-testing",
  "serde",

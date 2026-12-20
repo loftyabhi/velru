@@ -1,3 +1,4 @@
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { AppData, AppLogic, OsCardItem } from "../state.slint";
 import {
@@ -52,7 +53,7 @@ component OsListRow inherits Rectangle {
         }
 
         VerticalLayout {
-            min-width: 140px;
+            min-width: 76px;
             horizontal-stretch: 1;
             alignment: center;
             spacing: 2px;
@@ -71,7 +72,7 @@ component OsListRow inherits Rectangle {
             }
         }
 
-        VerticalLayout {
+        if root.width > 430px: VerticalLayout {
             alignment: center;
             spacing: 5px;
 
@@ -106,9 +107,26 @@ export component CatalogueView inherits VerticalLayout {
         mode-changed(m) => { AppLogic.set-mode(m); }
     }
 
-    NoticeBanner {
-        body: AppData.catalogue-notice;
-        tone: AppData.catalogue-notice-tone;
+    HorizontalLayout {
+        spacing: 8px;
+        NoticeBanner {
+            horizontal-stretch: 1;
+            body: AppData.catalogue-notice;
+            tone: AppData.catalogue-notice-tone;
+        }
+        if AppData.live-helper: VelruButton {
+            label: "Refresh";
+            enabled: !AppData.catalogue-busy;
+            clicked => { AppLogic.refresh-catalogue(); }
+        }
+        VelruButton {
+            label: "Windows ISO";
+            clicked => {
+                AppLogic.open-local-import-modal();
+                AppData.windows-import = true;
+                AppData.modal-title = "Import Windows from your own media";
+            }
+        }
     }
 
     HorizontalLayout {
@@ -117,8 +135,8 @@ export component CatalogueView inherits VerticalLayout {
 
         // Left column: catalogue list (alignment: start keeps cards at natural intrinsic height)
         VerticalLayout {
+            min-width: 240px;
             horizontal-stretch: 12;
-            alignment: start;
             spacing: 10px;
 
             if AppData.mode == "Smart" && AppData.show-recommendation: Rectangle {
@@ -191,13 +209,17 @@ export component CatalogueView inherits VerticalLayout {
                 }
             }
 
-            VerticalLayout {
-                alignment: start;
-                spacing: 8px;
-                for item in AppData.os-list: OsListRow {
-                    item: item;
-                    mode: AppData.mode;
-                    clicked => { AppLogic.select-os(item.id); }
+            ScrollView {
+                vertical-stretch: 1;
+                viewport-width: self.visible-width;
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    for item in AppData.os-list: OsListRow {
+                        item: item;
+                        mode: AppData.mode;
+                        clicked => { AppLogic.select-os(item.id); }
+                    }
                 }
             }
 

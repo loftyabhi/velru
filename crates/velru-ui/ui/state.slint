@@ -103,6 +103,10 @@ export global AppData {
     in-out property <string> keyboard-test-text: "";
 
     // Catalogue state
+    in-out property <bool> catalogue-busy;
+    in-out property <bool> windows-import;
+    in-out property <bool> windows-licensed;
+    in-out property <string> local-digest;
     in-out property <string> catalogue-notice: "Embedded signed fixture catalogue · Verify USB before writing.";
     in-out property <string> catalogue-notice-tone: "info"; // info | warn | bad
     in-out property <string> search-query: "";
@@ -256,6 +260,8 @@ export global AppLogic {
     callback update-import-hash(string);
     callback toggle-import-ack(bool);
     callback submit-import-url();
+    callback refresh-catalogue();
+    callback microsoft-download(int);
     callback open-local-import-modal();
     callback confirm-local-import();
     callback trigger-scenario(string);

@@ -712,3 +712,89 @@ fn p7_01_expired_cache_stays_browsable_offline_but_blocks_new_smart_downloads() 
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::PolicyRejected);
 }
+
+#[test]
+fn worker_offline_fallback_with_corrupt_cache() {
+    use velru_core::app::sync_catalogue;
+    use velru_core::catalogue::live;
+    let store = MemStore::default();
+    let probe = MockProbe(clean_inventory());
+    let root = CatalogueTrustRoot {
+        schema_version: 1,
+        root_version: 1,
+        published_at_unix: 1,
+        expires_at_unix: 2_000_000_000,
+        root_key_fingerprints: vec![KEY_ROOT_A.into()],
+        catalogue_key_fingerprints: vec![KEY_CAT_A.into()],
+        retired_key_fingerprints: vec![],
+    };
+    let trust = CatalogueTrustContext {
+        bootstrap_root: &root,
+        root_keyring: b"test",
+        catalogue_keyring: b"test",
+    };
+    let list = || {
+        list_active_catalogue_verified(&probe, &MockMount, &store, &MockSigVerifier, &trust)
+            .unwrap()
+    };
+    let offline = MockCatalogueHttp {
+        map: BTreeMap::new(),
+    };
+    store.put(live::CACHE, b"corrupt");
+    assert_eq!(list().0, CatalogueFreshness::EmbeddedBaseline);
+    assert!(sync_catalogue(&probe, &MockMount, &offline, &MockSigVerifier, &store).is_err());
+    assert_eq!(store.get(live::CACHE).unwrap(), b"corrupt");
+}
+
+#[test]
+#[ignore = "set VELRU_WORKER_RESPONSE to a currently valid signed Worker response file"]
+fn signed_worker_cache_survives_offline_and_rejects_tampering() {
+    use velru_core::app::sync_catalogue;
+    use velru_core::catalogue::live;
+    let probe = MockProbe(clean_inventory());
+    let store = MemStore::default();
+    let bytes = std::fs::read(std::env::var_os("VELRU_WORKER_RESPONSE").unwrap()).unwrap();
+    let http = MockCatalogueHttp {
+        map: BTreeMap::from([(live::ENDPOINT.into(), bytes)]),
+    };
+    let report = sync_catalogue(&probe, &MockMount, &http, &MockSigVerifier, &store).unwrap();
+    let root = CatalogueTrustRoot {
+        schema_version: 1,
+        root_version: 1,
+        published_at_unix: 1,
+        expires_at_unix: 2_000_000_000,
+        root_key_fingerprints: vec![KEY_ROOT_A.into()],
+        catalogue_key_fingerprints: vec![KEY_CAT_A.into()],
+        retired_key_fingerprints: vec![],
+    };
+    let trust = CatalogueTrustContext {
+        bootstrap_root: &root,
+        root_keyring: b"test",
+        catalogue_keyring: b"test",
+    };
+    let list = || {
+        list_active_catalogue_verified(&probe, &MockMount, &store, &MockSigVerifier, &trust)
+            .unwrap()
+    };
+    let cached = store.get(live::CACHE).unwrap();
+    let offline = MockCatalogueHttp {
+        map: BTreeMap::new(),
+    };
+    assert!(sync_catalogue(&probe, &MockMount, &offline, &MockSigVerifier, &store).is_err());
+    assert_eq!(store.get(live::CACHE).unwrap(), cached);
+    let (state, entries) = list();
+    assert!(
+        matches!(state,CatalogueFreshness::Live{catalogue_version,..} if catalogue_version==report.catalogue_version)
+    );
+    assert_eq!(entries.len(), report.release_count);
+    let (mut envelope, _) = live::verify(&cached).unwrap();
+    envelope.manifest_json.push(' ');
+    let bad = serde_json::to_vec(&envelope).unwrap();
+    let tampered = MockCatalogueHttp {
+        map: BTreeMap::from([(live::ENDPOINT.into(), bad.clone())]),
+    };
+    assert!(sync_catalogue(&probe, &MockMount, &tampered, &MockSigVerifier, &store).is_err());
+    assert_eq!(store.get(live::CACHE).unwrap(), cached);
+    store.put(live::CACHE, &bad);
+    assert_eq!(list().0, CatalogueFreshness::EmbeddedBaseline);
+}

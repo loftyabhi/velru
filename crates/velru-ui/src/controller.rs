@@ -530,6 +530,11 @@ struct ControllerState {
     queue_op_gen: u64,
     queue_op_started: Option<Duration>,
     queue_op_deadline: Duration,
+    catalogue_rx: Option<mpsc::Receiver<Result<crate::backend::CatalogueUpdate, VelruError>>>,
+    catalogue_due: Duration,
+    catalogue_online: bool,
+    explicit_offline: bool,
+    catalogue_failed: bool,
     usb_scan: Option<mpsc::Receiver<Result<Vec<String>, VelruError>>>,
     queue_timer: Timer,
     operation: &'static str,
@@ -631,6 +636,11 @@ impl AppController {
             queue_op_gen: 0,
             queue_op_started: None,
             queue_op_deadline: QUEUE_IPC_TIMEOUT,
+            catalogue_rx: None,
+            catalogue_due: Duration::ZERO,
+            catalogue_online: false,
+            explicit_offline: false,
+            catalogue_failed: false,
             usb_scan: None,
             queue_timer: Timer::default(),
             operation: "",
@@ -660,6 +670,7 @@ impl AppController {
             let weak_state = Rc::downgrade(&state);
             let weak_ui = window.as_weak();
             let mut last = clock.now();
+            let mut last_link_check = last;
             state.borrow().telemetry_timer.start(
                 TimerMode::Repeated,
                 Duration::from_millis(150),
@@ -668,6 +679,19 @@ impl AppController {
                         return;
                     };
                     let mut s = st.borrow_mut();
+                    // A cable can be plugged in after startup. Query link state
+                    // without a radio scan and respect an explicit offline choice.
+                    let tick = s.clock.now();
+                    if s.network == "Offline" && !s.explicit_offline && s.network_rx.is_none()
+                        && s.transfer_rx.is_none() && !s.network_is_power
+                        && tick.saturating_sub(last_link_check) >= Duration::from_secs(60)
+                    {
+                        last_link_check = tick;
+                        spawn_session_task(&st, &weak_ui, &mut s, SessionTask::Status);
+                    }
+                    if poll_catalogue(&mut s) {
+                        if let Some(ui)=weak_ui.upgrade(){sync_window(&ui,&s);}
+                    }
                     if let Some(rx) = &s.usb_scan {
                         let result = rx.try_recv();
                         if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
@@ -852,6 +876,45 @@ impl AppController {
 
     fn bind_callbacks(&self, window: &AppWindow) {
         let logic = window.global::<AppLogic>();
+        {
+            let weak = self.ui.clone();
+            logic.on_microsoft_download(move |index| {
+                let url = match index {
+                    0 => "https://www.microsoft.com/en-us/software-download/windows11",
+                    1 => "https://www.microsoft.com/en-us/software-download/windows10ISO",
+                    _ => return,
+                };
+                let weak = weak.clone();
+                std::thread::spawn(move || {
+                    let opened = Command::new("/usr/bin/xdg-open")
+                        .arg(url).status().is_ok_and(|status| status.success());
+                    if !opened {
+                        let _ = weak.upgrade_in_event_loop(|ui| {
+                            let data = ui.global::<AppData>();
+                            if data.get_active_modal() == "local-import" && data.get_windows_import() {
+                                data.set_modal_body("No desktop browser available. Open the Microsoft address on another PC, then stage the ISO and scan again.".into());
+                            }
+                        });
+                    }
+                });
+            });
+        }
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
+            logic.on_refresh_catalogue(move || {
+                let mut s = st.borrow_mut();
+                s.catalogue_due = Duration::ZERO;
+                if s.network == "Offline" && !s.explicit_offline && is_live_helper_session(&s) {
+                    spawn_session_task(&st, &weak, &mut s, SessionTask::Status);
+                } else if s.explicit_offline {
+                    s.toast = "Enable networking to refresh the catalogue.".into();
+                }
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
         {
             let st = Rc::clone(&self.state);
             let weak = self.ui.clone();
@@ -1059,6 +1122,7 @@ impl AppController {
                 if s.transfer_rx.is_some() || s.network_is_power {
                     return;
                 }
+                s.explicit_offline = net == "Offline";
                 if net == "Offline" {
                     // Cancel any active network scan/status/connect worker explicitly so late
                     // profile activation or link_status calls cannot happen, and do NOT spawn an
@@ -1831,6 +1895,7 @@ impl AppController {
                     );
                 } else {
                     drop(passphrase);
+                    s.explicit_offline = false;
                     s.network = "Wi-Fi".to_string();
                 }
                 if let Some(ui) = weak.upgrade() {
@@ -1991,6 +2056,9 @@ impl AppController {
                 let live = is_live_helper_session(&s);
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
+                    data.set_windows_import(false);
+                    data.set_local_digest("".into());
+                    data.set_windows_licensed(false);
                     data.set_usb_candidates(ModelRc::default());
                     data.set_usb_scanning(live);
                     let body = if live {
@@ -2009,7 +2077,7 @@ impl AppController {
                             "Looking for ISO files on your Velru USB…"
                         }
                     } else {
-                        "This sample image has no verified publisher. Boot restrictions still apply."
+                        "Preview only. Boot from a verified Velru USB to import local media."
                     };
                     data.set_active_modal("local-import".into());
                     data.set_modal_title(if live {
@@ -2028,22 +2096,35 @@ impl AppController {
             let weak = self.ui.clone();
             logic.on_confirm_local_import(move || {
                 let mut s = st.borrow_mut();
-                let modal_path = weak
-                    .upgrade()
-                    .map(|ui| {
-                        let data = ui.global::<AppData>();
-                        let val = data.get_modal_input().to_string();
-                        data.set_modal_input("".into());
-                        data.set_active_modal("none".into());
-                        val
-                    })
-                    .unwrap_or_default();
-                if is_live_helper_session(&s) {
-                    if modal_path.is_empty() || s.usb_scan.is_some() {
-                        return;
-                    }
+                let Some(ui) = weak.upgrade() else { return };
+                let data = ui.global::<AppData>();
+                let modal_path = data.get_modal_input().to_string();
+                let digest = data.get_local_digest().trim().to_ascii_lowercase();
+                let live = is_live_helper_session(&s);
+                if data.get_windows_import()
+                    && (!live || !data.get_windows_licensed() || digest.is_empty())
+                {
+                    data.set_modal_body(
+                        "Use a live USB, confirm media rights and enter the trusted SHA-256."
+                            .into(),
+                    );
+                    return;
+                }
+                if !digest.is_empty() && !is_valid_sha256_hex(&digest) {
+                    data.set_modal_body(
+                        "SHA-256 must contain exactly 64 hexadecimal characters.".into(),
+                    );
+                    return;
+                }
+                if live && (modal_path.is_empty() || s.usb_scan.is_some()) {
+                    return;
+                }
+                data.set_modal_input("".into());
+                data.set_active_modal("none".into());
+                if live {
+                    let local_hash = (!digest.is_empty()).then_some(digest);
                     s.import_ack = true;
-                    start_live_local_import(&st, &weak, &mut s, &modal_path);
+                    start_live_local_import(&st, &weak, &mut s, &modal_path, local_hash);
                 } else {
                     s.import_hash.clear();
                     s.import_ack = true;
@@ -2356,6 +2437,56 @@ fn job_from_release(
             is_demo,
         }
     }
+}
+
+// Never do network or USB work on Slint's event loop. Only replace catalogue
+// fields so a delayed refresh cannot rewind unrelated jobs or session state.
+fn poll_catalogue(s: &mut ControllerState) -> bool {
+    let now = s.clock.now();
+    let online = s.network != "Offline" && !s.explicit_offline;
+    if online && !s.catalogue_online {
+        s.catalogue_due = now;
+    }
+    s.catalogue_online = online;
+    if let Some(rx) = &s.catalogue_rx {
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Ok(Ok((freshness, items))) => {
+                s.snapshot.catalogue_freshness = freshness;
+                s.snapshot.catalogue = items;
+                if find_release_exact(&s.snapshot.catalogue, &s.selected_id).is_none() {
+                    s.selected_id = pick_default_selected(&s.snapshot.catalogue, &s.mode);
+                }
+                s.catalogue_failed = false;
+                s.catalogue_due = now + Duration::from_secs(6 * 3600);
+            }
+            _ => {
+                s.catalogue_failed = true;
+                s.catalogue_due = now + Duration::from_secs(300);
+            }
+        }
+        s.catalogue_rx = None;
+        return true;
+    }
+    if online
+        && now >= s.catalogue_due
+        && live(&s.snapshot)
+        && is_live_helper_session(s)
+        && s.transfer_rx.is_none()
+        && s.network_rx.is_none()
+        && !s.network_is_power
+        && s.usb_scan.is_none()
+        && s.queue_op_rx.is_none()
+    {
+        let (tx, rx) = mpsc::channel();
+        s.catalogue_rx = Some(rx);
+        let backend = s.backend.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend.sync_catalogue());
+        });
+        return true;
+    }
+    false
 }
 
 fn is_live_helper_session(s: &ControllerState) -> bool {
@@ -2772,6 +2903,7 @@ fn poll_live_network(s: &mut ControllerState) -> bool {
         SessionOutcome::ConnectWifi { ssid, result } => match result {
             Ok(net) => {
                 apply_network_summary(s, net);
+                s.explicit_offline = false;
                 s.toast = format!("Connected to Wi-Fi `{ssid}` (non-persistent).");
             }
             Err(err) => {
@@ -3002,14 +3134,9 @@ fn start_live_local_import(
     weak: &Weak<AppWindow>,
     s: &mut ControllerState,
     rel_path: &str,
+    expected_sha256: Option<String>,
 ) {
     let clean = rel_path.trim().to_string();
-    let hash_trimmed = s.import_hash.trim().to_ascii_lowercase();
-    let expected_sha256 = if !hash_trimmed.is_empty() && is_valid_sha256_hex(&hash_trimmed) {
-        Some(hash_trimmed)
-    } else {
-        None
-    };
     let mut job = custom_import_job(expected_sha256.is_some(), 0, false);
     job.id = "custom-local".to_string();
     job.version = "Local USB image".to_string();
@@ -4286,8 +4413,12 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
 
     // Catalogue freshness notice
     let (cat_notice, cat_tone, smart_expired_block) = match &s.snapshot.catalogue_freshness {
+        CatalogueFreshness::Live {catalogue_version,..} => (
+            format!("Verified USB cache · r{catalogue_version} · {} images. Advanced shows untested editions.",s.snapshot.catalogue.len()),
+            "info",false,
+        ),
         CatalogueFreshness::EmbeddedBaseline => (
-            "Embedded signed fixture catalogue · Host compatibility is evaluated live per hardware."
+            "Built-in catalogue · Advanced shows untested editions."
                 .to_string(),
             "info",
             false,
@@ -4315,6 +4446,14 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
             true,
         ),
     };
+    let cat_notice = if s.catalogue_rx.is_some() {
+        format!("Updating… {cat_notice}")
+    } else if s.catalogue_failed {
+        format!("Update failed. {cat_notice}")
+    } else {
+        cat_notice
+    };
+    data.set_catalogue_busy(s.catalogue_rx.is_some());
     data.set_catalogue_notice(cat_notice.into());
     data.set_catalogue_notice_tone(cat_tone.into());
 

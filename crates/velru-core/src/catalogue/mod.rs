@@ -1,6 +1,7 @@
 //! Typed catalogue models, strict schema validation, compatibility evaluation, and embedded fixture (`P3-01`).
 
 pub mod fixture;
+pub mod live;
 pub mod signed;
 
 use serde::{Deserialize, Serialize};

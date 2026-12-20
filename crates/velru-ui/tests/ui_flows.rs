@@ -622,6 +622,17 @@ impl RecordingLiveBackend {
 }
 
 impl VelruBackend for RecordingLiveBackend {
+    fn sync_catalogue(&self) -> Result<velru_ui::backend::CatalogueUpdate, VelruError> {
+        let mut state = self.inner.lock().unwrap();
+        state.calls.push("sync-catalogue".into());
+        Ok((
+            CatalogueFreshness::Live {
+                catalogue_version: 2,
+                expires_at_unix: 2_000_000_000,
+            },
+            state.snapshot.as_ref().unwrap().catalogue.clone(),
+        ))
+    }
     fn set_telemetry(&self, enabled: bool) -> Result<(), VelruError> {
         self.inner.lock().unwrap().telemetry = velru_core::telemetry::TelemetryUsbState {
             enabled,
@@ -863,6 +874,9 @@ impl VelruBackend for RecordingLiveBackend {
         let mut g = self.inner.lock().unwrap();
         g.calls
             .push(format!("import-local:{managed_rel_path}:ack={ack}"));
+        if let Some(hash) = expected_sha256 {
+            g.calls.push(format!("local-hash:{hash}"));
+        }
         let tier = if expected_sha256.is_some() {
             TrustTier::IntegrityChecked
         } else {
@@ -2742,4 +2756,63 @@ fn issue_38_watchdog_distinguishes_missing_updates_and_slow_writes() {
     sample.durable_bytes = 4096;
     tracker.on_snapshot(&sample, Duration::from_secs(32));
     assert!(tracker.watchdog_note(Duration::from_secs(32)).is_none());
+}
+
+#[test]
+fn catalogue_sync_and_windows_import_requirements() {
+    init_testing();
+    let stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 20_000_000_000);
+    let backend = Arc::new(RecordingLiveBackend::new(stub.snapshot));
+    let window = AppWindow::new().unwrap();
+    let ctrl = AppController::attach(&window, backend.clone()).unwrap();
+    let data = window.global::<AppData>();
+    let logic = window.global::<AppLogic>();
+    let tick = || {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(160));
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    for _ in 0..50 {
+        tick();
+        if data.get_catalogue_notice().contains("r2") {
+            break;
+        }
+    }
+    assert!(data.get_catalogue_notice().contains("r2"));
+    assert_eq!(
+        backend
+            .calls()
+            .iter()
+            .filter(|c| *c == "sync-catalogue")
+            .count(),
+        1
+    );
+    logic.invoke_open_local_import_modal();
+    data.set_windows_import(true);
+    for _ in 0..50 {
+        tick();
+        if !data.get_usb_scanning() {
+            break;
+        }
+    }
+    data.set_local_digest("D".repeat(64).into());
+    logic.invoke_confirm_local_import();
+    assert_eq!(data.get_active_modal().as_str(), "local-import");
+    data.set_windows_licensed(true);
+    for hash in ["", "xyz"] {
+        data.set_local_digest(hash.into());
+        logic.invoke_confirm_local_import();
+        assert_eq!(data.get_active_modal().as_str(), "local-import");
+    }
+    assert!(!backend
+        .calls()
+        .iter()
+        .any(|c| c.starts_with("import-local")));
+    data.set_local_digest("D".repeat(64).into());
+    logic.invoke_confirm_local_import();
+    wait_for_transfer(&ctrl);
+    assert!(backend
+        .calls()
+        .contains(&format!("local-hash:{}", "d".repeat(64))));
+    assert!(!data.get_handoff_eligible());
 }

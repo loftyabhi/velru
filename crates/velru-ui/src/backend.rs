@@ -47,8 +47,19 @@ pub enum Delivery {
     Rejected,
 }
 
+pub type CatalogueUpdate = (
+    CatalogueFreshness,
+    Vec<(ReleaseEntry, CompatibilityAssessment)>,
+);
+
 pub trait VelruBackend: Send + Sync {
     fn snapshot(&self) -> Result<SystemSnapshot, VelruError>;
+    fn sync_catalogue(&self) -> Result<CatalogueUpdate, VelruError> {
+        Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Catalogue refresh unavailable",
+        ))
+    }
     fn reconcile_usb(&self) -> Result<ReconcileOutcome, VelruError>;
     fn remove_image(&self, _image_id: &str) -> Result<(), VelruError> {
         Err(VelruError::new(
@@ -283,6 +294,31 @@ impl LiveBackend {
 }
 
 impl VelruBackend for LiveBackend {
+    fn sync_catalogue(&self) -> Result<CatalogueUpdate, VelruError> {
+        let client = self
+            .helper_client()
+            .ok_or_else(|| VelruError::new(ErrorCode::Io, "USB helper unavailable"))?;
+        let HelperPayload::CatalogueSynced(report) = client.call(HelperRequest::CatalogueSync)?
+        else {
+            return Err(VelruError::new(
+                ErrorCode::Io,
+                "Invalid catalogue sync reply",
+            ));
+        };
+        match client.call(HelperRequest::CatalogueList)? {
+            HelperPayload::CatalogueList(
+                f @ CatalogueFreshness::Live {
+                    catalogue_version, ..
+                },
+                items,
+            ) if catalogue_version >= report.catalogue_version => Ok((f, items)),
+            _ => Err(VelruError::new(
+                ErrorCode::Io,
+                "USB catalogue could not be verified",
+            )),
+        }
+    }
+
     fn snapshot(&self) -> Result<SystemSnapshot, VelruError> {
         let probe = LinuxDeviceProbe;
         let mounter = LinuxMountAdapter;

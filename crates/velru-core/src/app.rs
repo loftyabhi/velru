@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use url::Url;
 
+use crate::catalogue::live;
 use crate::catalogue::signed::validate_trust_root_structure;
 use crate::catalogue::{
     assess_compatibility, embedded_fixture_catalogue, inspect_cached_manifest_status,
@@ -398,6 +399,26 @@ fn read_cached_catalogue(
     trust: &CatalogueTrustContext<'_>,
     now_unix: u64,
 ) -> Result<Option<(CatalogueFreshness, Vec<ReleaseEntry>)>, VelruError> {
+    // A Worker cache takes precedence over the legacy OpenPGP files.
+    // Invalid/expired Worker data can never authorize a download.
+    if store.file_exists(session, mount, live::CACHE)? {
+        let cached = store
+            .read_bounded_file(session, mount, live::CACHE, live::MAX_RESPONSE)
+            .and_then(|bytes| live::verify(&bytes))
+            .and_then(|(_, m)| {
+                live::fresh(&m, now_unix)?;
+                Ok(m)
+            });
+        return Ok(cached.ok().map(|m| {
+            (
+                CatalogueFreshness::Live {
+                    catalogue_version: m.catalogue_version,
+                    expires_at_unix: m.expires_at_unix,
+                },
+                m.releases,
+            )
+        }));
+    }
     let root = verified_cached_root(store, session, mount, verifier, trust)?;
     Ok(
         verified_cached_manifest(store, session, mount, verifier, trust, &root, now_unix)?
@@ -503,33 +524,50 @@ pub fn sync_catalogue(
     verifier: &dyn SignatureVerifierPort,
     store: &dyn DurableUsbStore,
 ) -> Result<CatalogueRefreshReport, VelruError> {
-    use crate::catalogue::signed::{
-        embedded_trust, DEFAULT_CATALOGUE_SIG_URL, DEFAULT_CATALOGUE_URL,
+    let _ = verifier; // The Worker has a separate pinned Ed25519 key.
+    let policy = UrlPolicy::CuratedMirrors {
+        allowed_hosts: vec!["velru-telemetry.loftyabhi.site".into()],
     };
-    let (root, ring) = embedded_trust(verifier)?.ok_or_else(|| {
-        VelruError::new(
-            ErrorCode::SignatureInvalid,
-            "This build has no production signing root",
-        )
-    })?;
-    refresh_signed_catalogue(
-        probe,
-        mounter,
-        http,
-        verifier,
-        store,
-        &root,
-        ring,
-        ring,
-        DEFAULT_CATALOGUE_URL,
-        DEFAULT_CATALOGUE_SIG_URL,
-        Some((
-            "https://raw.githubusercontent.com/loftyabhi/velru/main/catalogue/trust-root.json",
-            "https://raw.githubusercontent.com/loftyabhi/velru/main/catalogue/trust-root.json.sig",
-        )),
-        None,
-        None,
-    )
+    let bytes = http.fetch_bounded_bytes(live::ENDPOINT, &policy, live::MAX_RESPONSE)?;
+    let (envelope, m) = live::verify(&bytes)?;
+    live::fresh(&m, now_unix_secs())?;
+    let inventory = probe.inventory()?;
+    // Never activate a catalogue that cannot be returned to the launcher.
+    let items = m
+        .releases
+        .iter()
+        .map(|r| (r, assess_compatibility(&inventory, r)))
+        .collect::<Vec<_>>();
+    if serde_json::to_vec(&items).map_or(true, |v| v.len() + 1024 > crate::ipc::MAX_IPC_FRAME_BYTES)
+    {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Catalogue exceeds launcher response limit",
+        ));
+    }
+    let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    let mut write = true;
+    if store.file_exists(&session, &mount, live::CACHE)? {
+        let previous =
+            store.read_bounded_file(&session, &mount, live::CACHE, live::MAX_RESPONSE)?;
+        // An expired but authentic revision still sets the rollback floor.
+        if let Ok((old, _)) = live::verify(&previous) {
+            write = live::changed(&old, &envelope)?;
+        }
+    }
+    if write {
+        let compact = serde_json::to_vec(&envelope)
+            .map_err(|_| VelruError::new(ErrorCode::Io, "Cannot encode live catalogue"))?;
+        store.write_atomic_fsync(&session, &mount, live::CACHE, &compact)?;
+    }
+    Ok(CatalogueRefreshReport {
+        catalogue_version: m.catalogue_version,
+        root_version: 1,
+        release_count: m.releases.len(),
+        signer_fingerprint: format!("Ed25519:{}", live::KEY),
+        expires_at_unix: m.expires_at_unix,
+        rotated_trust_root: false,
+    })
 }
 
 /// Fetch, cryptographically verify, enforce rollback/expiry/key-rotation, and atomically cache signed static catalogue metadata (`P7-01`, §6.3).
@@ -670,7 +708,10 @@ fn trusted_releases(
                         ),
                     ));
                 }
-                Some((CatalogueFreshness::Fresh { .. }, releases)) => releases,
+                Some((
+                    CatalogueFreshness::Fresh { .. } | CatalogueFreshness::Live { .. },
+                    releases,
+                )) => releases,
                 Some((CatalogueFreshness::EmbeddedBaseline, releases)) => releases,
                 None => embedded_fixture_catalogue(),
             }

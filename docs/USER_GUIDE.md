@@ -40,7 +40,7 @@ Windows provisioning awaits final physical/VM sign-off; fixed USB drives and non
 1. Install upstream **Ventoy `1.1.19`** onto a disposable USB with **GPT** and **Secure Boot support** enabled (`Ventoy2Disk.sh -I -g -s /dev/sdX` or Windows GUI).
 2. Copy the verified `velru-launcher.iso` into `/bootable/velru-launcher.iso` on the Ventoy data partition.
 3. Copy [`live/ventoy/ventoy.json`](../live/ventoy/ventoy.json) into `/ventoy/ventoy.json` on the Ventoy data partition.
-4. Start with the built-in catalogue. To refresh after booting, use **Catalogue** / `velru catalogue sync`.
+4. Boot the launcher and connect to a network for automatic catalogue updates. The embedded catalogue works offline.
 
 ---
 
@@ -59,7 +59,18 @@ Windows provisioning awaits final physical/VM sign-off; fixed USB drives and non
 ## Managing the USB in the live session
 
 - **Library → Remove image** asks for confirmation, then removes the selected managed ISO and its receipt. The launcher ISO stays in place.
-- **Catalogue** — Run `velru catalogue sync` from the terminal to fetch and verify the official signed metadata. Check `velru catalogue status`, then reopen the UI to reload it. Expired cached entries remain browsable offline but cannot start new curated downloads.
+- **Catalogue** — On a verified USB the launcher automatically checks [Velru’s signed catalogue](https://velru-telemetry.loftyabhi.site/v1/catalogue) when online. It retries after five minutes on failure and refreshes every six hours after success. Use **Refresh** or `velru catalogue sync` to request an update. Choose **Advanced** for all editions, including untested images. **Smart** filters by tested host compatibility.
+- **Offline** — Velru rechecks the Ed25519 signature and expiry of `catalogue/velru-live.json` on the USB. A failed update leaves the previous file intact. An expired or malformed live file falls back to built-in entries. The separate legacy OpenPGP cache is still recognized when no live file exists. Set the clock correctly. Disabling telemetry does not disable catalogue updates. Choose offline mode to skip automatic requests.
 - **Launcher upgrades** — Run `velru stage-launcher VERSION` with a newer signed release version (`major.minor.patch` without `v`) to stage a newer launcher alongside the original `/bootable/velru-launcher.iso` fallback.
 - **Secure Boot** — An image with a valid publisher signature can still be untested for Secure Boot. Velru blocks managed handoff under strict Secure Boot unless the image is recognized as supported.
 - **Language** — Setup, navigation, and common actions support English, German, French, and Hindi. Some diagnostics and secondary views remain in English.
+
+
+## Windows installation media
+
+Open **Catalogue → Windows ISO**. Windows media is supplied by you and stays off Velru's servers. Use a valid licence and only media you have permission to use.
+
+1. For [Windows 11](https://www.microsoft.com/en-us/software-download/windows11) or [Windows 10](https://www.microsoft.com/en-us/software-download/windows10ISO) choose **Get from Microsoft**. On a launcher without a desktop browser use the displayed address on a separate computer. Windows 7 is local-only. Use licensed original or recovery media. [Windows 7 and standard Windows 10 support have ended](https://www.microsoft.com/en-us/windows/end-of-support). Check [Windows 11 requirements](https://www.microsoft.com/en-us/windows/windows-11-specifications) including CPU, TPM and firmware before installation.
+2. Keep your original. Copy a spare ISO onto the Velru data partition in `imports/` before boot. Use an ASCII filename without spaces such as `Win11-English-x64.iso`. Reopen the dialog after adding files to rescan.
+3. Select the file, confirm permission and enter a trusted SHA-256 for the exact release, architecture and language. Get it from Microsoft or a trusted original media record. A digest calculated from an unknown download cannot establish authenticity. If you lack a trusted digest, stop.
+4. **Accept and import** checks the full file before moving the staged copy into the managed library. The receipt reports local integrity only. Velru cannot determine the edition, licence or hardware eligibility from a user-provided hash. Strict Secure Boot blocks unverified handoff. No activation, licensing or hardware checks are bypassed.

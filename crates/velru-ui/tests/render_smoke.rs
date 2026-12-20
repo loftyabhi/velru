@@ -43,7 +43,24 @@ impl VelruBackend for RenderStubBackend {
             kernel_release: "6.12.0-test".to_string(),
             cmdline: "quiet".to_string(),
         };
-        let catalogue = embedded_fixture_catalogue()
+        // Optional visual regression run against the real signed response.
+        let (freshness, releases) = if let Some(path) = std::env::var_os("VELRU_WORKER_RESPONSE") {
+            let (_, m) =
+                velru_core::catalogue::live::verify(&std::fs::read(path).unwrap()).unwrap();
+            (
+                CatalogueFreshness::Live {
+                    catalogue_version: m.catalogue_version,
+                    expires_at_unix: m.expires_at_unix,
+                },
+                m.releases,
+            )
+        } else {
+            (
+                CatalogueFreshness::EmbeddedBaseline,
+                embedded_fixture_catalogue(),
+            )
+        };
+        let catalogue = releases
             .into_iter()
             .map(|r| {
                 let c = assess_compatibility(&inventory, &r);
@@ -77,7 +94,7 @@ impl VelruBackend for RenderStubBackend {
                 block_summaries: Vec::new(),
                 mount_summaries: Vec::new(),
             },
-            catalogue_freshness: CatalogueFreshness::EmbeddedBaseline,
+            catalogue_freshness: freshness,
             catalogue,
             helper_connected: false,
             recovery: None,
@@ -251,6 +268,28 @@ fn software_renderer_light_dark_1024x768_and_1366x768() {
         }
     }
 
+    if let Some(ref d) = out_dir {
+        let data = app.global::<velru_ui::AppData>();
+        logic.invoke_open_local_import_modal();
+        data.set_windows_import(true);
+        data.set_live_helper(true);
+        data.set_modal_title("Import Windows from your own media".into());
+        data.set_modal_body("Select an ISO from this USB. Importing does not verify the publisher. Boot restrictions still apply.".into());
+        data.set_network_state("Ethernet".into());
+        data.set_modal_input("imports/Windows11.iso".into());
+        data.set_usb_candidates(slint::ModelRc::new(slint::VecModel::from(vec![
+            "imports/Windows11.iso".into(),
+        ])));
+        sw_window.set_size(PhysicalSize::new(1024, 768));
+        slint::platform::update_timers_and_animations();
+        let mut buf = vec![PremultipliedRgbaColor::default(); 1024 * 768];
+        sw_window.draw_if_needed(|renderer| {
+            renderer.render(&mut buf, 1024);
+        });
+        write_ppm(&d.join("windows.ppm"), 1024, 768, &buf);
+        logic.invoke_close_modal();
+        data.set_live_helper(false);
+    }
     // Verify cancel-job modal stays compact vertically (does not stretch to top/bottom margins).
     logic.invoke_navigate("library".into());
     logic.invoke_open_cancel_modal();

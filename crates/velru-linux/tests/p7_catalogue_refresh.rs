@@ -264,3 +264,32 @@ impl ModeUnixExt for fs::Permissions {
         fs::Permissions::from_mode(mode)
     }
 }
+
+#[test]
+#[ignore = "requires live network and a current published Worker catalogue"]
+fn live_worker_response_verifies_with_production_transport() {
+    use velru_core::catalogue::live;
+    let bytes = LinuxHttpAdapter::with_timeout(Duration::from_secs(20))
+        .fetch_bounded_bytes(
+            live::ENDPOINT,
+            &UrlPolicy::CuratedMirrors {
+                allowed_hosts: vec!["velru-telemetry.loftyabhi.site".into()],
+            },
+            live::MAX_RESPONSE,
+        )
+        .unwrap();
+    let (_, m) = live::verify(&bytes).unwrap();
+    live::fresh(
+        &m,
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    println!(
+        "Verified {} entries, revision {}",
+        m.releases.len(),
+        m.catalogue_version
+    );
+}
