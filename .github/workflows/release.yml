@@ -71,6 +71,7 @@ jobs:
       - name: P12 telemetry worker and static site tests
         run: |
           node --test telemetry/worker.test.mjs
+          node --test admin-worker/worker.test.mjs
           python3 -m unittest discover -s tools/p12
           python3 -m unittest discover -s tools/p14
           node --check site/status.js

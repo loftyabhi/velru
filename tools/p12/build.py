@@ -9,7 +9,7 @@ from html import escape
 from pathlib import Path
 
 GITHUB = "https://api.github.com/repos/loftyabhi/velru/releases?per_page=100&page="
-STATS = "https://velru-telemetry.pdfworker.workers.dev/v1/stats"
+STATS = "https://velru-telemetry.loftyabhi.site/v1/stats"
 RELEASES_URL = "https://github.com/loftyabhi/velru/releases"
 ASSET = re.compile(r"velru-flasher(?:_\d+\.\d+\.\d+_amd64\.deb|-\d+\.\d+\.\d+-(?:x86_64(?:\.AppImage|-AppDir\.tar\.gz)|windows-x86_64\.zip))")
 LAUNCHER = re.compile(r"velru-launcher-\d+\.\d+\.\d+-amd64\.iso")

@@ -183,3 +183,5 @@ dialog::backdrop { background: rgba(19, 46, 44, 0.55); }
 @media (max-width: 960px) {
   .cat-grid, .split-2 { grid-template-columns: 1fr; }
 }
+
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }

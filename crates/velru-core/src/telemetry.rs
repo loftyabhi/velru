@@ -13,9 +13,9 @@ pub const TELEMETRY_PREF_REL: &str = "state/telemetry.json";
 pub const TELEMETRY_QUEUE_REL: &str = "state/telemetry-queue.json";
 pub const TELEMETRY_V3_QUEUE_REL: &str = "state/telemetry-v3-queue.json";
 /// Public Cloudflare Worker v2 ingestion endpoint.
-pub const TELEMETRY_V2_URL: &str = "https://velru-telemetry.pdfworker.workers.dev/v2/events";
+pub const TELEMETRY_V2_URL: &str = "https://velru-telemetry.loftyabhi.site/v2/events";
 /// Public Cloudflare Worker v3 health-supervisor ingestion endpoint.
-pub const TELEMETRY_V3_URL: &str = "https://velru-telemetry.pdfworker.workers.dev/v3/events";
+pub const TELEMETRY_V3_URL: &str = "https://velru-telemetry.loftyabhi.site/v3/events";
 
 pub const MAX_TELEMETRY_EVENT_BYTES: usize = 4096;
 pub const MAX_TELEMETRY_V3_BYTES: usize = 2048;

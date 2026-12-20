@@ -3,6 +3,8 @@
 const state = {
   workerUrl: location.origin,
   connected: false,
+  signingConfigured: false,
+  generation: 0,
   telemetry: null,
   revisions: [],
   draftManifest: {
@@ -60,7 +62,7 @@ function authHeaders() {
 async function apiGet(path) {
   const res = await fetch(`${state.workerUrl}${path}`, {
     method: "GET",
-    redirect: "error",
+    redirect: "error", cache: "no-store",
   });
   if (!res.ok) throw new Error(`HTTP ${res.status} on ${path}`);
   return res.json();
@@ -69,7 +71,7 @@ async function apiGet(path) {
 async function apiPost(path, body) {
   const res = await fetch(`${state.workerUrl}${path}`, {
     method: "POST",
-    headers: authHeaders(), redirect: "error",
+    headers: authHeaders(), redirect: "error", cache: "no-store",
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
@@ -77,11 +79,19 @@ async function apiPost(path, body) {
   return data;
 }
 
+function averageMs(sum, count) {
+  return Number.isSafeInteger(sum) && sum >= 0 && Number.isSafeInteger(count) && count > 0
+    ? Math.round(sum / count) : null;
+}
+
 function renderTelemetry() {
   const data = state.telemetry;
   if (!data) return;
 
-  const totalsByKind = {};
+  const totalsByKind = {session: data.legacy?.session ?? 0, download: data.legacy?.download ?? 0};
+  $("legacy-note").textContent = data.legacy
+    ? `Retained totals include ${data.legacy.session} legacy v1 sessions and ${data.legacy.download} legacy v1 downloads.`
+    : "Showing v2 sessions and downloads only. Legacy totals unavailable.";
   for (const r of data.totals || []) {
     totalsByKind[r.kind] = (totalsByKind[r.kind] || 0) + Number(r.count || 0);
   }
@@ -92,7 +102,7 @@ function renderTelemetry() {
 
   const v3Rows = data.incidents_v3 || [];
   const v3Total = v3Rows.reduce((a, r) => a + Number(r.occurrence_count || 0), 0);
-  $("kpi-v3").textContent = String(v3Total);
+  $("kpi-v3").textContent = String(totalsByKind.health_v3 ?? v3Total);
   $("v3-coverage-note").textContent =
     data.health_coverage_note ||
     "Counts reflect opt-in events only; missing reports do not imply stability or device health.";
@@ -127,7 +137,7 @@ function renderTelemetry() {
   } else {
     benchBody.innerHTML = "";
     for (const b of benches) {
-      const avg = b.total > 0 ? Math.round(b.sum_total_ms / b.total) : 0;
+      const avg = averageMs(b.sum_total_ms, b.total);
       const tr = document.createElement("tr");
       tr.append(
         makeCell(b.month),
@@ -144,10 +154,10 @@ function renderTelemetry() {
   const diagBody = $("diag-tbody");
   const diags = data.diagnostics || [];
   if (!diags.length) {
-    clearAndAppendRow(diagBody, 6, "No diagnostic rollups.");
+    clearAndAppendRow(diagBody, 7, "No diagnostic rollups.");
   } else {
     diagBody.innerHTML = "";
-    for (const d of diags.slice(0, 100)) {
+    for (const d of diags) {
       const tr = document.createElement("tr");
       tr.append(
         makeCell(d.month),
@@ -155,7 +165,8 @@ function renderTelemetry() {
         makeCell(d.kind),
         makeCell(d.dim),
         makeCell(d.key),
-        makeCell(d.total)
+        makeCell(d.total),
+        makeCell(d.key === "duration" && d.dim.endsWith("_ms") ? averageMs(d.sum_ms, d.total) : null)
       );
       diagBody.appendChild(tr);
     }
@@ -211,7 +222,17 @@ $("import").addEventListener("click", () => {
   } catch (e) { setBanner(e.message,true); }
 });
 
+function updateActions() {
+  $("btn-save-draft").disabled = !state.connected;
+  $("btn-publish-rev").disabled = !state.connected || !state.signingConfigured ||
+    state.revisions[0]?.status !== "validated";
+  $("signing-status").textContent = !state.connected ? "Connect to manage revisions."
+    : !state.signingConfigured ? "Drafts only. Offline verification key missing, invalid or unconfirmed."
+    : "Publishing requires the latest validated draft and its offline Ed25519 signature.";
+}
+
 function renderCatalogue() {
+  updateActions();
   $("manifest").value = JSON.stringify(state.draftManifest,null,2);
   const catBody = $("cat-tbody");
   const releases = state.draftManifest.releases || [];
@@ -261,6 +282,7 @@ function renderCatalogue() {
       const actTd = document.createElement("td");
       if (rev.status === "validated" && rev === state.revisions[0]) {
         const pubBtn = document.createElement("button");
+        pubBtn.disabled = $("btn-publish-rev").disabled;
         pubBtn.type = "button";
         pubBtn.className = "btn small primary";
         pubBtn.textContent = "Publish";
@@ -335,7 +357,7 @@ function validateEntryForm() {
 }
 
 function openPublishDialog(rev) {
-  if (!state.connected) return;
+  if (!state.connected || !state.signingConfigured) return;
   $("sign-input").value = state.revisions.find(r => r.revision === rev).manifest_json;
   state.pendingPublishRev = rev;
   $("pub-summary").textContent = `Publishing revision r${rev} makes it live on /v1/catalogue.`;
@@ -354,15 +376,16 @@ async function rollbackToRevision(targetRev) {
       target_revision: targetRev,
       confirm: true,
     });
-    setBanner(`Prepared unsigned rollback draft r${res.revision} (from r${targetRev}).`);
-    await refreshFromWorker();
+    await refreshFromWorker(`Prepared unsigned rollback draft r${res.revision} (from r${targetRev}).`);
   } catch (err) {
     setBanner(`Rollback failed: ${err.message}`, true);
   }
 }
 
-async function refreshFromWorker() {
+async function refreshFromWorker(success = "") {
+  const generation = ++state.generation;
   state.connected = false;
+  updateActions();
   setBanner("");
   setConnBadge("Connecting…", "warn");
   try {
@@ -370,26 +393,32 @@ async function refreshFromWorker() {
       apiGet("/v2/admin/telemetry"),
       apiGet("/v1/admin/catalogue"),
     ]);
-    state.connected = true;
+    if (generation !== state.generation) return;
+    const draft = cat.revisions.length ? JSON.parse(cat.revisions[0].manifest_json)
+      : {schema_version: 1, catalogue_version: 1, releases: []};
+    state.signingConfigured = cat.signing_configured === true;
     state.telemetry = telemetry;
     state.revisions = cat.revisions || [];
-    if (state.revisions.length > 0) {
-      try {
-        state.draftManifest = JSON.parse(state.revisions[0].manifest_json);
-      } catch {}
-    }
+    state.draftManifest = draft;
+    state.connected = true;
+    setBanner(success);
     setConnBadge("Connected", "ok");
     renderTelemetry();
     renderCatalogue();
   } catch (err) {
+    if (generation !== state.generation) return;
+    state.connected = false;
+    updateActions();
     setConnBadge("Error", "crit");
     setBanner(`Connection failed: ${err.message}`, true);
   }
 }
 
 function loadDemoSnapshot() {
+  state.generation++;
   state.connected = false;
   state.telemetry = {
+    legacy: {session: 4, download: 1},
     totals: [
       { day: "2026-12-16", source: "launcher", kind: "session", count: 42 },
       { day: "2026-12-16", source: "launcher", kind: "download", count: 31 },
@@ -426,6 +455,7 @@ function loadDemoSnapshot() {
       { month: "2026-12", usb_speed: "usb3", host_os: "linux", bucket_ms: 120000, total: 24, sum_total_ms: 2208000 },
     ],
     diagnostics: [
+      { month: "2026-12", source: "launcher", kind: "session", dim: "boot_to_ui_ms", key: "duration", total: 2, sum_ms: 62600 },
       { month: "2026-12", source: "launcher", kind: "session", dim: "version", key: "0.2.1", total: 42 },
     ],
     errors: [
@@ -481,30 +511,33 @@ async function refreshGitHub() {
   const issEl = $("gh-issues");
   relEl.textContent = "Loading releases…";
   issEl.textContent = "Loading issues…";
-  try {
-    const [rels, issues] = await Promise.all([
-      fetch("https://api.github.com/repos/loftyabhi/velru/releases?per_page=5").then((r) => r.json()),
-      fetch("https://api.github.com/repos/loftyabhi/velru/issues?state=open&per_page=10").then((r) => r.json()),
-    ]);
-    relEl.innerHTML = "";
-    for (const r of Array.isArray(rels) ? rels : []) {
-      const div = document.createElement("div");
-      div.className = "list-item";
-      const dl = (r.assets || []).reduce((a, x) => a + (x.download_count || 0), 0);
-      div.textContent = `${r.tag_name} — ${r.name || ""} (${dl} asset downloads)`;
-      relEl.appendChild(div);
+  async function load(target, path, format) {
+    try {
+      const response = await fetch("https://api.github.com/repos/loftyabhi/velru/" + path,
+        { credentials: "omit", referrerPolicy: "no-referrer", redirect: "error" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const rows = await response.json();
+      if (!Array.isArray(rows)) throw new Error("Unexpected response");
+      const items = format(rows);
+      target.textContent = items.length ? "" : "No matching entries in this page.";
+      for (const text of items) {
+        const div = document.createElement("div");
+        div.className = "list-item";
+        div.textContent = text;
+        target.appendChild(div);
+      }
+    } catch (err) {
+      target.textContent = `GitHub unavailable: ${err.message}`;
     }
-    issEl.innerHTML = "";
-    for (const i of Array.isArray(issues) ? issues : []) {
-      const div = document.createElement("div");
-      div.className = "list-item";
-      div.textContent = `#${i.number} ${i.title}`;
-      issEl.appendChild(div);
-    }
-  } catch (err) {
-    relEl.textContent = `GitHub unavailable: ${err.message}`;
-    issEl.textContent = `GitHub unavailable: ${err.message}`;
   }
+  await Promise.all([
+    load(relEl, "releases?per_page=5", rows => rows.map(r => {
+      const dl = (r.assets || []).reduce((a, x) => a + (x.download_count || 0), 0);
+      return `${r.tag_name} — ${r.name || ""} (${dl} asset downloads)`;
+    })),
+    load(issEl, "issues?state=open&per_page=100", rows => rows
+      .filter(i => !("pull_request" in i)).slice(0, 10).map(i => `#${i.number} ${i.title}`)),
+  ]);
 }
 
 document.querySelectorAll('.tabs button[role="tab"]').forEach((tab) => {
@@ -516,7 +549,7 @@ document.querySelectorAll('.tabs button[role="tab"]').forEach((tab) => {
   });
 });
 
-$("btn-connect").addEventListener("click", refreshFromWorker);
+$("btn-connect").addEventListener("click", () => refreshFromWorker());
 $("btn-demo").addEventListener("click", loadDemoSnapshot);
 $("btn-refresh-gh").addEventListener("click", refreshGitHub);
 
@@ -554,8 +587,7 @@ $("btn-save-draft").addEventListener("click", async () => {
       summary: "Admin panel draft update",
       manifest: JSON.parse($("manifest").value),
     });
-    setBanner(`Saved validated draft revision r${res.revision}.`);
-    await refreshFromWorker();
+    await refreshFromWorker(`Saved validated draft revision r${res.revision}.`);
   } catch (err) {
     setBanner(`Draft save failed: ${err.message}`, true);
   }
@@ -573,7 +605,7 @@ $("btn-publish-rev").addEventListener("click", () => {
 $("pub-cancel").addEventListener("click", () => $("publish-dialog").close());
 $("publish-dialog").querySelector("form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!state.connected || !$("pub-confirm").checked || !state.pendingPublishRev) return;
+  if (!state.connected || !state.signingConfigured || !$("pub-confirm").checked || !state.pendingPublishRev) return;
   try {
     await apiPost("/v1/admin/catalogue/publish", {
       revision: state.pendingPublishRev,
@@ -581,8 +613,7 @@ $("publish-dialog").querySelector("form").addEventListener("submit", async (e) =
       signature_b64: $("pub-sig").value.trim() || undefined,
     });
     $("publish-dialog").close();
-    setBanner(`Published revision r${state.pendingPublishRev} to /v1/catalogue.`);
-    await refreshFromWorker();
+    await refreshFromWorker(`Published revision r${state.pendingPublishRev} to /v1/catalogue.`);
   } catch (err) {
     setBanner(`Publish failed: ${err.message}`, true);
   }

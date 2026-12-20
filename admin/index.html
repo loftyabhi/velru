@@ -45,11 +45,12 @@
 
     <dl id="kpi-grid" class="kpi-grid">
       <div><dt>Opt-in Sessions</dt><dd id="kpi-sessions">—</dd></div>
-      <div><dt>Verified Downloads</dt><dd id="kpi-downloads">—</dd></div>
+      <div><dt>Opt-in Downloads</dt><dd id="kpi-downloads">—</dd></div>
       <div><dt>USB Flashes</dt><dd id="kpi-flashes">—</dd></div>
       <div><dt>Boot Reports</dt><dd id="kpi-boots">—</dd></div>
       <div><dt>v3 Health Incidents</dt><dd id="kpi-v3">—</dd></div>
     </dl>
+    <p class="note" id="legacy-note"></p>
 
     <h2>Health Supervisor v3 Rollups (<code>velru-healthd</code>)</h2>
     <p id="v3-coverage-note" class="muted-text">Connect to the telemetry Worker or load a demo snapshot to inspect v3 incident rollups.</p>
@@ -84,8 +85,8 @@
       </div>
       <div class="actions">
         <button id="btn-new-entry" class="btn" type="button">+ Add OS Entry</button>
-        <button id="btn-save-draft" class="btn" type="button">Save Validated Draft</button>
-        <button id="btn-publish-rev" class="btn primary" type="button">Publish Revision…</button>
+        <button id="btn-save-draft" disabled class="btn" type="button">Save Validated Draft</button>
+        <button id="btn-publish-rev" disabled class="btn primary" type="button">Publish Revision…</button>
       </div>
     </div>
 
@@ -112,6 +113,7 @@
       </div>
 
       <div class="card">
+        <p class="note" id="signing-status" role="status">Connect to check offline signing setup.</p>
         <label>Complete manifest JSON
           <textarea id="manifest" rows="9" spellcheck="false"></textarea>
         </label>
@@ -174,10 +176,11 @@
       </div>
       <div class="card">
         <h2>Diagnostics Breakdown</h2>
+        <p class="note">Up to 500 rows, newest months first. Averages use the samples in each timing row. A dash means no timing data.</p>
         <div class="scroll" tabindex="0">
           <table>
-            <thead><tr><th>Month</th><th>Source</th><th>Kind</th><th>Dimension</th><th>Key</th><th>Count</th></tr></thead>
-            <tbody id="diag-tbody"><tr><td colspan="6" class="empty">No diagnostic data.</td></tr></tbody>
+            <thead><tr><th>Month</th><th>Source</th><th>Kind</th><th>Dimension</th><th>Key</th><th>Count</th><th>Avg (ms)</th></tr></thead>
+            <tbody id="diag-tbody"><tr><td colspan="7" class="empty">No diagnostic data.</td></tr></tbody>
           </table>
         </div>
       </div>
@@ -241,7 +244,7 @@
     <p id="pub-summary">Publishing makes this revision live on <code>/v1/catalogue</code>.</p>
     <label>Exact manifest for offline signing
         <textarea id="sign-input" readonly rows="5"></textarea></label>
-    <label>Ed25519 signature (base64, required) <input id="pub-sig" type="text" required maxlength="88" placeholder="Paste offline signature"></label>
+    <label>Ed25519 signature (base64, required) <input id="pub-sig" type="text" required maxlength="88" minlength="88" autocomplete="off" spellcheck="false" placeholder="Paste offline signature"></label>
     <label class="checkbox-row"><input id="pub-confirm" type="checkbox" required> I verified HTTPS mirrors, SHA-256 digests, and publisher evidence.</label>
     <div class="form-row">
       <button id="pub-submit" class="btn primary" type="submit">Publish Live</button>

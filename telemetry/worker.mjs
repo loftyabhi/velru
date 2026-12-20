@@ -1,5 +1,5 @@
 // @ts-check
-import {identity, signed, valid} from "./admin-security.mjs";
+import {catalogueKey, identity, signed, valid} from "./admin-security.mjs";
 // Standalone Cloudflare Worker for Velru v1 + P17 v2 telemetry, deduplication, and k >= 20 public stats. Zero dependencies.
 
 const MAX_V1_BYTES = 128;
@@ -505,10 +505,13 @@ async function adminTelemetry(request, env, db) {
      FROM flash_hist ORDER BY month DESC LIMIT ?`
   ).bind(100).all()).results;
   const totals = (await db.prepare(
-    `SELECT day, source, kind, count FROM totals_v2 ORDER BY day DESC LIMIT ?`
-  ).bind(100).all()).results;
+    `SELECT day, source, kind, count FROM totals_v2 ORDER BY day DESC, source, kind`
+  ).all()).results;
+  const legacy = await db.prepare(
+    "SELECT COALESCE(SUM(session),0) AS session, COALESCE(SUM(download),0) AS download FROM totals"
+  ).first();
   const diagnostics = (await db.prepare(
-    "SELECT month,source,kind,dim,key,total,sum_ms FROM private_monthly ORDER BY month DESC,total DESC LIMIT ?"
+    "SELECT month,source,kind,dim,key,total,sum_ms FROM private_monthly ORDER BY month DESC,(key='duration') DESC,total DESC,source,kind,dim,key LIMIT ?"
   ).bind(500).all()).results;
   const boot_compatibility = (await db.prepare(
     "SELECT release_id, mode, verified_count, updated_at FROM boot_compatibility ORDER BY verified_count DESC LIMIT ?"
@@ -523,6 +526,7 @@ async function adminTelemetry(request, env, db) {
       errors,
       benchmarks,
       totals,
+      legacy,
       diagnostics,
       boot_compatibility,
       incidents_v3,
@@ -560,7 +564,7 @@ async function adminCatalogueList(request, env, db) {
      FROM catalogue_revisions ORDER BY revision DESC LIMIT ?`
   ).bind(50).all()).results;
   return Response.json(
-    { revisions },
+    { revisions, signing_configured: await catalogueKey(env) !== null },
     { headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } }
   );
 }

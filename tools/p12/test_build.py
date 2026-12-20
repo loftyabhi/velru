@@ -142,7 +142,7 @@ class Snapshot(unittest.TestCase):
                 if url.endswith("/v2/stats"):
                     return v2_payload
                 return []
-            build(out, reader, "https://velru-telemetry.pdfworker.workers.dev/v1/stats")
+            build(out, reader, "https://velru-telemetry.loftyabhi.site/v1/stats")
             html = (out / "index.html").read_text()
             self.assertIn("USBs flashed", html)
             self.assertIn("Avg flash (USB 3)", html)

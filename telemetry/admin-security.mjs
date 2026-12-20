@@ -29,10 +29,19 @@ export async function identity(request, env) {
   } catch { return null; }
 }
 
+export async function catalogueKey(env) {
+  try {
+    const raw = bytes(env.CATALOGUE_PUBLIC_KEY_B64);
+    if (raw.length !== 32 || !raw.some(Boolean)) return null;
+    return await crypto.subtle.importKey("raw", raw, "Ed25519", false, ["verify"]);
+  } catch { return null; }
+}
+
 export async function signed(row, env) {
   try {
     if (!/^[A-Za-z0-9+/]{86}==$/.test(row.signature_b64)) return false;
-    const key = await crypto.subtle.importKey("raw", bytes(env.CATALOGUE_PUBLIC_KEY_B64), "Ed25519", false, ["verify"]);
+    const key = await catalogueKey(env);
+    if (!key) return false;
     return await crypto.subtle.verify("Ed25519", key, bytes(row.signature_b64),
       new TextEncoder().encode("Velru catalogue v1\n" + row.manifest_json));
   } catch { return false; }

@@ -395,7 +395,8 @@ test("maintainer panel loads, edits, reviews and signs the exact Worker draft", 
   const env = fixture();
   const read = path => readFileSync(new URL(path,import.meta.url),"utf8");
   const element = () => ({
-    addEventListener(event, fn) { this[event]=fn; }, appendChild(){}, append(){},
+    addEventListener(event, fn) { this[event]=fn; }, children: [], appendChild(child){this.children.push(child);}, append(...cells){this.children.push(...cells);},
+    set innerHTML(value){this.children=[];},
     querySelector(){ return this; }, showModal(){this.open=true;}, close(){this.open=false;}
   });
   const elements = Object.fromEntries(Array.from(read("../admin/index.html").matchAll(/\bid="([^"]+)"/g),m=>[m[1],element()]));
@@ -404,19 +405,47 @@ test("maintainer panel loads, edits, reviews and signs the exact Worker draft", 
     location:{origin:config.ADMIN_ORIGIN}, URL,
     document:{getElementById:ui,createElement:element,querySelectorAll:()=>[]},
     fetch:async (url,options)=>{
+      if (new URL(url).origin === "https://api.github.com") {
+        assert.equal(options.credentials, "omit");
+        return url.includes("/issues?") ? Response.json([
+          {number:3, title:"PR", pull_request:{}}, {number:2, title:"Issue"}
+        ]) : new Response(null, {status:403});
+      }
       assert.equal(new URL(url).origin,config.ADMIN_ORIGIN);
       assert.equal(options.headers?.authorization,undefined);
       return worker.fetch(new Request(url,{...options, headers:{...options.headers,...auth()}}), env);
     }
   });
+  await ui("btn-refresh-gh").click();
+  assert.match(ui("gh-releases").textContent,/403/);
+  assert.deepEqual(ui("gh-issues").children.map(el=>el.textContent),["#2 Issue"]);
+  env.sql.exec(`
+    INSERT INTO totals VALUES ('2026-12-13',4,1,1,1);
+    INSERT INTO totals_v2 VALUES ('2026-12-14','launcher','session',7,1,1);
+    INSERT INTO private_monthly VALUES ('2026-12','launcher','session','boot_to_ui_ms','duration',2,62600),
+      ('2026-12','launcher','session','version','0.2.1',7,0),
+      ('2026-12','flasher','flash','write_ms','duration',1,0);
+  `);
   ui("btn-demo").click();
   await ui("btn-connect").click();
+  assert.equal(ui("kpi-sessions").textContent,"11");
+  assert.equal(ui("kpi-downloads").textContent,"1");
+  assert.deepEqual(ui("diag-tbody").children.map(tr=>tr.children[6].textContent),["31300","0","—"]);
+  assert.equal(JSON.parse(ui("manifest").value).releases.length,0);
+  assert.equal(ui("btn-publish-rev").disabled,true);
   const m=JSON.parse(read("../catalogue/catalogue.json"));
   m.published_at_unix=Math.floor(Date.now()/1000);
   m.expires_at_unix=m.published_at_unix+3600;
   ui("manifest").value=JSON.stringify(m);
   ui("import").click();
   await ui("btn-save-draft").click();
+  env.CATALOGUE_PUBLIC_KEY_B64 = "invalid";
+  await ui("btn-connect").click();
+  assert.equal(ui("btn-publish-rev").disabled,true);
+  assert.equal(ui("btn-save-draft").disabled,false);
+  env.CATALOGUE_PUBLIC_KEY_B64 = config.CATALOGUE_PUBLIC_KEY_B64;
+  await ui("btn-connect").click();
+  assert.equal(ui("btn-publish-rev").disabled,false);
   ui("btn-publish-rev").click();
   assert.equal(ui("publish-dialog").open,true);
   const dir=mkdtempSync(tmpdir()+"/velru-test-");

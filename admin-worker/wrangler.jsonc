@@ -1,0 +1,29 @@
+{
+  "name": "velru-admin",
+  "main": "worker.mjs",
+  "compatibility_date": "2025-09-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": false
+  },
+  "assets": {
+    "directory": "../admin",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none",
+    "run_worker_first": true
+  },
+  "services": [
+    {
+      "binding": "TELEMETRY",
+      "service": "velru-telemetry"
+    }
+  ],
+  "routes": [
+    {
+      "pattern": "velru-admin.loftyabhi.site",
+      "custom_domain": true
+    }
+  ]
+}
