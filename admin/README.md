@@ -16,6 +16,7 @@ team's Access certificates endpoint). Rotate the pin when the signing key
 changes. A missing pin or a failed verification denies access. Use the Access
 session through Connect. No shared API password is entered or stored here.
 
+Follow the [offline signing guide](../tools/ci/catalogue-signing.md) to create an encrypted key.
 Configure `CATALOGUE_PUBLIC_KEY_B64` with the separate offline approver's raw
 32-byte Ed25519 public key, standard base64. Keep the private PEM offline.
 The Worker catalogue is a separate signed API. It does not change the launcher's
@@ -30,7 +31,7 @@ embedded OpenPGP roots or authorize a launcher catalogue update.
    `revision.json`. Independently check version, expiry, publisher checksums,
    image size, mirror URLs and evidence before approving it.
 3. On the offline signer run
-   `node tools/ci/sign_catalogue.mjs revision.json /secure/approver.pem`.
+   `bash tools/ci/catalogue-key.sh sign revision.json`.
    The signed bytes are UTF-8 of `Velru catalogue v1`, LF, then the compact
    JSON without a trailing newline. Paste only the base64 signature, confirm
    and publish. Consumers must verify the signed manifest_json, expiry and

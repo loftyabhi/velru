@@ -15,12 +15,7 @@ Private Cloudflare Worker that serves `../admin` static assets and forwards only
    npx wrangler d1 execute velru-telemetry --remote --file=telemetry/schema.sql
    ```
 2. **Generate an offline Ed25519 catalogue signing keypair** (keep the private PEM offline, never commit it):
-   ```sh
-   umask 077
-   openssl genpkey -algorithm ED25519 -out /secure/approver.pem
-   # Export raw 32-byte public key as standard base64 for CATALOGUE_PUBLIC_KEY_B64
-   node -e 'const c=require("crypto"),fs=require("fs");const pub=c.createPublicKey(fs.readFileSync("/secure/approver.pem"));console.log(pub.export({type:"spki",format:"der"}).subarray(12).toString("base64"));'
-   ```
+   Follow the [offline signing guide](../tools/ci/catalogue-signing.md). Configure only the public key.
 3. **Create a Cloudflare Access self-hosted application** in **Zero Trust → Access → Applications**:
    - Domain: `velru-admin.loftyabhi.site`
    - Policy: **Allow** → Email = `maintainer@example.org` (One-time PIN or Google IdP)
