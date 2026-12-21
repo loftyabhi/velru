@@ -80,7 +80,7 @@
   <section id="panel-catalogue" role="tabpanel" aria-labelledby="tab-catalogue" hidden>
     <div class="section-head">
       <div>
-        <div class="label"><i></i> Dynamic ISO Catalogue MVP (#35)</div>
+        <div class="label"><i></i> Signed ISO catalogue</div>
         <h1>Catalogue Manager</h1>
       </div>
       <div class="actions">
@@ -92,7 +92,7 @@
 
     <div class="cat-grid">
       <div class="card">
-        <h2>Release Entries</h2>
+        <h2>Release Entries</h2><p id="draft-count" class="note"></p>
         <div class="scroll" tabindex="0">
           <table>
             <thead>
@@ -121,7 +121,17 @@
         <h2 id="editor-title">Edit Release Entry</h2>
         <form id="entry-form" novalidate>
           <label>Release ID <input id="f-id" type="text" required pattern="[a-z0-9._-]{1,80}" placeholder="fedora-41-workstation-amd64"></label>
-          <label>Display Name <input id="f-name" type="text" required maxlength="120" placeholder="Fedora Workstation 41"></label>
+          <label>Display Name <input id="f-name" type="text" required maxlength="100" placeholder="Fedora Workstation 41"></label>
+          <fieldset id="new-fields">
+            <legend>Additional OS for Velru 0.2.4+</legend>
+            <p class="note">Use a stable distribution ID across editions. New images start untested in Advanced. The offline approver must verify the publisher’s checksum, size and source. For existing pinned publishers, use the complete manifest.</p>
+            <label>Distribution ID <input id="f-distro" placeholder="alpine" maxlength="40"></label>
+            <label>Version <input id="f-version" placeholder="3.25.1" maxlength="40"></label>
+            <label>Exact ISO size in bytes <input id="f-size" type="number" min="1" max="68719476736"></label>
+            <label>Official release page <input id="f-notes" type="url"></label>
+            <label>Publisher checksum URL <input id="f-sums" type="url"></label>
+            <label>Signature URL (optional) <input id="f-sig" type="url"></label>
+          </fieldset>
           <label>HTTPS Mirrors (one per line)
             <textarea id="f-mirrors" rows="3" placeholder="https://download.fedoraproject.org/pub/fedora/linux/releases/41/Workstation/x86_64/iso/Fedora-Workstation-Live-x86_64-41-1.4.iso"></textarea>
           </label>
@@ -241,7 +251,7 @@
 <dialog id="publish-dialog" aria-labelledby="pub-title">
   <form method="dialog" class="dialog-box">
     <h2 id="pub-title">Confirm Catalogue Publication</h2>
-    <p id="pub-summary">Publishing makes this revision live on <code>/v1/catalogue</code>.</p>
+    <p id="pub-summary">Publishing makes this revision live on <code>/v2/catalogue</code>.</p>
     <label>Exact manifest for offline signing
         <textarea id="sign-input" readonly rows="5"></textarea></label>
     <label>Ed25519 signature (base64, required) <input id="pub-sig" type="text" required maxlength="88" minlength="88" autocomplete="off" spellcheck="false" placeholder="Paste offline signature"></label>

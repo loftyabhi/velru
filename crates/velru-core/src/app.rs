@@ -1129,7 +1129,11 @@ fn download_release_with_observer(
         error_message: None,
         staging_rel_path: staging_rel,
         generated_image_name: None,
-        trust_tier: Some(TrustTier::PublisherVerified),
+        trust_tier: Some(if crate::catalogue::live::extended(&release.distribution) {
+            TrustTier::CatalogueVerified
+        } else {
+            TrustTier::PublisherVerified
+        }),
         verification_method: method,
         signer_fingerprint: signer_fp,
         trusted_catalogue_version: Some(release.trusted_catalogue_version),
@@ -1378,7 +1382,10 @@ pub fn resume_job_with_observer(
             "Cannot resume this job state",
         ));
     }
-    if job.trust_tier == Some(TrustTier::PublisherVerified) {
+    if matches!(
+        job.trust_tier,
+        Some(TrustTier::PublisherVerified | TrustTier::CatalogueVerified)
+    ) {
         return transfer_embedded_release_with_observer(
             probe,
             mounter,

@@ -11,6 +11,8 @@ use crate::error::{ErrorCode, VelruError};
 pub enum TrustTier {
     /// Verified publisher signature chain + matching digest. Eligible for Smart & Advanced.
     PublisherVerified,
+    /// Signed Velru metadata and matching size and digest. No local publisher proof.
+    CatalogueVerified,
     /// Matches user-supplied SHA-256 digest only (no independent publisher signature). Advanced only.
     IntegrityChecked,
     /// No checksum or signature supplied; requires explicit acknowledgement. Advanced only.

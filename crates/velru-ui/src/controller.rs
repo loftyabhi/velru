@@ -3877,6 +3877,7 @@ fn compat_badge(verdict: CompatibilitySupport) -> (&'static str, &'static str) {
 fn trust_tier_label(tier: TrustTier) -> &'static str {
     match tier {
         TrustTier::PublisherVerified => "Publisher verified",
+        TrustTier::CatalogueVerified => "Catalogue verified",
         TrustTier::IntegrityChecked => "Integrity checked",
         TrustTier::Unverified => "Unverified",
         TrustTier::Rejected => "Rejected",
@@ -3971,7 +3972,7 @@ fn receipt_to_library_item(
         distro_mark("custom")
     };
     let tone = match r.trust_tier {
-        TrustTier::PublisherVerified => "good",
+        TrustTier::PublisherVerified | TrustTier::CatalogueVerified => "good",
         TrustTier::IntegrityChecked | TrustTier::Unverified => "warn",
         TrustTier::Rejected => "bad",
     };
@@ -4026,7 +4027,12 @@ fn build_os_card(
         fit_tone: fit_tone.into(),
         compat_label: compat_label.into(),
         compat_tone: compat_tone.into(),
-        publisher_label: "Verified metadata".into(),
+        publisher_label: if velru_core::catalogue::live::extended(&release.distribution) {
+            "Signed SHA-256"
+        } else {
+            "Verified metadata"
+        }
+        .into(),
         source_label: release
             .image
             .mirrors
@@ -4608,7 +4614,7 @@ fn sync_window(ui: &AppWindow, s: &ControllerState) {
         .collect();
     for e in &s.demo_library {
         let trust_tone = match e.trust_tier {
-            TrustTier::PublisherVerified => "good",
+            TrustTier::PublisherVerified | TrustTier::CatalogueVerified => "good",
             TrustTier::IntegrityChecked | TrustTier::Unverified => "warn",
             TrustTier::Rejected => "bad",
         };

@@ -125,10 +125,15 @@ pub fn validate_release_entry(entry: &ReleaseEntry) -> Result<(), VelruError> {
             format!("Invalid release_id {:?}", entry.release_id),
         ));
     }
-    if !matches!(
-        entry.distribution.as_str(),
-        "linuxmint" | "ubuntu" | "fedora" | "debian"
-    ) {
+    if entry.distribution.len() > 40
+        || !entry
+            .distribution
+            .starts_with(|x: char| x.is_ascii_lowercase())
+        || !entry
+            .distribution
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
             format!("Unsupported distribution {:?}", entry.distribution),

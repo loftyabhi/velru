@@ -536,10 +536,15 @@ async function adminTelemetry(request, env, db) {
   );
 }
 
-async function publicCatalogue(db, env) {
+async function publicCatalogue(db, env, legacy) {
+  // A signature covers the entire revision. Never filter rows out of a signed document.
+  const compatible = legacy ? `status IN ('published','superseded') AND NOT EXISTS (
+    SELECT 1 FROM json_each(manifest_json,'$.releases') AS entry
+    WHERE json_extract(entry.value,'$.distribution') NOT IN ('debian','ubuntu','fedora','linuxmint')
+  )` : "status='published'";
   const row = await db.prepare(
     `SELECT revision, manifest_json, signature_b64, published_at
-     FROM catalogue_revisions WHERE status='published' ORDER BY revision DESC LIMIT 1`
+     FROM catalogue_revisions WHERE ${compatible} ORDER BY revision DESC LIMIT 1`
   ).first();
   if (!row) return new Response(null, { status: 404 });
   let manifest;
@@ -633,8 +638,8 @@ export default {
       if (url.pathname === "/v2/stats" && request.method === "GET") {
         return await statsV2(env.DB, new Date());
       }
-      if (env.CATALOGUE_PUBLIC_KEY_B64 && url.pathname === "/v1/catalogue" && request.method === "GET") {
-        return await publicCatalogue(env.DB, env);
+      if (env.CATALOGUE_PUBLIC_KEY_B64 && ["/v1/catalogue","/v2/catalogue"].includes(url.pathname) && request.method === "GET") {
+        return await publicCatalogue(env.DB, env,url.pathname === "/v1/catalogue");
       }
       if (url.pathname.includes("/admin/")) {
         const actor = await identity(request,env);

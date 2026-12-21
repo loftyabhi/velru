@@ -382,7 +382,25 @@ test("Access identity, strict publisher pins, mandatory signatures and monotonic
   assert.equal(current.manifest.catalogue_version,rollback.revision);
   assert.equal(current.manifest.releases[0].image.sha256,JSON.parse(first.manifest_json).releases[0].image.sha256);
   assert.equal(env.sql.prepare("SELECT COUNT(*) n FROM catalogue_revisions WHERE status='published'").get().n,1);
-  env.sql.exec("UPDATE catalogue_revisions SET signature_b64=NULL WHERE status='published'");
+  const extra = structuredClone(manifest.releases[0]);
+  extra.distribution="new-distro";
+  extra.release_id="new-distro-1";
+  extra.image.filename="new.iso";
+  extra.image.mirrors=["https://127.0.0.1/new.iso"];
+  extra.publisher_verification={method:"trusted-catalogue-digest",key_fingerprint:null,checksum_url:"https://distro.org/sums",signature_url:null};
+  manifest.releases.push(extra);
+  for(const host of ["127.0.0.1","localhost","internal.lan","192.168.0.1","vendor.org:8443"]){
+    extra.image.mirrors=["https://"+host+"/new.iso"];
+    assert.equal((await post("draft",{manifest})).status,400);
+  }
+  extra.image.mirrors=["https://distro.org/new.iso"];
+  const expanded=await draft();
+  assert.equal((await publish(expanded)).status,200);
+  assert.equal((await (await get()).json()).revision,rollback.revision);
+  const v2=()=>worker.fetch(new Request(base.replace("/v1/","/v2/")+"catalogue"),env);
+  assert.equal((await (await v2()).json()).revision,expanded.revision);
+  env.sql.exec("UPDATE catalogue_revisions SET signature_b64=NULL");
+  assert.equal((await v2()).status,503);
   assert.equal((await get()).status,503);
 });
 

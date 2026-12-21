@@ -236,6 +236,7 @@ function renderCatalogue() {
   $("manifest").value = JSON.stringify(state.draftManifest,null,2);
   const catBody = $("cat-tbody");
   const releases = state.draftManifest.releases || [];
+  $("draft-count").textContent = new Set(releases.map(r=>r.distribution)).size + " distributions · " + releases.length + " images in editor. Publication requires offline signing.";
   if (!releases.length) {
     clearAndAppendRow(catBody, 6, "No release entries in current draft.");
   } else {
@@ -313,6 +314,8 @@ function renderCatalogue() {
 }
 
 function loadEntryIntoForm(rel) {
+  $("new-fields").hidden = true;
+  $("f-id").readOnly = true;
   $("f-id").value = rel.release_id || "";
   $("f-name").value = rel.display_name || "";
   $("f-mirrors").value = (rel.image?.mirrors || []).join("\n");
@@ -330,7 +333,7 @@ function validateEntryForm() {
   const sha256 = $("f-sha256").value.trim().toLowerCase();
 
   if (!/^[a-z0-9._-]{1,80}$/.test(release_id)) return "Release ID must be 1-80 lowercase alphanumeric/._- chars.";
-  if (!display_name || display_name.length > 120) return "Display Name is required (max 120 chars).";
+  if (!display_name || display_name.length > 100) return "Display Name is required (max 100 chars).";
   if (!mirrors.length) return "At least one HTTPS mirror URL is required.";
   for (const m of mirrors) {
     let u;
@@ -343,7 +346,28 @@ function validateEntryForm() {
   if (!/^[0-9a-f]{64}$/.test(sha256)) return "SHA-256 must be 64 hex characters.";
 
   const existing = state.draftManifest.releases.find(r => r.release_id === release_id);
-  if (!existing) return "Add new releases in the complete manifest editor with publisher verification and compatibility metadata.";
+  if (!existing) {
+    const value = id => $("f-"+id).value.trim();
+    const distribution = value("distro"), version = value("version"), size_bytes = Number(value("size"));
+    if (!/^[a-z][a-z0-9-]{0,39}$/.test(distribution) || !/^[A-Za-z0-9._-]{1,40}$/.test(version))
+      return "Enter a lowercase distribution ID and a fixed version.";
+    if (["debian","ubuntu","fedora","linuxmint"].includes(distribution))
+      return "Use the complete manifest for publishers with built-in verification keys.";
+    if (!Number.isSafeInteger(size_bytes) || size_bytes<1 || size_bytes>64*2**30)
+      return "Enter the exact ISO size in bytes.";
+    if (![value("notes"),value("sums")].every(url=>url.startsWith("https://")))
+      return "Enter HTTPS release and checksum links.";
+    const filename = new URL(mirrors[0]).pathname.split("/").pop();
+    if (!filename.endsWith(".iso") || !mirrors.every(u=>u.endsWith("/"+filename))) return "Use matching direct .iso links.";
+    return {schema_version:1,release_id,display_name,distribution,version,architecture:"x86_64",
+      trusted_catalogue_version:state.draftManifest.catalogue_version,release_notes_url:value("notes"),
+      image:{filename,format:"iso",mirrors,sha256,size_bytes},
+      installation:{strategy:"ventoy-iso",mode:"guided"},
+      publisher_verification:{method:"trusted-catalogue-digest",key_fingerprint:null,checksum_url:value("sums"),signature_url:value("sig")||null},
+      publisher_requirements:{minimum_disk_bytes:null,minimum_ram_mib:null,firmware:[]},
+      tested_compatibility:{uefi:"untested",legacy_bios:"untested",secure_boot_strict:"untested",ventoy_version:null,evidence_ids:[]}};
+  }
+  if (!$("f-id").readOnly) return "That release ID already exists. Choose Edit to update it.";
   return {
     ...existing,
     release_id,
@@ -360,7 +384,7 @@ function openPublishDialog(rev) {
   if (!state.connected || !state.signingConfigured) return;
   $("sign-input").value = state.revisions.find(r => r.revision === rev).manifest_json;
   state.pendingPublishRev = rev;
-  $("pub-summary").textContent = `Publishing revision r${rev} makes it live on /v1/catalogue.`;
+  $("pub-summary").textContent = `Publishing revision r${rev} makes it live on /v2/catalogue.`;
   $("pub-confirm").checked = false;
   $("pub-sig").value = "";
   $("publish-dialog").showModal();
@@ -555,10 +579,14 @@ $("btn-refresh-gh").addEventListener("click", refreshGitHub);
 
 $("btn-new-entry").addEventListener("click", () => {
   $("entry-form").reset();
+  $("new-fields").hidden = false;
+  $("f-id").readOnly = false;
   $("form-error").hidden = true;
 });
 $("btn-reset-entry").addEventListener("click", () => {
   $("entry-form").reset();
+  $("new-fields").hidden = false;
+  $("f-id").readOnly = false;
   $("form-error").hidden = true;
 });
 
@@ -583,9 +611,15 @@ $("btn-save-draft").addEventListener("click", async () => {
     return;
   }
   try {
+    const manifest = JSON.parse($("manifest").value);
+    const now = Math.floor(Date.now()/1000);
+    if (!manifest.expires_at_unix || manifest.expires_at_unix <= now) {
+      manifest.published_at_unix=now;
+      manifest.expires_at_unix=now+30*86400;
+    }
     const res = await apiPost("/v1/admin/catalogue/draft", {
       summary: "Admin panel draft update",
-      manifest: JSON.parse($("manifest").value),
+      manifest,
     });
     await refreshFromWorker(`Saved validated draft revision r${res.revision}.`);
   } catch (err) {
@@ -613,7 +647,7 @@ $("publish-dialog").querySelector("form").addEventListener("submit", async (e) =
       signature_b64: $("pub-sig").value.trim() || undefined,
     });
     $("publish-dialog").close();
-    await refreshFromWorker(`Published revision r${state.pendingPublishRev} to /v1/catalogue.`);
+    await refreshFromWorker(`Published revision r${state.pendingPublishRev} to /v2/catalogue.`);
   } catch (err) {
     setBanner(`Publish failed: ${err.message}`, true);
   }

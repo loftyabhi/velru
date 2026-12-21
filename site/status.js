@@ -33,3 +33,17 @@ if (box) {
     if (option.dataset.key === preferred) select(option);
   }
 }
+
+const filter = document.getElementById("os-filter");
+if (filter) {
+  const rows = [...document.querySelectorAll("#os-list tr")];
+  filter.addEventListener("input", () => {
+    const query = filter.value.trim().toLowerCase();
+    let visible = 0;
+    for (const row of rows) {
+      row.hidden = !row.cells[0].textContent.toLowerCase().includes(query);
+      if (!row.hidden) visible++;
+    }
+    document.getElementById("os-results").textContent = visible + " of " + rows.length + " images";
+  });
+}

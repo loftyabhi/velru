@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use url::Url;
 
-pub const ENDPOINT: &str = "https://velru-telemetry.loftyabhi.site/v1/catalogue";
+pub const ENDPOINT: &str = "https://velru-telemetry.loftyabhi.site/v2/catalogue";
 pub const KEY: &str = "T7rpcujoO6x7E96MfTRJFpV9Q8d3Pcl11AXfVa8RrKw=";
 pub const CACHE: &str = "catalogue/velru-live.json";
 pub const MAX_RESPONSE: usize = 1536 * 1024;
@@ -27,6 +27,43 @@ fn invalid() -> VelruError {
         ErrorCode::SignatureInvalid,
         "Invalid Velru catalogue signature or publisher policy",
     )
+}
+
+pub fn extended(distribution: &str) -> bool {
+    !matches!(distribution, "debian" | "fedora" | "ubuntu" | "linuxmint")
+}
+
+fn public(s: &str) -> bool {
+    let Ok(u) = crate::policy::url_policy::validate_url(
+        s,
+        &crate::policy::url_policy::UrlPolicy::StrictPublicHttps,
+    ) else {
+        return false;
+    };
+    let Some(host) = u.domain() else { return false };
+    s.len() <= 1024
+        && u.as_str() == s
+        && host.contains('.')
+        && !host.ends_with('.')
+        && ![
+            "localhost",
+            "local",
+            "internal",
+            "lan",
+            "home",
+            "arpa",
+            "invalid",
+            "example",
+            "test",
+            "onion",
+        ]
+        .contains(&host.rsplit('.').next().unwrap_or(""))
+        && u.port().is_none()
+        && u.fragment().is_none()
+        && u.query().is_none()
+        && u.path()
+            .bytes()
+            .all(|x| x.is_ascii_alphanumeric() || b"._+/-".contains(&x))
 }
 
 pub fn verify(bytes: &[u8]) -> Result<(Envelope, SignedCatalogueManifest), VelruError> {
@@ -56,6 +93,38 @@ fn verify_with(
     let pins = embedded_fixture_catalogue();
     let mut files = HashSet::new();
     for r in &m.releases {
+        if extended(&r.distribution) {
+            let i = &r.image;
+            let v = &r.publisher_verification;
+            if r.trusted_catalogue_version != e.revision
+                || !files.insert(i.filename.to_ascii_lowercase())
+                || i.size_bytes.unwrap_or_default() > 64 * 1024 * 1024 * 1024
+                || i.mirrors.len() > 8
+                || i.sha256
+                    .as_ref()
+                    .is_none_or(|x| x.bytes().all(|b| b == b'0'))
+                || i.filename.len() > 154
+                || !i.filename.starts_with(|x: char| x.is_ascii_alphanumeric())
+                || !i
+                    .filename
+                    .bytes()
+                    .all(|x| x.is_ascii_alphanumeric() || b"._+-".contains(&x))
+                || i.mirrors
+                    .iter()
+                    .any(|s| !public(s) || !s.ends_with(&format!("/{}", i.filename)))
+                || v.method != "trusted-catalogue-digest"
+                || v.key_fingerprint.is_some()
+                || !v.checksum_url.as_deref().is_some_and(public)
+                || v.signature_url.as_deref().is_some_and(|x| !public(x))
+                || !r.release_notes_url.as_deref().is_some_and(public)
+                || r.installation.strategy != "ventoy-iso"
+                || r.installation.mode != "guided"
+                || r.display_name.chars().any(char::is_control)
+            {
+                return Err(invalid());
+            }
+            continue;
+        }
         let pin = pins
             .iter()
             .find(|p| p.distribution == r.distribution)
@@ -172,6 +241,16 @@ mod tests {
         replay.revision = 3;
         assert!(!valid(&replay));
         assert!(changed(&replay, &original).is_err());
+        let mut expanded = m.clone();
+        let r = &mut expanded.releases[0];
+        r.distribution = "new-linux".into();
+        r.publisher_verification.method = "trusted-catalogue-digest".into();
+        r.publisher_verification.key_fingerprint = None;
+        r.image.mirrors = vec![format!("https://downloads.vendor.org/{}", r.image.filename)];
+        assert!(valid(&sign(&expanded)));
+        expanded.releases[0].image.mirrors[0] =
+            format!("https://127.0.0.1/{}", expanded.releases[0].image.filename);
+        assert!(!valid(&sign(&expanded)));
         m.releases[0].image.mirrors[0] = "https://example.com/other.iso".into();
         assert!(!valid(&sign(&m)));
     }

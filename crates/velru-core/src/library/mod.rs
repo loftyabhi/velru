@@ -96,7 +96,7 @@ pub fn publish_verified_image(
         )
     })?;
     match trust {
-        TrustTier::PublisherVerified => {}
+        TrustTier::PublisherVerified | TrustTier::CatalogueVerified => {}
         TrustTier::IntegrityChecked | TrustTier::Unverified => {
             if !job.explicit_acknowledgement {
                 return Err(VelruError::new(

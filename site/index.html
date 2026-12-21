@@ -85,13 +85,18 @@
     <!-- download -->
   </section>
   <section id="support">
-    <h2>Boot compatibility</h2>
+    <h2>OS catalogue</h2>
+    <p class="catalogue-count"><!-- catalogue-count --></p>
+    <p>Signed catalogue r<!-- catalogue-revision --> · Open Catalogue in Velru and choose Advanced to see every image. Smart shows tested matches for this PC. Windows media is imported separately.</p>
+    <label for="os-filter">Find an OS or edition</label>
+    <input id="os-filter" type="search" placeholder="Search images" autocomplete="off">
+    <span id="os-results" role="status"></span>
     <p>These results combine maintainer virtual-machine verification with permanent launcher-confirmed boot compatibility (&ge; 5 reports per firmware mode). A dash means the boot mode hasn’t been verified yet. Secure Boot may require enrolling the Ventoy key on first use.</p>
     <div class="scroll" tabindex="0" role="region" aria-label="Boot test results"><table>
       <thead><tr><th scope="col">OS image</th><th scope="col">UEFI</th><th scope="col">Legacy BIOS</th><th scope="col">Strict Secure Boot</th></tr></thead>
-      <tbody><!-- matrix --></tbody>
+      <tbody id="os-list"><!-- matrix --></tbody>
     </table></div>
-    <p class="limits">You can create the drive on Windows or Linux. From v0.2.3, the launcher updates its signed Linux catalogue online and keeps a verified copy for offline use. Under Catalogue → Windows ISO, use Microsoft’s download pages for Windows 10 or 11, or supply your own licensed Windows 7 media. Import requires a trusted SHA-256 checksum. Velru does not distribute Windows images.</p>
+    <p class="limits">You can create the drive on Windows or Linux. From v0.2.4, the launcher accepts new distributions through the signed catalogue. It refreshes online and keeps a verified copy for offline use. Under Catalogue → Windows ISO, use Microsoft’s download pages for Windows 10 or 11, or supply your own licensed Windows 7 media. Import requires a trusted SHA-256 checksum. Velru does not distribute Windows images.</p>
     <a href="https://github.com/loftyabhi/velru/tree/main/docs/experiments">Boot test reports ↗</a>
   </section>
   <section id="stats">

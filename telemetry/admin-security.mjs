@@ -95,13 +95,16 @@ function fields(obj, names) {
 function safe(url, hosts, file) {
   if (typeof url !== "string" || url.length > 1024 || !/^https:\/\/[a-z0-9.-]+\/[A-Za-z0-9._+/-]+$/.test(url)) return false;
   const u = new URL(url);
-  return url === u.href && hosts.includes(u.hostname) && (!file || u.pathname.endsWith("/"+file));
+  const allowed = hosts ? hosts.includes(u.hostname) :
+    /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/.test(u.hostname) &&
+    !/\.(?:localhost|local|internal|lan|home|arpa|invalid|example|test|onion)$/.test(u.hostname);
+  return url === u.href && allowed && (!file || !/\/latest(?:\/|$)/i.test(u.pathname)) && (!file || u.pathname.endsWith("/"+file));
 }
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const text = (x,re) => typeof x === "string" && re.test(x) && !/[\r\n]/.test(x);
 export function valid(m, now = Math.floor(Date.now()/1000)) {
   try {
-    if (!fields(m,"schema_version catalogue_version published_at_unix expires_at_unix releases") ||
+    if (new TextEncoder().encode(JSON.stringify(m)).length > 96*1024 || !fields(m,"schema_version catalogue_version published_at_unix expires_at_unix releases") ||
         m.schema_version !== 1 || !positive(m.catalogue_version) || !positive(m.published_at_unix) ||
         !positive(m.expires_at_unix) || m.published_at_unix > now || m.expires_at_unix <= now ||
         m.expires_at_unix - m.published_at_unix > 400*86400 ||
@@ -109,29 +112,33 @@ export function valid(m, now = Math.floor(Date.now()/1000)) {
     const ids = new Set(), files = new Set();
     for (const r of m.releases) {
       if (!fields(r,"architecture display_name distribution image installation publisher_requirements publisher_verification release_id release_notes_url schema_version tested_compatibility trusted_catalogue_version version")
-          || !text(r.distribution,/^[a-z]+$/) || !Object.hasOwn(publishers,r.distribution)) return false;
-      const p = publishers[r.distribution], i = r.image, v = r.publisher_verification;
+          || !text(r.distribution,/^[a-z][a-z0-9-]{0,39}$/)) return false;
+      const pinned = Object.hasOwn(publishers,r.distribution);
+      const p = pinned ? publishers[r.distribution] : {method:"trusted-catalogue-digest",fingerprint:null};
+      const i = r.image, v = r.publisher_verification;
+      const checks = pinned ? [p.checksum] : null;
       const q = r.publisher_requirements, t = r.tested_compatibility;
       if (r.architecture !== "x86_64" || r.schema_version !== 1 || r.trusted_catalogue_version !== m.catalogue_version ||
-          !text(r.version,/^[a-zA-Z0-9._-]{1,48}$/) || !text(r.display_name,/^[a-zA-Z0-9][a-zA-Z0-9 ._()+-]{0,119}$/) ||
+          !text(r.version,/^[a-zA-Z0-9._-]{1,40}$/) || r.version.toLowerCase()==="latest" || !text(r.display_name,/^[a-zA-Z0-9][a-zA-Z0-9 ._()+-]{0,99}$/) ||
           !text(r.release_id,/^[a-z0-9][a-z0-9._-]{0,79}$/) || ids.has(r.release_id) ||
-          !safe(r.release_notes_url,[p.notes]) || !fields(i,"filename format mirrors sha256 size_bytes") ||
+          !safe(r.release_notes_url,pinned ? [p.notes] : null) || !fields(i,"filename format mirrors sha256 size_bytes") ||
           !text(i.filename,/^[A-Za-z0-9][A-Za-z0-9._+-]{1,150}\.iso$/) || files.has(i.filename.toLowerCase()) ||
           i.format !== "iso" || !positive(i.size_bytes) || i.size_bytes > 64*2**30 ||
           !text(i.sha256,/^[a-f0-9]{64}$/) || /^0+$/.test(i.sha256) ||
           !Array.isArray(i.mirrors) || !i.mirrors.length || i.mirrors.length > 8 ||
           new Set(i.mirrors).size !== i.mirrors.length || !i.mirrors.every(u => safe(u,p.mirrors,i.filename)) ||
           !fields(v,"checksum_url signature_url key_fingerprint method") ||
-          v.method !== p.method || v.key_fingerprint !== p.fingerprint || !safe(v.checksum_url,[p.checksum]) ||
-          (p.method === "openpgp-clearsigned-checksum" ? v.signature_url !== null : !safe(v.signature_url,[p.checksum])) ||
+          v.method !== p.method || v.key_fingerprint !== p.fingerprint || !safe(v.checksum_url,checks) ||
+          (pinned && p.method === "openpgp-clearsigned-checksum" ? v.signature_url !== null :
+            (pinned || v.signature_url !== null) && !safe(v.signature_url,checks)) ||
           !fields(r.installation,"mode strategy") || r.installation.mode !== "guided" || r.installation.strategy !== "ventoy-iso" ||
-          !fields(q,"firmware minimum_disk_bytes minimum_ram_mib") || !positive(q.minimum_disk_bytes) || !positive(q.minimum_ram_mib) ||
-          !Array.isArray(q.firmware) || !q.firmware.length || q.firmware.length > 2 || !q.firmware.every(f => ["uefi","legacy-bios"].includes(f)) ||
+          !fields(q,"firmware minimum_disk_bytes minimum_ram_mib") || ![q.minimum_disk_bytes,q.minimum_ram_mib].every(n=>positive(n)||(!pinned && n===null)) ||
+          !Array.isArray(q.firmware) || (pinned && !q.firmware.length) || q.firmware.length > 2 || !q.firmware.every(f => ["uefi","legacy-bios"].includes(f)) ||
           !fields(t,"evidence_ids legacy_bios secure_boot_strict uefi ventoy_version") ||
           !Array.isArray(t.evidence_ids) || t.evidence_ids.length > 50 || !t.evidence_ids.every(e => text(e,/^EXP-\d{8}-\d{2}$/)) ||
           !(t.ventoy_version === null || text(t.ventoy_version,/^\d+\.\d+\.\d+$/)) ||
           ![t.legacy_bios,t.secure_boot_strict,t.uefi].every(x => x === "untested" ||
-            (["supported","unsupported"].includes(x) && t.evidence_ids.length && t.ventoy_version))) return false;
+            (["supported","incompatible","not_recommended"].includes(x) && t.evidence_ids.length && t.ventoy_version))) return false;
       ids.add(r.release_id);
       files.add(i.filename.toLowerCase());
     }

@@ -107,3 +107,7 @@ dialog::backdrop{background:#061818d9}
 #screenshots .filters button{font-size:13px;padding:10px 9px}
 .toolbar{font-size:14px;gap:5px;padding:9px}
 }
+#support .scroll{max-height:32rem}
+#support thead{position:sticky;top:0}
+.catalogue-count{font-weight:700;color:var(--green)}
+#os-filter{display:block;width:min(100%,32rem);margin:8px 0;padding:12px;font:inherit;color:inherit;border:1px solid var(--muted);border-radius:8px}

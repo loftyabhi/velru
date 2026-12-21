@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import urllib.request
 from html import escape
 from pathlib import Path
@@ -244,7 +245,13 @@ def build(out, read=fetch, endpoint=STATS):
             raise ValueError("Missing published release or statistics, preserving previous site")
         validate_release(release_items[0], os.getenv("EXPECTED_RELEASE"))
     releases = count_downloads(release_items)
-    catalogue = json.loads(Path("catalogue/catalogue.json").read_text())
+    if os.getenv("REQUIRE_RELEASE") == "1":
+        row = read("https://velru-telemetry.loftyabhi.site/v2/catalogue", 1536 * 1024)
+        catalogue = json.loads(subprocess.check_output(
+            ["node", "tools/p12/verify-catalogue.mjs"], input=json.dumps(row).encode(), timeout=15))
+    else:
+        catalogue = json.loads(Path("catalogue/catalogue.json").read_text())
+    families = {r["distribution"] for r in catalogue["releases"]}
     dynamic_compat = (monthly or {}).get("boot_compatibility") or {}
     rows, supported = [], set()
     validated = 0
@@ -265,12 +272,14 @@ def build(out, read=fetch, endpoint=STATS):
         name = escape(entry["display_name"])
         rows.append(f'<tr><th scope="row">{name}</th>{"".join(cells)}</tr>')
     snapshot = dict(schema_version=1, as_of=stamp, release_downloads=releases,
-                    supported_os_count=len(supported), supported_release_count=validated,
+                    catalogue_revision=catalogue["catalogue_version"], available_os_count=len(families),
+                    available_image_count=len(rows), supported_os_count=len(supported), supported_release_count=validated,
                     previous_month=monthly, coverage="anonymous k>=20 aggregates only")
     usb_avg = (monthly or {}).get("flash_avg_ms_by_usb") or {}
     metrics = [
+        ("Distributions", len(families)),
         ("Images in catalogue", len(rows)),
-        ("Verified OS images", validated),
+        ("Boot-verified images", validated),
         ("Release downloads", releases if releases is not None else "—"),
         ("Sessions", monthly.get("sessions") if monthly and monthly.get("sessions") is not None else "Private (<20)"),
         ("OS downloads", monthly.get("downloads") if monthly and monthly.get("downloads") is not None else "Private (<20)"),
@@ -279,6 +288,10 @@ def build(out, read=fetch, endpoint=STATS):
         ("Avg flash (USB 2)", f'{usb_avg["usb2"] // 1000}s' if isinstance(usb_avg.get("usb2"), int) and usb_avg["usb2"] > 0 else "Private (<20)"),
     ]
     html = Path("site/index.html").read_text().replace("<!-- matrix -->", "".join(rows))
+    summary = (f'{len(families)} distributions · {len(rows)} downloadable images · '
+               f'{len(supported)} distributions with verified boots ({validated} images)')
+    html = html.replace("<!-- catalogue-count -->", summary)
+    html = html.replace("<!-- catalogue-revision -->", str(catalogue["catalogue_version"]))
     html = html.replace("<!-- download -->", render_download(release_items))
     cards = "".join(f"<div><dt>{escape(label)}</dt><dd>{escape(str(value))}</dd></div>" for label, value in metrics)
     html = html.replace("<!-- metrics -->", f"<dl>{cards}</dl>")
