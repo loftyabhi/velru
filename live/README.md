@@ -1,22 +1,22 @@
 # Debian Live Launcher (`live/`)
 
-This directory holds the Debian 13 (`trixie`) `live-build` configurations used to construct `velru-launcher.iso`:
+This directory contains the Debian 13 (`trixie`) `live-build` recipes used to build `velru-launcher.iso`:
 
-- **`build-p1.sh`**: Minimal console/recovery baseline ISO used for early QEMU boot, Secure Boot, `toram`, and storage-safety harness tests ([P1 tracker](../docs/testing/P1.md)).
-- **`build-launcher.sh`**: Graphical desktop launcher ISO bundling `velru`, `velrud.service`, `velru-healthd.service` and `velru-ui` inside a locked-down X11/Openbox live session (used for graphical VM checks and published in signed GitHub Releases via [`.github/workflows/release.yml`](../.github/workflows/release.yml)).
+- **`build-launcher.sh`**: Builds the graphical desktop launcher ISO bundling `velru`, `velrud.service`, `velru-healthd.service`, `velru-ui`, and Firefox ESR (for opening official Microsoft Windows download pages inside the launcher session). Production releases enforce a `< 1 GiB` ISO size gate before signing.
+- **`build-p1.sh`**: Builds the minimal console/recovery baseline ISO used in automated QEMU boot, Secure Boot, `toram`, and storage-safety verification jobs.
 
-## Local build instructions
+## Local build
 
-Run from a clean repository checkout on a Debian 13 (`trixie`) amd64 build host/container with `live-build` and `ca-certificates` installed, providing pre-built release binaries for `velru`, `velrud`, `velru-healthd` and `velru-ui`:
+Run on a Debian 13 (`trixie`) `amd64` build host or container with `live-build` and `ca-certificates` installed, passing a directory containing pre-built release binaries (`velru`, `velrud`, `velru-healthd`, and `velru-ui`):
 
 ```bash
 bash live/build-launcher.sh --bin-dir /path/to/release-bins
 ```
 
-To build only the P1 console baseline image:
+To build only the minimal console baseline image:
 
 ```bash
 sudo bash live/build-p1.sh
 ```
 
-Both scripts create an isolated `velru-*-build.*` output directory containing `velru-launcher.iso`, SHA-256 digests, tool versions, and the live package manifest ([`config/package-lists/velru.list.chroot`](config/package-lists/velru.list.chroot)). Production releases enforce a `< 1 GiB` ISO size gate before signing.
+Both scripts write an isolated `velru-*-build.*` directory containing `velru-launcher.iso`, `SHA256SUMS`, tool versions, and the installed package manifest. Package lists live under [`config/package-lists/`](config/package-lists/), and boot/splash branding assets live under [`branding/`](branding/).

@@ -25,7 +25,9 @@ class Snapshot(unittest.TestCase):
             out = Path(directory)
             build(out, lambda *_: [])
             html = (out / "index.html").read_text()
-            self.assertIn('src="gallery.js"', html)
+            self.assertRegex(html, r'src="gallery\.js\?v=[0-9a-f]{8}"')
+            self.assertRegex(html, r'src="status\.js\?v=[0-9a-f]{8}"')
+            self.assertRegex(html, r'href="style\.css\?v=[0-9a-f]{8}"')
             self.assertTrue((out / "gallery.js").is_file())
             images = re.findall(r'src="(screenshots/[^"]+)"', html)
             self.assertTrue(images)
@@ -177,6 +179,11 @@ class Snapshot(unittest.TestCase):
             self.assertIn("custom-arch-2026-x86_64 (community)", llms)
             self.assertIn("Boot-verified OS images: 4", llms)
             self.assertIn(f"<lastmod>{today.isoformat()}</lastmod>", sitemap)
+            # Verified rows must be rendered before unverified rows
+            self.assertLess(
+                html.index('data-release-id="custom-arch-2026-x86_64"'),
+                html.index('data-release-id="fedora-workstation-44-x86_64"'),
+            )
 
     def test_seo_brand_and_ai_assets(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -197,6 +204,9 @@ class Snapshot(unittest.TestCase):
                 "https://velru-telemetry.loftyabhi.site",
                 'href="llms.txt"',
                 'href="sitemap.xml"',
+                'id="os-toggle"',
+                'class="search-field"',
+                'class="footer-brand"',
             ]:
                 self.assertIn(needle, html)
             for asset in [

@@ -1,48 +1,54 @@
-# velru
+# Velru
 
 **One USB. Every supported OS.**
 
-Velru is an open-source multi-OS live installer built on upstream Ventoy, a minimal Debian Live runtime, and a Rust core, CLI, native Slint desktop interface, and cross-platform USB creator. Prepare one reusable USB once, boot into Velru, verify and download official OS installers onto the USB data partition, and hand off cleanly to each official installer without modifying internal drives.
+Velru is an open-source multi-OS live USB installer built on upstream Ventoy, Debian Live, Rust, and Slint. Prepare one reusable USB drive once, boot into Velru to download and cryptographically verify official OS installers, and hand off directly to each installer without reformatting the drive or modifying internal disks.
 
-## Workspace architecture
+- **Website:** [loftyabhi.site/velru](https://loftyabhi.site/velru/)
+- **Releases:** [GitHub Releases](https://github.com/loftyabhi/velru/releases) (latest: `v0.2.4`)
+- **User Guide:** [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- **License:** `GPL-3.0-only` ([LICENSE](LICENSE))
 
-- [`crates/velru-core`](crates/velru-core): `#![forbid(unsafe_code)]`; domain models, internal disk safety preflight (`S-01`), sealed USB boot-source provenance (`S-02`), managed path guard, URL/SSRF policy, signed catalogue/trust verification, RFC 9110 range/resume download engine, detached & clearsigned `gpgv` verification parsers, crash-recoverable publish transactions, Ventoy config / guided boot plan hand-off, PII-scrubbed telemetry schema (`v2`), and helper IPC protocol.
-- [`crates/velru-linux`](crates/velru-linux): `#![deny(unsafe_code)]` (FFI restricted strictly to `fs_stat.rs` and `peer_cred.rs`); `/proc` / sysfs / udev hardware & USB probes, single-mount `/dev/mapper/VentoyPart` control, streaming HTTPS/TLS client (`ureq` + `rustls`), isolated `gpgv` verifier, `fsync`-backed durable USB store, OS reboot/poweroff adapter, `SO_PEERCRED` Unix-socket helper daemon client/server, and read-only recovery scanner.
-- [`crates/velru-cli`](crates/velru-cli): `#![forbid(unsafe_code)]`; unprivileged/helper-aware `velru` CLI (`status`, `doctor`, `recovery`, `catalogue`, `stage-launcher`, `download`, `jobs`, `library`, `import-url`, `ventoy`, `prepare`, `reboot`) and privileged `velrud` helper daemon.
-- [`crates/velru-ui`](crates/velru-ui): Native Rust + Slint `1.8.0` desktop/live-session GUI (`renderer-winit-software`), WCAG AA Light/Dark themes, Ethernet downloads, offline USB operations, local health alerts and separately reviewed incident reports, background 30s automatic telemetry flush when opted in, and manual report preview/send-once controls.
-- [`crates/velru-flasher`](crates/velru-flasher): Cross-platform one-click USB creator (`velru-flasher` for Linux `.deb` / AppDir / AppImage and Windows `.exe`) with strict removable-USB safety filters, Ventoy `1.1.19` provisioning, post-write ISO SHA-256 readback, one-click signed Flasher & Launcher ISO updater, and opt-out telemetry preference persistence (`state/telemetry.json`).
-- [`live/`](live/README.md): Debian 13 (`trixie`) `live-build` recipes (`build-p1.sh` console baseline + `build-launcher.sh` desktop session bundling `velru`, `velrud.service`, `velru-healthd.service` and `velru-ui`).
-- [`catalogue/`](catalogue/): Pinned OpenPGP trust root (`trust-root.json`, `trust-root.json.sig`, `keys/velru-trust-root.gpg`), signed distro metadata (`catalogue.json`, `catalogue.json.sig`), and distro signing keyrings.
-- [`telemetry/`](telemetry/README.md) & [`site/`](site/index.html): Privacy-preserving Cloudflare Workers + D1 collector (`/v1/*`, `/v2/*`, Access-protected `/v2/admin/telemetry`) and static GitHub Pages publisher ([`tools/p12/build.py`](tools/p12/build.py)).
+## Key features
 
-## Release & distribution model
+- **Reusable multi-OS USB:** Keep multiple Linux installers (and optional user-supplied Windows ISOs) on a single Ventoy-backed USB drive without reformatting for every OS.
+- **Cryptographic verification:** Signed GitHub Releases (`SHA256SUMS`, `SHA256SUMS.sig`, `velru-release-manifest.json.sig`), an Ed25519-signed live OS catalogue, SHA-256 verification, and OpenPGP publisher signature checks where pinned.
+- **Internal disk safety:** Refuses USB mutations when internal storage safety checks fail, binds all writes to the verified boot USB data partition, and protects the launcher ISO from routine modification.
+- **One-time installer handoff:** Choose a verified image in the Library and restart into it once; subsequent USB boots return to Velru.
+- **Windows ISO workflow:** Open official Microsoft download pages inside Velru (`Catalogue → Windows ISO`) or import your own licensed media with a trusted SHA-256 checksum. Velru never hosts or distributes Windows images.
+- **Privacy by default:** No account required, no tracking cookies or website analytics, and optional telemetry is **off by default** in the USB creator. Public activity metrics below 20 remain private, while permanent boot compatibility updates dynamically as verified boot reports are recorded.
 
-Build with Rust 1.83 or newer. CI uses 1.85.0. The graphical launcher currently supports Ethernet and offline operation. Wireless testing is suspended during [freeze containment](docs/experiments/2026-12-16-freeze-38.md).
+## Architecture
 
-[CI, Build, Test & Release](.github/workflows/release.yml) reads the reviewed workspace version and checks the Linux and Windows packages and launcher ISO. Only an explicitly approved manual run on main may sign and publish. Configure required reviewers on the release environment and store the signing key there. The final step compares the uploaded draft assets with the verified local files.
+| Component | Description |
+| --- | --- |
+| [`crates/velru-core`](crates/velru-core) | `#![forbid(unsafe_code)]` domain logic, disk safety policies, URL/SSRF guard, signed catalogue verification, RFC 9110 resume/range engine, receipt transactions, boot handoff plans, and telemetry schema. |
+| [`crates/velru-linux`](crates/velru-linux) | Linux adapters (`#![deny(unsafe_code)]`, audited FFI isolated to `fs_stat.rs` and `peer_cred.rs`) for sysfs/udev probes, single-mount control, streaming HTTPS (`ureq` + `rustls`), `gpgv` verification, durable USB storage, and `SO_PEERCRED` helper IPC. |
+| [`crates/velru-cli`](crates/velru-cli) | `velru` CLI (`status`, `doctor`, `recovery`, `catalogue`, `stage-launcher`, `download`, `jobs`, `library`, `import-url`, `ventoy`, `prepare`, `reboot`) and the narrow-privilege `velrud` daemon. |
+| [`crates/velru-ui`](crates/velru-ui) | Native Rust + Slint desktop/live-session GUI (`renderer-winit-software`), WCAG AA light/dark themes, Ethernet and offline operation, health monitoring alerts, and Diagnostics controls. |
+| [`crates/velru-flasher`](crates/velru-flasher) | Cross-platform USB creator for Linux (`.deb`, portable AppDir) and Windows (`.zip` with static MSVC runtime and bundled verifier), Ventoy `1.1.19` provisioning, post-write SHA-256 readback, and signed in-app updater. |
+| [`crates/velru-healthd`](crates/velru-healthd) | Lightweight local health supervisor daemon bundled inside the live launcher ISO. |
+| [`live/`](live/README.md) | Debian 13 (`trixie`) `live-build` configuration for building `velru-launcher.iso` (`< 1 GiB`). |
+| [`catalogue/`](catalogue/) | Embedded OpenPGP trust root, signed baseline catalogue metadata, and distribution keyrings. |
+| [`telemetry/`](telemetry/README.md) | Cloudflare Workers + D1 collector (`/v1/*`, `/v2/*`, `/v3/*`), public stats API, and signed live catalogue API. |
+| [`admin/`](admin/README.md) & [`admin-worker/`](admin-worker/README.md) | Private maintainer Control Center behind Cloudflare Access for catalogue revision signing and private operational rollups. |
+| [`site/`](site/index.html) | Static public website, brand assets, SEO metadata, `sitemap.xml`, `robots.txt`, and `llms.txt` built via [`tools/p12/build.py`](tools/p12/build.py). |
 
-[Pages](.github/workflows/pages.yml) refreshes after publication, on schedule or by manual request. It requires a complete published release. The flasher verifies signatures against its OpenPGP trust root. The [private admin panel](admin/README.md) has a separate signing policy.
+## Getting started
 
-- **One-click in-app updates:** Running `velru-flasher` checks GitHub Releases for newer signed Flasher packages and newer Launcher ISOs and applies verified updates cleanly.
+1. Download the signed package for your OS from [loftyabhi.site/velru](https://loftyabhi.site/velru/#download) or [GitHub Releases](https://github.com/loftyabhi/velru/releases).
+2. Verify the downloaded files against `SHA256SUMS` (and detached OpenPGP signatures if desired).
+3. Run `velru-flasher` with a spare USB drive (**4 GiB minimum, 8 GiB+ recommended** — creating the drive erases it).
+4. Boot from the USB drive on a 64-bit x86 PC, connect Ethernet (or work offline with cached metadata), and download or import OS images.
 
-## Documentation
+Full instructions are in the [User Guide](docs/USER_GUIDE.md).
 
-- [User Provisioning & Live Session Guide](docs/USER_GUIDE.md)
-- [Technical Architecture](docs/TECHNICAL_ARCHITECTURE.md)
-- [Project Specification](docs/PROJECT_SPECIFICATION.md)
-- [Key Ceremony & Trust Root Guide](docs/KEY_CEREMONY.md)
-- [Security Architecture](SECURITY.md)
-- [Telemetry Collector & Privacy Spec](telemetry/README.md)
-- [ADR-017: Telemetry & Public Statistics](docs/adr/ADR-017-telemetry-and-public-statistics.md)
-- [Development Roadmap & Audit Tracker](docs/REMAINING_WORK_ROADMAP.md)
-- [UI Design System](design/README.md)
+## Releases & deployment
 
-## Milestone status
-
-- **P1–P8 (Core, Linux, CLI, Handoff, Fault Benchmarks, IPC, Signed Catalogue, Slint UI & Packaging):** Implemented and verified across workspace suites, QEMU/OVMF/SeaBIOS boot tests, SBOM/licence audits (`THIRD_PARTY_NOTICES.md`), and container package tests.
-- **P9–P14 (GUI Hardening, Flasher Safety, Trust Bundle, Signed Release Automation & Site):** Trust root & delegated CI OpenPGP signing provisioned; unified signed Release CI + signed-only GitHub Pages + one-click Flasher/ISO updater wired cleanly.
-- **P17 (Expanded Telemetry & Dynamic Boot Compatibility):** Privacy-safe hardware/timing/error telemetry (`flasher` + `launcher`), initially unchecked Flasher consent toggle persisted on USB, 30s background flush with client/server deduplication, permanent `boot_compatibility` (`>= 5` reports), rolling 30-day public stats (`k >= 20` threshold), and an Access-protected maintainer endpoint for Cloudflare Workers + D1.
-- **Still pending full end-to-end validation:** Physical multi-machine hardware tests, live Windows USB provisioning VM test, and full multi-GB Mint/Ubuntu/Fedora installer VM completion runs.
+- **Build requirements:** Rust `1.83+` (CI builds with `1.85.0`), Node.js `24+`, Python `3.12+`.
+- **Current launcher networking:** Ethernet and offline operation are supported; Wi-Fi support is paused pending stability validation.
+- **Release workflow:** [`.github/workflows/release.yml`](.github/workflows/release.yml) builds and tests Linux packages, the Windows portable ZIP, and the Debian Live launcher ISO (`< 1 GiB`). Only a manually dispatched `publish=true` run on `main` signs, tags, and publishes a release.
+- **Website deployment:** [`.github/workflows/pages.yml`](.github/workflows/pages.yml) publishes signed release metadata, live catalogue data, dynamic boot compatibility, and `llms.txt` to [loftyabhi.site/velru](https://loftyabhi.site/velru/) after publication, hourly on schedule, or on manual dispatch.
 
 ## Local verification
 
@@ -51,9 +57,25 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked --no-fail-fast
 node --test telemetry/worker.test.mjs
+node --test admin-worker/worker.test.mjs
 node --check site/status.js
+node --check site/gallery.js
 python3 -m unittest discover -s tools/p12
 python3 -m unittest discover -s tools/p14
 ```
 
-Project source code is licensed under `GPL-3.0-only` ([`LICENSE`](LICENSE)). Third-party notices are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+## Documentation
+
+- [User Guide](docs/USER_GUIDE.md) — USB creation, live session usage, offline mode, and Windows ISO import
+- [Security Policy](SECURITY.md) — trust boundaries, privacy guarantees, and vulnerability reporting
+- [Technical Architecture](docs/TECHNICAL_ARCHITECTURE.md) — system boundaries, safety invariants, and boot handoff design
+- [Key Ceremony](docs/KEY_CEREMONY.md) — OpenPGP trust root and signing key management
+- [Telemetry & Privacy](telemetry/README.md) — collector API, retention, and opt-in diagnostics
+- [Control Center](admin/README.md) — maintainer catalogue manager and private dashboard
+- [Contributing](CONTRIBUTING.md) — engineering rules and test checklist
+- [Roadmap](docs/REMAINING_WORK_ROADMAP.md) — current status and remaining physical-hardware checks
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md) — dependency and component licenses
+
+## License
+
+Velru source code is licensed under [`GPL-3.0-only`](LICENSE). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for third-party licenses and notices.

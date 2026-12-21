@@ -1,21 +1,23 @@
-# Velru design system
+# Velru Design System
 
 **One USB. Every supported OS.**
 
-[Interactive v2 prototype](demo/index.html) · [UI requirements](UI_REQUIREMENTS.md) · [Design tokens](tokens.json) · [GUI technology ADR](../docs/adr/ADR-016-gui-stack.md)
+- [Interactive prototype](demo/index.html)
+- [UI requirements](UI_REQUIREMENTS.md)
+- [Design tokens](tokens.json)
+- [GUI technology decision (ADR-016)](../docs/adr/ADR-016-gui-stack.md)
 
-Clone the repository and open `design/demo/index.html` in a browser. The demo is self-contained and offline; it simulates setup, catalogue, Library, downloads, verification, hand-off, settings and recovery. No real device, network, installation or firmware operations occur. GitHub's source viewer does not execute HTML. GitHub Pages has not been enabled.
+The production launcher and USB creator GUIs are built with **Rust + Slint** ([`crates/velru-ui`](../crates/velru-ui) and [`crates/velru-flasher`](../crates/velru-flasher)). This directory serves as the visual and interaction specification, not a runtime dependency.
 
-The production GUI will be Rust + Slint, not HTML/JS. This directory is a visual and interaction contract, not a runtime dependency. No product GUI crate until P7. Keep UI-01–12 and the core safety policies authoritative over demo behavior. Browser validation is not native validation.
+The offline HTML prototype (`demo/index.html`) simulates setup, catalogue browsing, Library management, downloads, verification, handoff, settings, and recovery without performing any disk, network, or firmware operations. Open it locally in a browser to inspect interaction flows.
 
-## Component contract
+## Component & accessibility contract
 
-- App shell: header, sidebar, persistent status bar; scrollable content at 1024×768 and 1366×768.
-- Setup wizard: language/keyboard test, network, mode.
-- Catalogue row, recommendation panel, metadata/details, semantic status chip, USB fit.
-- Library job row, progress indicator, verification evidence, pause/resume/retry/cancel.
-- Warning/error panel, confirmation dialog, hand-off steps, recovery and redacted diagnostics.
-- Terminal: native Debian Bash/TTY entry; preview is illustrative, no command execution. Settings: custom import in Advanced mode, theme, language and keyboard. Preview scenarios are demo-only.
-- Keyboard focus: visible outline, logical order, restore after modal dismissal, no color-only meanings. Respect font scaling; no inaccessible buttons on narrow screens.
+- **App shell:** Header, navigation sidebar, persistent status bar, and scrollable views tested at `1024×768` and `1366×768`.
+- **Setup wizard:** Language, keyboard layout test field, network state, and Smart/Advanced mode selection.
+- **Catalogue:** Release rows, compatibility badges, metadata details, and USB space fit.
+- **Library & transfers:** Active job progress, verification receipts, pause/resume/retry/cancel, and safe removal.
+- **Recovery & diagnostics:** Clear warning/error states, confirmation dialogs, handoff guidance, and opt-in redacted diagnostics preview.
+- **Keyboard & contrast:** Visible focus outlines, logical tab order, focus restoration after modal dismissal, and WCAG AA contrast without color-only indicators.
 
-Semantic tokens in tokens.json are extracted from the v2 demo. Spacing and component sizes should be adapted and tested in Slint; avoid pixel-identical assumptions. No gradients, heavy animation, browser runtime or remote asset downloads.
+Semantic color and spacing tokens in [`tokens.json`](tokens.json) align with the Slint themes and the public website ([`site/`](../site/index.html)).

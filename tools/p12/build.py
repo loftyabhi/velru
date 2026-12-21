@@ -1,5 +1,6 @@
 """Generate the entire public snapshot before replacing any published files."""
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -307,7 +308,8 @@ def build(out, read=fetch, endpoint=STATS):
     families = {r["distribution"] for r in catalogue["releases"]}
     dynamic_compat = (monthly or {}).get("boot_compatibility") or {}
     catalogue_ids = {r["release_id"] for r in catalogue["releases"]}
-    rows, supported = [], set()
+    verified_rows, unverified_rows = [], []
+    supported = set()
     validated = 0
     extra_validated = 0
     verified_items = []
@@ -327,17 +329,20 @@ def build(out, read=fetch, endpoint=STATS):
                 row_ok = True
                 mode_notes.append(f"{policy}: {label}")
             cells.append(compat_cell(vm_ok, comm_n, policy))
+        name = escape(entry["display_name"])
+        rid = escape(entry["release_id"])
+        dist = escape(entry["distribution"])
+        row_html = (
+            f'<tr data-release-id="{rid}" data-distribution="{dist}">'
+            f'<th scope="row">{name}</th>{"".join(cells)}</tr>'
+        )
         if row_ok:
             supported.add(entry["distribution"])
             validated += 1
             verified_items.append((entry["display_name"], ", ".join(mode_notes)))
-        name = escape(entry["display_name"])
-        rid = escape(entry["release_id"])
-        dist = escape(entry["distribution"])
-        rows.append(
-            f'<tr data-release-id="{rid}" data-distribution="{dist}">'
-            f'<th scope="row">{name}</th>{"".join(cells)}</tr>'
-        )
+            verified_rows.append(row_html)
+        else:
+            unverified_rows.append(row_html)
     for release_id in sorted(dynamic_compat):
         if release_id in catalogue_ids or not re.fullmatch(r"[a-z0-9._-]{1,80}", release_id):
             continue
@@ -360,10 +365,11 @@ def build(out, read=fetch, endpoint=STATS):
             extra_validated += 1
             verified_items.append((f"{release_id} (community)", ", ".join(mode_notes)))
             rid = escape(release_id)
-            rows.append(
+            verified_rows.append(
                 f'<tr data-release-id="{rid}" data-extra="true">'
                 f'<th scope="row">{rid}<span class="comm-tag">Community</span></th>{"".join(cells)}</tr>'
             )
+    rows = verified_rows + unverified_rows
     total_verified = validated + extra_validated
     catalogue_image_count = len(catalogue["releases"])
     snapshot = dict(schema_version=1, as_of=stamp, release_downloads=releases,
@@ -408,6 +414,10 @@ def build(out, read=fetch, endpoint=STATS):
         "style.css", "status.js", "gallery.js",
     ]:
         shutil.copyfile(Path("site") / filename, out / filename)
+    for asset_name in ("style.css", "status.js", "gallery.js"):
+        digest = hashlib.sha256((out / asset_name).read_bytes()).hexdigest()[:8]
+        html = html.replace(f'href="{asset_name}"', f'href="{asset_name}?v={digest}"')
+        html = html.replace(f'src="{asset_name}"', f'src="{asset_name}?v={digest}"')
     (out / "screenshots").mkdir(exist_ok=True)
     for image in Path("site/screenshots").glob("*.webp"):
         shutil.copyfile(image, out / "screenshots" / image.name)

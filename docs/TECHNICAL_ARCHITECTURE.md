@@ -1,7 +1,7 @@
 # Velru — Technical Architecture & Implementation Blueprint
 
 **Revision:** 0.1.1 · 2026-12-10  
-**Status:** proposed engineering design; ready to begin P1 validation, not a tested implementation  
+**Status:** Original engineering blueprint. For current implementation status (`v0.2.4`), see [README.md](../README.md) and [Roadmap](REMAINING_WORK_ROADMAP.md).  
 **Authority:** [Project specification v0.2.1](PROJECT_SPECIFICATION.md)  
 **Slogan:** One USB. Every supported OS.  
 **Naming decision:** [ADR-015](adr/ADR-015-brand-identity.md)

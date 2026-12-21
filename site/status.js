@@ -66,25 +66,89 @@ function renderCompatCell(td, vmTested, count) {
   return false;
 }
 
-function applyFilter() {
-  const filter = document.getElementById("os-filter");
-  const results = document.getElementById("os-results");
-  const rows = [...document.querySelectorAll("#os-list tr")];
-  if (!filter || !results) return;
-  const query = filter.value.trim().toLowerCase();
-  let visible = 0;
-  for (const row of rows) {
-    const label = row.cells[0]?.textContent.toLowerCase() || "";
-    const id = (row.dataset.releaseId || "").toLowerCase();
-    row.hidden = Boolean(query) && !label.includes(query) && !id.includes(query);
-    if (!row.hidden) visible++;
-  }
-  results.textContent = `${visible} of ${rows.length} images`;
+const filter = document.getElementById("os-filter");
+const toggleBtn = document.getElementById("os-toggle");
+let showAllImages = false;
+
+function isRowVerified(row) {
+  return Boolean(row.querySelector(".pass"));
 }
 
-const filter = document.getElementById("os-filter");
+function sortVerifiedFirst(tbody) {
+  if (!tbody || typeof tbody.appendChild !== "function") return;
+  const rows = [...tbody.querySelectorAll("tr[data-release-id]")];
+  const verified = rows.filter(isRowVerified);
+  const others = rows.filter((r) => !isRowVerified(r));
+  for (const row of verified.concat(others)) {
+    tbody.appendChild(row);
+  }
+}
+
+function applyFilter() {
+  const tbody = document.getElementById("os-list");
+  const results = document.getElementById("os-results");
+  if (!tbody) return;
+  const rows = [...tbody.querySelectorAll("tr[data-release-id]")];
+  const query = (filter?.value || "").trim().toLowerCase();
+  const verifiedCount = rows.filter(isRowVerified).length;
+  const unverifiedCount = rows.length - verifiedCount;
+  const canCollapse = unverifiedCount > 0 && verifiedCount > 0;
+  let visible = 0;
+
+  for (const row of rows) {
+    const label = (row.cells[0]?.textContent || "").toLowerCase();
+    const id = (row.dataset.releaseId || "").toLowerCase();
+    const verified = isRowVerified(row);
+    const matchesQuery = !query || label.includes(query) || id.includes(query);
+    const hidden = query ? !matchesQuery : canCollapse && !showAllImages && !verified;
+    row.hidden = hidden;
+    if (!hidden) visible++;
+  }
+
+  if (results) {
+    if (query) {
+      results.textContent = `${visible} of ${rows.length} ${rows.length === 1 ? "image" : "images"}`;
+    } else if (canCollapse && !showAllImages) {
+      results.textContent = `Showing ${verifiedCount} verified of ${rows.length}`;
+    } else {
+      results.textContent = `${rows.length} ${rows.length === 1 ? "image" : "images"}`;
+    }
+  }
+
+  if (toggleBtn) {
+    if (query || !canCollapse) {
+      toggleBtn.hidden = true;
+    } else {
+      toggleBtn.hidden = false;
+      toggleBtn.setAttribute("aria-expanded", String(showAllImages));
+      toggleBtn.textContent = showAllImages
+        ? `Show verified only (${verifiedCount}) ↑`
+        : `Load more · show all ${rows.length} images (+${unverifiedCount}) ↓`;
+    }
+  }
+}
+
 if (filter) {
   filter.addEventListener("input", applyFilter);
+  filter.addEventListener("search", applyFilter);
+  filter.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && filter.value) {
+      filter.value = "";
+      applyFilter();
+    }
+  });
+}
+
+if (toggleBtn) {
+  toggleBtn.addEventListener("click", () => {
+    showAllImages = !showAllImages;
+    applyFilter();
+  });
+}
+
+if (document.getElementById("os-list")) {
+  sortVerifiedFirst(document.getElementById("os-list"));
+  applyFilter();
 }
 
 function updateMetricCard(label, value) {
@@ -189,9 +253,8 @@ function applyLiveStats(data) {
       }
       summaryEl.textContent = summary;
     }
-    if (filter && filter.value.trim()) {
-      applyFilter();
-    }
+    sortVerifiedFirst(tbody);
+    applyFilter();
   }
 
   for (const [key, label] of [

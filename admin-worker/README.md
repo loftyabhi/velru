@@ -36,4 +36,4 @@ Private Cloudflare Worker that serves `../admin` static assets and forwards only
    - Unauthenticated `https://velru-admin.loftyabhi.site/` redirects to Cloudflare Access login.
    - After signing in, click **Connect** to load `/v2/admin/telemetry` and `/v1/admin/catalogue`.
    - Public `https://velru-telemetry.loftyabhi.site/v2/admin/telemetry` remains `401 Access denied`.
-   - Keep `https://velru-telemetry.pdfworker.workers.dev` enabled temporarily for backward compatibility with released `v0.2.x` builds; future releases use `https://velru-telemetry.loftyabhi.site`. Once old builds are retired, disable `workers.dev` on `velru-telemetry` so no old URL remains.
+   - Confirm `https://velru-telemetry.loftyabhi.site/v2/stats` exposes only `k >= 20` activity aggregates and public `boot_compatibility` counts (`>= 1`).

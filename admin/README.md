@@ -4,7 +4,7 @@ Serve these files on a private HTTPS origin behind Cloudflare Access. Route
 `/v1/admin/*` and `/v2/admin/*` on that same origin to the telemetry Worker.
 Keep the public site and public ingestion endpoints separate. Set
 `Content-Security-Policy: frame-ancestors 'none'` at the private origin.
-The demo button works with a local static server and does not authorize writes.
+The demo button works with a local static server and does not authorize writes. Verified boot compatibility counts recorded in `boot_compatibility` (`>= 1`) are exposed on the public `/v2/stats` endpoint and reflected dynamically on [loftyabhi.site/velru](https://loftyabhi.site/velru/#support); all other operational and health tables stay private.
 
 ## Configuration
 

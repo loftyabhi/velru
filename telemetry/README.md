@@ -1,31 +1,34 @@
-# Velru telemetry (`v1` + P17 `v2`)
+# Velru Telemetry & Public Statistics
 
-## Launcher Settings → Diagnostics
+Velru collects **optional, privacy-preserving** diagnostics using a zero-dependency Cloudflare Worker (`worker.mjs`) and D1 database (`schema.sql`). The same Worker also serves the Ed25519-signed live OS catalogue.
 
-The creator checkbox starts unchecked. The launcher reads the preference from `state/telemetry.json` on the verified boot USB. A missing preference defaults to Off.
+## Consent & controls
 
-- **Off** saves the choice on the USB and removes the pending automatic queue. An HTTP request already in progress can finish. If saving fails, automatic reporting pauses locally and the user can retry.
-- **Preview full report → Send once** works in either mode. The preview lists the exact v2 events sent individually over HTTPS. It includes the current launcher hardware, OS, boot mode and available boot timing, plus the latest verified catalogue download and latest structured failure in this session when available. Discarding or leaving Settings removes the preview. A manual send never enables reporting or writes to the automatic queue. It cannot reconstruct earlier flasher measurements.
-- **Automatic** saves consent for future boots. Pending reports are kept on the USB in `state/telemetry-queue.json` and sent in batches of up to four every 30 seconds when online. The client keeps up to 24 queued events and retries transient failures up to five times.
+Telemetry starts **off** by default. The USB creator checkbox is unchecked initially and saved to `state/telemetry.json` on the verified USB drive. A missing preference defaults to Off.
 
-Manual and automatic sends use the same opaque per-boot milestone identifiers. The raw boot UUID stays local. The collector returns HTTP 409 for a duplicate and 429 when the v2 limit of 60 per minute or 8,000 per day is reached.
+- **Off:** Saves the choice on the USB and clears pending automatic reports. An in-flight request may finish.
+- **Preview full report → Send once:** Works regardless of the automatic setting. Shows the exact `v2` JSON events sent over HTTPS (hardware classes, boot mode, available timings, latest verified catalogue download, and latest structured error). Discarding or leaving Settings clears the preview.
+- **Automatic:** Flushes deduplicated events in batches of up to 4 every 30 seconds while online (up to 24 queued events, max 5 transient retries).
+- **Health supervisor reports (`v3`):** Separate session opt-in. Up to 16 incidents are held in RAM and sent to `/v3/events` only after user review.
 
-## Privacy and endpoints
+Manual and automatic sends share opaque per-boot identifiers so the collector deduplicates them atomically (HTTP `409` on duplicate, `429` on rate limit: 60/min or 8,000/day). Raw boot UUIDs never leave the device.
 
-Error summaries are derived from typed error codes. The launcher excludes raw logs, network names, credentials, local filenames and custom download URLs. For verified downloads, only catalogue mirror hostnames are eligible. Cloudflare processes connection metadata in transit. The Worker stores separate aggregate counters, never a complete event payload.
+## Privacy & endpoints
 
-- `POST /v1/events` & `GET /v1/stats`: legacy `v1` schema preserved for backward compatibility.
-- `POST /v2/events` & `GET /v2/stats`: ingests PII-free hardware/benchmark/error/boot-compatibility events, exposes rolling 30-day aggregates (`count >= 20`), and exposes permanent `boot_compatibility` (`verified_count >= 1`, matching the maintainer Control Center) with public read-only CORS headers.
-- `GET /v2/admin/telemetry`: maintainer-only rollup endpoint (`error_aggregates`, `flash_hist`, `totals_v2`, `private_monthly`, `boot_compatibility`) gated on [verified Access identity](../admin/README.md). Never queried by clients or GitHub Pages.
+Client and Worker both reject PII tokens (IP addresses, MAC addresses, serials, Wi-Fi SSIDs, local paths, usernames, custom URLs, and authorization queries). Only aggregate counters are stored—never raw event payloads.
 
-## Production deployment
-- Apply updated [schema.sql](schema.sql) in D1 (`wrangler d1 execute velru-telemetry --file=telemetry/schema.sql`), deploy [worker.mjs](worker.mjs), and configure [Access and signing pins](../admin/README.md). Keep Workers Logs disabled.
-- Scheduled cron (`17 0 * * *` UTC) expires `seen` at 29 days, daily/error tables at 3 months, and monthly hardware/histogram rollups at 4 months. `boot_compatibility` is retained permanently.
+| Endpoint | Access | Purpose |
+| --- | --- | --- |
+| `POST /v1/events`, `GET /v1/stats` | Public | Legacy `v1` ingestion and previous-month stats (`count >= 20`). |
+| `POST /v2/events`, `GET /v2/stats` | Public (CORS `*` on `GET`) | `v2` event ingestion, rolling 30-day activity aggregates (`count >= 20`), and permanent `boot_compatibility` counts (`verified_count >= 1`, matching the Control Center). |
+| `POST /v3/events` | Public | Health supervisor incident rollups (private only, never exposed on `/v2/stats`). |
+| `GET /v1/catalogue`, `GET /v2/catalogue` | Public | Ed25519-signed live OS catalogue manifests (`v1` legacy pinned publishers, `v2` full catalogue). |
+| `GET /v2/admin/telemetry` | Cloudflare Access | Maintainer-only rollups (`error_aggregates`, `incidents_v3`, `flash_hist`, `totals_v2`, `private_monthly`, `boot_compatibility`). |
+| `GET /v1/admin/catalogue`, `POST /v1/admin/catalogue/{draft,publish,rollback}` | Cloudflare Access | Maintainer-only catalogue revision workflow with mandatory offline Ed25519 signatures. |
 
-Health reports use a separate session opt-in. The monitor holds at most 16
-incidents in RAM. The launcher only POSTs a reviewed event to `/v3/events`
-after a user requests it while online. Withdrawal clears pending incidents.
-The Worker stores deduplication digests and private aggregates, including
-incident category, phase and bounded metric buckets. No raw kernel lines,
-device paths or job IDs enter these events. Only the Access-protected admin
-telemetry endpoint exposes incident counts. Missing reports cannot establish health.
+## Retention & deployment
+
+- Scheduled cron (`17 0 * * *` UTC) deletes `seen` digests at 29 days, daily/error/health-incident tables at 3 months, and monthly hardware/histogram rollups at 4 months.
+- `boot_compatibility` counts are retained permanently so the website and Control Center always reflect verified boot results.
+- Keep Workers Logs disabled in production.
+- Apply schema changes with `wrangler d1 execute velru-telemetry --file=telemetry/schema.sql`, then deploy `telemetry/worker.mjs` with the Access and Ed25519 public key bindings documented in [admin/README.md](../admin/README.md).

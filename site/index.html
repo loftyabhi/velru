@@ -145,14 +145,22 @@
     <h2>OS catalogue</h2>
     <p class="catalogue-count"><!-- catalogue-count --></p>
     <p>Signed catalogue r<!-- catalogue-revision --> · Open Catalogue in Velru and choose Advanced to see every image. Smart shows tested matches for this PC. Windows media is imported separately.</p>
-    <label for="os-filter">Find an OS or edition</label>
-    <input id="os-filter" type="search" placeholder="Search images" autocomplete="off">
-    <span id="os-results" role="status"></span>
+    <div class="os-controls">
+      <label class="sr-only" for="os-filter">Find an OS or edition</label>
+      <div class="search-field">
+        <svg class="search-icon" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="9" cy="9" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="M13.5 13.5L18 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <input id="os-filter" type="search" placeholder="Search OS or edition…" autocomplete="off" spellcheck="false">
+      </div>
+      <span id="os-results" class="os-results" role="status" aria-live="polite"></span>
+    </div>
     <p>These results combine maintainer virtual-machine verification with permanent launcher-confirmed boot compatibility recorded in the Velru Control Center. Counts update from the live telemetry API and hourly snapshot. A dash means the boot mode hasn’t been verified yet. Secure Boot may require enrolling the Ventoy key on first use.</p>
     <div class="scroll" tabindex="0" role="region" aria-label="Boot test results"><table>
       <thead><tr><th scope="col">OS image</th><th scope="col">UEFI</th><th scope="col">Legacy BIOS</th><th scope="col">Strict Secure Boot</th></tr></thead>
       <tbody id="os-list"><!-- matrix --></tbody>
     </table></div>
+    <div class="os-actions">
+      <button id="os-toggle" class="os-toggle" type="button" aria-expanded="false" hidden>Show all images ↓</button>
+    </div>
     <p class="limits">You can create the drive on Windows or Linux. From v0.2.4, the launcher accepts new distributions through the signed catalogue. It refreshes online and keeps a verified copy for offline use. Under Catalogue → Windows ISO, use Microsoft’s download pages for Windows 10 or 11, or supply your own licensed Windows 7 media. Import requires a trusted SHA-256 checksum. Velru does not distribute Windows images.</p>
     <a href="https://github.com/loftyabhi/velru/tree/main/docs/experiments">Boot test reports ↗</a>
   </section>
@@ -174,6 +182,6 @@
     </details>
   </section>
 </main>
-<footer><a class="footer-brand" href="./" aria-label="Velru home"><img src="logo.svg" width="26" height="26" alt=""><strong>velru</strong></a><a href="https://github.com/loftyabhi/velru/blob/main/docs/REMAINING_WORK_ROADMAP.md">Roadmap</a><a href="https://github.com/loftyabhi/velru/blob/main/THIRD_PARTY_NOTICES.md">Licences</a><a href="https://github.com/loftyabhi/velru/blob/main/SECURITY.md">Security</a><a href="llms.txt">llms.txt</a><a href="sitemap.xml">Sitemap</a></footer>
+<footer><a class="footer-brand" href="./" aria-label="Velru home"><img src="logo.svg" width="28" height="28" alt=""><span>velru</span></a><a href="https://github.com/loftyabhi/velru/blob/main/docs/REMAINING_WORK_ROADMAP.md">Roadmap</a><a href="https://github.com/loftyabhi/velru/blob/main/THIRD_PARTY_NOTICES.md">Licences</a><a href="https://github.com/loftyabhi/velru/blob/main/SECURITY.md">Security</a><a href="llms.txt">llms.txt</a><a href="sitemap.xml">Sitemap</a></footer>
 </body>
 </html>
