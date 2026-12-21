@@ -528,7 +528,8 @@ pub fn sync_catalogue(
     let policy = UrlPolicy::CuratedMirrors {
         allowed_hosts: vec!["velru-telemetry.loftyabhi.site".into()],
     };
-    let bytes = http.fetch_bounded_bytes(live::ENDPOINT, &policy, live::MAX_RESPONSE)?;
+    let (bytes, display_date) =
+        http.fetch_with_date(live::ENDPOINT, &policy, live::MAX_RESPONSE)?;
     let (envelope, m) = live::verify(&bytes)?;
     live::fresh(&m, now_unix_secs())?;
     let inventory = probe.inventory()?;
@@ -561,6 +562,7 @@ pub fn sync_catalogue(
         store.write_atomic_fsync(&session, &mount, live::CACHE, &compact)?;
     }
     Ok(CatalogueRefreshReport {
+        display_date,
         catalogue_version: m.catalogue_version,
         root_version: 1,
         release_count: m.releases.len(),
@@ -675,6 +677,7 @@ pub fn refresh_signed_catalogue(
     store.write_atomic_fsync(&session, &mount, CACHE_CATALOGUE_SIG_REL, &cat_sig_bytes)?;
 
     Ok(CatalogueRefreshReport {
+        display_date: None,
         catalogue_version: manifest.catalogue_version,
         root_version: active_root.root_version,
         release_count: manifest.releases.len(),
@@ -814,11 +817,20 @@ fn transfer_embedded_release_internal(
         Some(id) => {
             let job = load_checkpoint(store, &session, &mount, id)?;
             let id_prefix = format!("{release_id}-");
+            if job.state == JobState::Ready
+                && job.job_id.starts_with(&id_prefix)
+                && job.release_id == release_id
+                && job.expected_sha256 == release.image.sha256
+                && job.expected_size == release.image.size_bytes
+            {
+                return completed_job(store, &session, &mount, job);
+            }
             if job.release_id != release_id
                 || !job.job_id.starts_with(&id_prefix)
                 || !matches!(
                     job.state,
                     JobState::Paused
+                        | JobState::Verifying
                         | JobState::Failed
                         | JobState::Downloading
                         | JobState::Preflight
@@ -1059,22 +1071,26 @@ fn download_release_with_observer(
         }
         if store.file_exists(session, mount, &old.staging_rel_path)? {
             let len = store.file_len(session, mount, &old.staging_rel_path)?;
-            match plan_resume(old, len) {
-                ResumePlan::ResumeRange {
-                    offset: safe,
-                    if_range_etag,
-                } => {
-                    offset = safe;
-                    validator = Some(if_range_etag);
+            if Some(len) == expected_size && len == old.durable_offset && len > 0 {
+                offset = len;
+            } else {
+                match plan_resume(old, len) {
+                    ResumePlan::ResumeRange {
+                        offset: safe,
+                        if_range_etag,
+                    } => {
+                        offset = safe;
+                        validator = Some(if_range_etag);
+                    }
+                    ResumePlan::FreshStart if old.durable_offset > 0 || len > 0 => {
+                        restart_reason = Some(if old.strong_etag.is_none() {
+                            "Missing strong ETag validator; restarting from 0".to_string()
+                        } else {
+                            "Staged partial size invalidated; restarting from 0".to_string()
+                        });
+                    }
+                    ResumePlan::FreshStart => {}
                 }
-                ResumePlan::FreshStart if old.durable_offset > 0 || len > 0 => {
-                    restart_reason = Some(if old.strong_etag.is_none() {
-                        "Missing strong ETag validator; restarting from 0".to_string()
-                    } else {
-                        "Staged partial size invalidated; restarting from 0".to_string()
-                    });
-                }
-                ResumePlan::FreshStart => {}
             }
         } else if old.durable_offset > 0 {
             restart_reason = Some("Partial staging file missing; restarting from 0".to_string());
@@ -1154,6 +1170,7 @@ fn download_release_with_observer(
         ranked_mirrors.into_iter().filter(|m| *m != first).collect();
     let mut result = execute_job_transfer_and_publish_with_budget(
         probe,
+        mounter,
         store,
         http,
         session,
@@ -1191,6 +1208,7 @@ fn download_release_with_observer(
         let has_more_mirrors = idx + 1 < fallback_mirrors.len();
         result = execute_job_transfer_and_publish_with_budget(
             probe,
+            mounter,
             store,
             http,
             session,
@@ -1333,7 +1351,7 @@ pub fn import_custom_url_with_observer(
     persist_job(store, &session, &mount, &job)?;
 
     execute_job_transfer_and_publish_with_observer(
-        probe, store, http, &session, &mount, &mut job, &policy, observer,
+        probe, mounter, store, http, &session, &mount, &mut job, &policy, observer,
     )
 }
 
@@ -1359,6 +1377,64 @@ pub fn resume_job(
     )
 }
 
+/// Cross-check the exact job and registered receipt. A byte count alone is never completion.
+pub fn matches_ready_receipt(job: &JobRecord, receipt: &ImageReceipt) -> bool {
+    job.state == JobState::Ready
+        && job.schema_version == 1
+        && receipt.schema_version == 1
+        && job.release_id == receipt.release_id
+        && receipt.size_bytes > 0
+        && job.durable_offset == receipt.size_bytes
+        && job.expected_size.is_none_or(|n| n == receipt.size_bytes)
+        && job.expected_sha256.as_ref() == Some(&receipt.actual_sha256)
+        && is_valid_sha256_hex(&receipt.actual_sha256)
+        && job.trust_tier == Some(receipt.trust_tier)
+        && receipt.trust_tier != TrustTier::Rejected
+        && job.verification_method == receipt.verification_method
+        && job.trusted_catalogue_version == receipt.trusted_catalogue_version
+        && job.signer_fingerprint == receipt.signer_fingerprint
+        && job.secure_boot_support == receipt.secure_boot_support
+        && job.compatibility_evidence_ids == receipt.compatibility_evidence_ids
+        && job.explicit_acknowledgement == receipt.explicit_acknowledgement
+        && job.generated_image_name.as_ref() == Some(&receipt.generated_name)
+        && receipt.generated_name == format!("{}.iso", receipt.image_id)
+        && crate::library::managed_image_filename(&job.release_id, &receipt.actual_sha256)
+            .as_ref()
+            .ok()
+            == Some(&receipt.generated_name)
+}
+
+fn completed_job(
+    store: &dyn DurableUsbStore,
+    session: &VerifiedUsbSession,
+    mount: &VerifiedMount,
+    job: JobRecord,
+) -> Result<(JobRecord, ImageReceipt), VelruError> {
+    let name = job
+        .generated_image_name
+        .as_deref()
+        .and_then(|n| n.strip_suffix(".iso"))
+        .ok_or_else(|| VelruError::new(ErrorCode::PolicyRejected, "Ready job missing ISO name"))?;
+    let expected = crate::library::managed_image_filename(
+        &job.release_id,
+        job.expected_sha256.as_deref().unwrap_or_default(),
+    )?;
+    if job.generated_image_name.as_ref() != Some(&expected) {
+        return Err(VelruError::new(
+            ErrorCode::PolicyRejected,
+            "Invalid Ready image name",
+        ));
+    }
+    let receipt = verify_library_image(store, session, mount, name)?;
+    if !matches_ready_receipt(&job, &receipt) {
+        return Err(VelruError::new(
+            ErrorCode::RecoveryRequired,
+            "Receipt mismatch for Ready checkpoint",
+        ));
+    }
+    Ok((job, receipt))
+}
+
 /// Resume an interrupted/paused download job with optional live progress observer.
 #[allow(clippy::too_many_arguments)]
 pub fn resume_job_with_observer(
@@ -1373,9 +1449,30 @@ pub fn resume_job_with_observer(
 ) -> Result<(JobRecord, ImageReceipt), VelruError> {
     let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
     let mut job = load_checkpoint(store, &session, &mount, job_id)?;
+    if job.state == JobState::Ready
+        && matches!(
+            job.trust_tier,
+            Some(TrustTier::PublisherVerified | TrustTier::CatalogueVerified)
+        )
+    {
+        return transfer_embedded_release_with_observer(
+            probe,
+            mounter,
+            http,
+            verifier,
+            store,
+            &job.release_id,
+            Some(job_id),
+            observer,
+        );
+    }
     if !matches!(
         job.state,
-        JobState::Paused | JobState::Failed | JobState::Downloading | JobState::Preflight
+        JobState::Paused
+            | JobState::Failed
+            | JobState::Downloading
+            | JobState::Preflight
+            | JobState::Verifying
     ) {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
@@ -1439,12 +1536,15 @@ pub fn resume_job_with_observer(
     job.compatibility_evidence_ids.clear();
     job.secure_boot_support = Some(CompatibilitySupport::Untested);
     job.generated_image_name = None;
+    if job.source_url_fetch.is_empty() {
+        return Err(VelruError::new(ErrorCode::PolicyRejected,"Temporary download link discarded. Obtain a fresh Microsoft link to start a new download."));
+    }
     job.source_url_redacted = redact_url_for_log(&job.source_url_fetch);
     let policy = url_policy_override.unwrap_or(UrlPolicy::StrictPublicHttps);
     validate_url(&job.source_url_fetch, &policy)?;
 
     execute_job_transfer_and_publish_with_observer(
-        probe, store, http, &session, &mount, &mut job, &policy, observer,
+        probe, mounter, store, http, &session, &mount, &mut job, &policy, observer,
     )
 }
 
@@ -1604,6 +1704,7 @@ impl DownloadSink for DurableCheckpointSink<'_> {
 #[allow(clippy::too_many_arguments)]
 fn execute_job_transfer_and_publish_with_observer(
     probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
     store: &dyn DurableUsbStore,
     http: &dyn HttpDownloadPort,
     session: &VerifiedUsbSession,
@@ -1615,6 +1716,7 @@ fn execute_job_transfer_and_publish_with_observer(
     let mut budget = MAX_AUTO_STREAM_RETRIES;
     execute_job_transfer_and_publish_with_budget(
         probe,
+        mounter,
         store,
         http,
         session,
@@ -1630,6 +1732,7 @@ fn execute_job_transfer_and_publish_with_observer(
 #[allow(clippy::too_many_arguments)]
 fn execute_job_transfer_and_publish_with_budget(
     probe: &dyn DeviceProbe,
+    mounter: &dyn UsbMountPort,
     store: &dyn DurableUsbStore,
     http: &dyn HttpDownloadPort,
     session: &VerifiedUsbSession,
@@ -1653,6 +1756,41 @@ fn execute_job_transfer_and_publish_with_budget(
             job.durable_offset = on_disk;
             job.updated_at_unix = now_unix_secs();
             persist_job(store, &active_session, mount, job)?;
+        }
+        // A fully durable curated staging file needs verification, never Range: bytes=size-.
+        if on_disk > 0
+            && job.expected_size == Some(on_disk)
+            && job.durable_offset == on_disk
+            && job.expected_sha256.is_some()
+        {
+            active_session = revalidate_usb_session(&active_session, &probe.inventory()?)?;
+            job.state = JobState::Verifying;
+            persist_job(store, &active_session, mount, job)?;
+            let mut snapshot = TransferProgressSnapshot {
+                job_id: Some(job.job_id.clone()),
+                stage: TransferStage::Verifying,
+                live_bytes: on_disk,
+                durable_bytes: on_disk,
+                expected_total: Some(on_disk),
+                attempt: job.attempts,
+                ..Default::default()
+            };
+            if let Some(o) = observer {
+                o.update(snapshot.clone())
+            }
+            let receipt = publish_verified_image(
+                store,
+                &active_session,
+                mount,
+                job,
+                now_unix_secs(),
+                CrashInjectionPoint::None,
+            )?;
+            snapshot.stage = TransferStage::Ready;
+            if let Some(o) = observer {
+                o.update(snapshot)
+            }
+            return Ok((job.clone(), receipt));
         }
         let plan = plan_resume(job, on_disk);
         let requested_offset = match &plan {
@@ -1694,6 +1832,13 @@ fn execute_job_transfer_and_publish_with_budget(
             obs.update(initial_snap.clone());
         }
 
+        // Existing staging bytes already occupy disk space. Reserve headroom
+        // for receipts, checkpoints and the filesystem even without Content-Length.
+        let max_total = mounter
+            .free_bytes(mount.mountpoint())?
+            .saturating_add(on_disk)
+            .saturating_sub(DEFAULT_USB_RESERVE_BYTES)
+            .min(MAX_CUSTOM_IMAGE_BYTES);
         let raw_sink = store.open_staging_sink(&active_session, mount, &job.staging_rel_path)?;
         let mut sink = DurableCheckpointSink {
             inner: raw_sink,
@@ -1713,10 +1858,14 @@ fn execute_job_transfer_and_publish_with_budget(
             policy,
             &plan,
             expected_size,
-            MAX_CUSTOM_IMAGE_BYTES,
+            max_total,
             on_disk,
             &mut sink,
-        );
+        ).map_err(|err| {
+            if max_total < MAX_CUSTOM_IMAGE_BYTES && err.code==ErrorCode::PolicyRejected && err.message.starts_with("Download exceeded max cap") {
+                VelruError::new(ErrorCode::StorageFull, "Not enough USB space for this image and the safety reserve. Free space in Library.")
+            }else{err}
+        });
         let mut snap = sink.snapshot.clone();
         let cancelled = sink.is_cancelled();
         drop(sink);
@@ -1875,7 +2024,12 @@ pub fn cancel_job(
 ) -> Result<JobRecord, VelruError> {
     let (session, mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
     let mut job = load_checkpoint(store, &session, &mount, job_id)?;
-    if matches!(job.state, JobState::Publishing | JobState::Ready) {
+    // A late cancel must never remove a committed image or trigger a long hash
+    // on a short control request. Only verification/recovery can assert integrity.
+    if job.state == JobState::Ready {
+        return Ok(job);
+    }
+    if job.state == JobState::Publishing {
         return Err(VelruError::new(
             ErrorCode::PolicyRejected,
             format!("Cannot cancel job {} in state {:?}", job_id, job.state),
@@ -2079,7 +2233,22 @@ pub fn reconcile_usb_state(
                 changed = true;
             }
             if let Some(jid) = &item.job_id {
-                if let Some(j) = jobs.iter().find(|j| j.job_id == *jid) {
+                if let Some(j) = jobs
+                    .iter()
+                    .find(|j| j.job_id == *jid && j.release_id == item.release_id)
+                {
+                    if j.state == JobState::Ready
+                        && !matches!(
+                            item.status,
+                            QueueItemStatus::Completed | QueueItemStatus::Skipped
+                        )
+                    {
+                        let exact = load_checkpoint(store, &session, &mount, jid)?;
+                        completed_job(store, &session, &mount, exact)?;
+                        item.status = QueueItemStatus::Completed;
+                        item.error_message = None;
+                        changed = true;
+                    }
                     if item.durable_offset != j.durable_offset {
                         item.durable_offset = j.durable_offset;
                         changed = true;
@@ -2719,6 +2888,7 @@ fn allocate_unique_job_id(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedTransferClaim {
+    pub usb: crate::model::UsbIdentity,
     pub item_id: String,
     pub release_id: String,
     pub job_id: String,
@@ -2788,6 +2958,7 @@ pub fn claim_next_queued_download(
     }
 
     Ok(Some(QueuedTransferClaim {
+        usb: session.identity().clone(),
         item_id,
         release_id,
         job_id: exact_job_id,
@@ -2833,11 +3004,35 @@ pub fn finish_queued_job_step(
     res: Result<(JobRecord, ImageReceipt), VelruError>,
 ) -> Result<(DownloadQueue, JobRecord, ImageReceipt), VelruError> {
     let (fresh_session, fresh_mount) = ensure_verified_usb_mount(probe, mounter, true, true)?;
+    if fresh_session.identity() != &claim.usb {
+        return Err(VelruError::new(
+            ErrorCode::UsbRemoved,
+            "USB identity changed during queue transfer",
+        ));
+    }
     let mut latest = read_queue_on_mount(store, &fresh_session, &fresh_mount)?;
-    let cur_idx = latest
-        .items
-        .iter()
-        .position(|it| it.item_id == claim.item_id);
+    let cur_idx = latest.items.iter().position(|it| {
+        it.item_id == claim.item_id
+            && it.release_id == claim.release_id
+            && it.job_id.as_deref() == Some(claim.job_id.as_str())
+    });
+    if cur_idx.is_none() {
+        return Err(VelruError::new(
+            ErrorCode::RecoveryRequired,
+            "Queue claim changed during transfer",
+        ));
+    }
+    if let Ok((job, receipt)) = &res {
+        if job.job_id != claim.job_id
+            || job.release_id != claim.release_id
+            || !matches_ready_receipt(job, receipt)
+        {
+            return Err(VelruError::new(
+                ErrorCode::RecoveryRequired,
+                "Completion does not match queue claim",
+            ));
+        }
+    }
 
     match res {
         Ok((job, receipt)) => {
@@ -2855,7 +3050,9 @@ pub fn finish_queued_job_step(
                 read_json_dir_entries(store, &fresh_session, &fresh_mount, "state/jobs")
                     .unwrap_or_default();
             // Look up ONLY the exact bound job_id — never fall back to a sibling job for the same release.
-            let matching_job = jobs.iter().find(|j| j.job_id == claim.job_id);
+            let matching_job = jobs
+                .iter()
+                .find(|j| j.job_id == claim.job_id && j.release_id == claim.release_id);
             if let Some(i) = cur_idx {
                 latest.items[i].status = if err.code == ErrorCode::CommitInterrupted {
                     QueueItemStatus::Paused

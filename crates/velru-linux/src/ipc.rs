@@ -721,8 +721,17 @@ impl LinuxHelperServer {
                         },
                     };
 
-                    let mut output = FrameIo { socket: &stream, start: arrived, budget: config.io_timeout, cancelled: None };
-                    let _ = write_framed_json(&mut output, &response);
+                    // Dispatch may include hours of streaming. Bound the reply independently
+                    // of ingress and admission, with one deadline for the entire frame.
+                    let mut output = FrameIo { socket: &stream, start: Instant::now(), budget: config.io_timeout, cancelled: None };
+                    if let Err(error)=write_framed_json(&mut output, &response) {
+                        let job = match &response {
+                            HelperResponseEnvelope::Ok {payload: HelperPayload::TransferResult{job,..}|HelperPayload::QueueStep{job:Some(job),..},..} => Some(job.job_id.as_str()),
+                            _=>None
+                        };
+                        let id=job.filter(|s|velru_core::ipc::validate_opaque_id(s,"job_id").is_ok()).unwrap_or("-");
+                        eprintln!("velrud reply lost job={id} elapsed_ms={} error={}",arrived.elapsed().as_millis(),error.code.label());
+                    }
                 });
                 if worker.is_err() {
                     eprintln!("velrud: cannot start connection worker");
@@ -914,7 +923,17 @@ impl LinuxHelperClient {
             }
         };
         write_framed_json(&mut frame, &env).map_err(classify)?;
-        let resp_bytes = read_framed_bytes(&mut frame).map_err(classify)?;
+        let resp_bytes = read_framed_bytes(&mut frame).map_err(|error| {
+            let mut e = classify(error);
+            if matches!(e.code, ErrorCode::Io | ErrorCode::NetworkTimeout) {
+                e.message = format!(
+                    "Helper reply missing after dispatch ({} ms). Outcome unknown. {}",
+                    started.elapsed().as_millis(),
+                    e.message
+                );
+            }
+            e
+        })?;
         let resp: HelperResponseEnvelope = serde_json::from_slice(&resp_bytes).map_err(|e| {
             VelruError::new(ErrorCode::Io, format!("Invalid helper response JSON: {e}"))
         })?;

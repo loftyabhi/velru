@@ -78,6 +78,10 @@ export global AppData {
     // Header & status bar
     in-out property <string> session-badge: "HOST PREVIEW · FAIL-CLOSED";
     in-out property <string> footer-note: "Read-only inspection · no verified USB";
+    in-out property <string> clock-label: "– –:– –";
+    in-out property <string> clock-status: "Waiting for clock";
+    in-out property <string> clock-zone: "System";
+    in-out property <bool> clock-12h: false;
     in-out property <string> network-state: "Ethernet";
     in-out property <string> operation;
     in-out property <bool> toast-error;
@@ -106,6 +110,9 @@ export global AppData {
     in-out property <bool> catalogue-busy;
     in-out property <bool> windows-import;
     in-out property <bool> windows-licensed;
+    in-out property <bool> windows-online;
+    in-out property <int> windows-version;
+    in-out property <string> windows-url;
     in-out property <string> local-digest;
     in-out property <string> catalogue-notice: "Embedded signed fixture catalogue · Verify USB before writing.";
     in-out property <string> catalogue-notice-tone: "info"; // info | warn | bad
@@ -248,6 +255,7 @@ export global AppLogic {
     callback confirm-power();
     callback open-wifi-modal();
     callback refresh-network();
+    callback sync-time();
     callback connect-wifi-ssid(string);
     callback confirm-wifi-modal();
     callback close-modal();

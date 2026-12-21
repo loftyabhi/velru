@@ -21,10 +21,15 @@ def check():
     age = now - dt.datetime.fromisoformat(data["as_of"])
     if not dt.timedelta(0) <= age < dt.timedelta(hours=48):
         raise ValueError("stale snapshot")
-    for path, marker in [("", b"One USB. Every supported OS."), ("", b"dl-box"), ("drive.svg", b"<svg"),
+    for path, marker in [("", b"One USB. Every supported OS."), ("", b"dl-box"),
+                         ("", b'rel="canonical"'), ("", b"og:image"), ("", b"application/ld+json"),
+                         ("drive.svg", b"<svg"), ("logo.svg", b"<svg"), ("favicon.svg", b"<svg"),
+                         ("favicon.ico", b"\x00\x00\x01\x00"), ("og-image.png", b"\x89PNG"),
+                         ("site.webmanifest", b"Velru"), ("robots.txt", b"Sitemap:"),
+                         ("sitemap.xml", b"loftyabhi.site/velru/"), ("llms.txt", b"# Velru"),
                          ("status.js", b"Stale snapshot"), ("style.css", b"@media")]:
         with urlopen(Request(site + path, headers={"User-Agent": AGENT}), timeout=10) as r:
-            if r.status != 200 or marker not in r.read(32768):
+            if r.status != 200 or marker not in r.read(65536):
                 raise ValueError(f"invalid asset {path}")
 
 

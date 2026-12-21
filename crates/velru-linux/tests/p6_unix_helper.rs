@@ -751,7 +751,8 @@ fn issue_33_helper_pause_queue_does_not_block_behind_stalled_transfer() {
         allowed_uids: vec![current_effective_uid()],
         socket_gid: None,
         socket_mode: 0o600,
-        io_timeout: Duration::from_secs(10),
+        // #42 The transfer below intentionally outlives a frame budget.
+        io_timeout: Duration::from_millis(500),
         max_requests: Some(15),
     };
     let listener_sock = LinuxHelperServer::bind_listener(&cfg).unwrap();
@@ -1336,4 +1337,25 @@ fn issue_38_partial_response_does_not_restart_client_deadline() {
     assert!(start.elapsed() < Duration::from_millis(550));
     server.join().unwrap();
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_42_short_reply_preserves_unknown_outcome() {
+    for reply in [&[][..], &[0, 0], &[0, 0, 0, 8, b'a']] {
+        let dir = unique_dir("short-response");
+        let sock = dir.join("helper.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            velru_core::ipc::read_framed_bytes(&mut peer).unwrap();
+            peer.write_all(reply).unwrap();
+        });
+        let err = LinuxHelperClient::new(sock)
+            .call(HelperRequest::QueueRunNext)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Io);
+        assert!(err.message.contains("Outcome unknown") && err.message.contains("UnexpectedEof"));
+        server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

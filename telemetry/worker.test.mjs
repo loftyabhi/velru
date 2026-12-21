@@ -96,7 +96,8 @@ const eventV2 = (i, extra = {}) => ({
   ...extra,
 });
 const get = async (env) => (await worker.fetch(new Request(base + "stats"), env)).json();
-const getV2 = async (env) => (await worker.fetch(new Request(baseV2 + "stats"), env)).json();
+const getV2Res = (env) => worker.fetch(new Request(baseV2 + "stats"), env);
+const getV2 = async (env) => (await getV2Res(env)).json();
 
 test("only exact, bounded payloads reach D1", async () => {
   for (const body of [
@@ -212,20 +213,23 @@ test("v2 rejects PII/unknown keys, deduplicates idempotent events, protects admi
     .prepare("INSERT OR REPLACE INTO flash_hist VALUES (?,'usb3','linux',60000,20,840000)")
     .run(curMonth);
 
-  // Boot compatibility: < 5 stays private on /v2/stats, >= 5 promoted permanently and survives scheduled() cleanup.
-  for (let n = 100; n < 104; n++) {
+  // Boot compatibility: exposed dynamically from >= 1 verified boot (matching admin panel) and survives scheduled() cleanup.
+  assert.equal(
+    (await sendV2(env, eventV2(100, { kind: "boot", source: "launcher", release_id: "ubuntu-24.04.4-desktop-amd64", durations_ms: undefined }))).status,
+    204
+  );
+  const firstBootRes = await getV2Res(env);
+  assert.equal(firstBootRes.headers.get("Access-Control-Allow-Origin"), "*");
+  const firstBoot = await firstBootRes.json();
+  assert.equal(firstBoot.boot_compatibility["ubuntu-24.04.4-desktop-amd64"].uefi, 1);
+  assert.equal(firstBoot.boot_compatibility["ubuntu-24.04.4-desktop-amd64"].secure_boot_strict, 1);
+
+  for (let n = 101; n < 105; n++) {
     assert.equal(
       (await sendV2(env, eventV2(n, { kind: "boot", source: "launcher", release_id: "ubuntu-24.04.4-desktop-amd64", durations_ms: undefined }))).status,
       204
     );
   }
-  const belowThreshold = await getV2(env);
-  assert.deepEqual(belowThreshold.boot_compatibility, {});
-
-  assert.equal(
-    (await sendV2(env, eventV2(105, { kind: "boot", source: "launcher", release_id: "ubuntu-24.04.4-desktop-amd64", durations_ms: undefined }))).status,
-    204
-  );
 
   const populated = await getV2(env);
   assert.equal(populated.flashes, 26);
@@ -420,14 +424,16 @@ test("maintainer panel loads, edits, reviews and signs the exact Worker draft", 
   const elements = Object.fromEntries(Array.from(read("../admin/index.html").matchAll(/\bid="([^"]+)"/g),m=>[m[1],element()]));
   const ui = id => elements[id];
   runInNewContext(read("../admin/admin.js"), {
-    location:{origin:config.ADMIN_ORIGIN}, URL,
+    location:{origin:config.ADMIN_ORIGIN}, URL, AbortSignal,
     document:{getElementById:ui,createElement:element,querySelectorAll:()=>[]},
     fetch:async (url,options)=>{
       if (new URL(url).origin === "https://api.github.com") {
         assert.equal(options.credentials, "omit");
-        return url.includes("/issues?") ? Response.json([
-          {number:3, title:"PR", pull_request:{}}, {number:2, title:"Issue"}
-        ]) : new Response(null, {status:403});
+        if(url.includes("/actions/runs?"))return Response.json({workflow_runs:[{name:"Build",run_number:4,head_sha:"abcdef0123",status:"queued",updated_at:"now"}]});
+        if(url.includes("/issues?"))return Response.json(url.endsWith("&page=2")?
+          [{number:2,title:"duplicate"},{number:111,title:"Second page"}]:
+          [{number:100,title:"PR",pull_request:{}},...Array.from({length:99},(_,i)=>({number:i+1,title:"Issue"}))]);
+        return new Response(null,{status:403});
       }
       assert.equal(new URL(url).origin,config.ADMIN_ORIGIN);
       assert.equal(options.headers?.authorization,undefined);
@@ -436,7 +442,13 @@ test("maintainer panel loads, edits, reviews and signs the exact Worker draft", 
   });
   await ui("btn-refresh-gh").click();
   assert.match(ui("gh-releases").textContent,/403/);
-  assert.deepEqual(ui("gh-issues").children.map(el=>el.textContent),["#2 Issue"]);
+  assert.equal(ui("gh-issues").children.length,99);
+  assert.equal(ui("gh-more").hidden,false);
+  await ui("gh-more").click();
+  assert.equal(ui("gh-issues").children.length,100);
+  assert.equal(ui("gh-issues").children.at(-1).textContent,"#111 Second page");
+  assert.equal(ui("gh-more").hidden,true);
+  assert.match(ui("gh-runs").children[0].textContent,/queued/);
   env.sql.exec(`
     INSERT INTO totals VALUES ('2026-12-13',4,1,1,1);
     INSERT INTO totals_v2 VALUES ('2026-12-14','launcher','session',7,1,1);

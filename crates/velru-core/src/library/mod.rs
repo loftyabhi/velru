@@ -276,6 +276,25 @@ pub fn persist_job(
 ) -> Result<(), VelruError> {
     let rel = format!("state/jobs/{}.json", job.job_id);
     validate_managed_rel_path(&rel)?;
+    // Microsoft download URLs contain temporary authorization tokens. Keep
+    // those in memory only, never in removable-drive checkpoint metadata.
+    let mut public_job;
+    let job = if job.release_id.starts_with("custom-url-")
+        && url::Url::parse(&job.source_url_fetch).is_ok_and(|u| {
+            u.query().is_some()
+                && u.host_str().is_some_and(|h| {
+                    h.ends_with(".microsoft.com")
+                        || h == "software-download.microsoft.com.edgekey.net"
+                })
+        }) {
+        public_job = job.clone();
+        public_job.source_url_redacted = crate::policy::redact_url_for_log(&job.source_url_fetch);
+        public_job.source_url_fetch.clear();
+        public_job.error_message = None;
+        &public_job
+    } else {
+        job
+    };
     let bytes = serde_json::to_vec_pretty(job)
         .map_err(|e| VelruError::new(ErrorCode::Io, format!("Serialize job failed: {e}")))?;
     store.write_atomic_fsync(session, mount, &rel, &bytes)

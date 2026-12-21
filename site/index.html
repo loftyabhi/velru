@@ -3,17 +3,74 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Velru is an open-source launcher for downloading, verifying and booting operating system images from one reusable USB drive.">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
-  <meta name="referrer" content="no-referrer">
   <title>Velru — One USB. Every supported OS.</title>
+  <meta name="description" content="Velru is an open-source multi-OS USB installer for downloading, cryptographically verifying, and booting Linux and user-supplied Windows images from one reusable drive.">
+  <meta name="keywords" content="Velru, multi-OS USB, bootable USB, Ventoy, Linux USB installer, open source, Debian Live, Ubuntu, Fedora, Linux Mint, SHA-256, OpenPGP, UEFI, Legacy BIOS, Secure Boot">
+  <meta name="author" content="loftyabhi">
+  <meta name="robots" content="index, follow, max-image-preview:large">
+  <meta name="theme-color" content="#11685c">
+  <link rel="canonical" href="https://loftyabhi.site/velru/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="https://loftyabhi.site/velru/llms.txt">
+  <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon-32x32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="site.webmanifest">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Velru">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="Velru — One USB. Every supported OS.">
+  <meta property="og:description" content="Keep multiple verified OS installers on one reusable USB drive. Built on Ventoy, Debian Live, Rust, and Slint.">
+  <meta property="og:url" content="https://loftyabhi.site/velru/">
+  <meta property="og:image" content="https://loftyabhi.site/velru/og-image.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Velru logo and tagline: One USB. Every supported OS.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Velru — One USB. Every supported OS.">
+  <meta name="twitter:description" content="Open-source multi-OS live USB installer with a signed catalogue, SHA-256 verification, and dynamic boot compatibility.">
+  <meta name="twitter:image" content="https://loftyabhi.site/velru/og-image.png">
+  <meta name="twitter:image:alt" content="Velru logo and tagline: One USB. Every supported OS.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; manifest-src 'self'; connect-src 'self' https://velru-telemetry.loftyabhi.site; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
   <link rel="stylesheet" href="style.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "name": "Velru",
+        "url": "https://loftyabhi.site/velru/",
+        "description": "Open-source multi-OS live USB installer for downloading, verifying and booting operating system images from one reusable USB drive."
+      },
+      {
+        "@type": "SoftwareApplication",
+        "name": "Velru",
+        "applicationCategory": "UtilitiesApplication",
+        "operatingSystem": "Linux, Windows",
+        "url": "https://loftyabhi.site/velru/",
+        "downloadUrl": "https://loftyabhi.site/velru/#download",
+        "codeRepository": "https://github.com/loftyabhi/velru",
+        "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "image": "https://loftyabhi.site/velru/og-image.png",
+        "description": "Open-source launcher for downloading, verifying and booting operating system images from one reusable USB drive.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    ]
+  }
+  </script>
   <script src="gallery.js" defer></script>
   <script src="status.js" defer></script>
 </head>
 <body>
 <header>
-  <a class="brand" href="./" aria-label="Velru home"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5h5l4 9 4-9h5l-9 15z"/></svg>velru</a>
+  <a class="brand" href="./" aria-label="Velru home"><img class="brand-logo" src="logo.svg" width="36" height="36" alt=""><span>velru</span></a>
   <nav aria-label="Main"><a href="#download">Download</a><a href="#screenshots">Screenshots</a><a href="#support">Compatibility</a><a href="#stats">Stats</a><a href="#privacy">Privacy</a><a class="repo" href="https://github.com/loftyabhi/velru">GitHub ↗</a></nav>
 </header>
 <main>
@@ -91,7 +148,7 @@
     <label for="os-filter">Find an OS or edition</label>
     <input id="os-filter" type="search" placeholder="Search images" autocomplete="off">
     <span id="os-results" role="status"></span>
-    <p>These results combine maintainer virtual-machine verification with permanent launcher-confirmed boot compatibility (&ge; 5 reports per firmware mode). A dash means the boot mode hasn’t been verified yet. Secure Boot may require enrolling the Ventoy key on first use.</p>
+    <p>These results combine maintainer virtual-machine verification with permanent launcher-confirmed boot compatibility recorded in the Velru Control Center. Counts update from the live telemetry API and hourly snapshot. A dash means the boot mode hasn’t been verified yet. Secure Boot may require enrolling the Ventoy key on first use.</p>
     <div class="scroll" tabindex="0" role="region" aria-label="Boot test results"><table>
       <thead><tr><th scope="col">OS image</th><th scope="col">UEFI</th><th scope="col">Legacy BIOS</th><th scope="col">Strict Secure Boot</th></tr></thead>
       <tbody id="os-list"><!-- matrix --></tbody>
@@ -102,13 +159,13 @@
   <section id="stats">
     <h2>Project activity</h2>
     <div id="metrics"><!-- metrics --></div>
-    <p>Package downloads come from GitHub. Rolling 30-day activity includes voluntary reports only. Metrics below 20 remain private, while boot compatibility accumulates permanently once 5 reports pass verification.</p>
+    <p>Package downloads come from GitHub. Rolling 30-day activity includes voluntary reports only. Activity metrics below 20 remain private, while permanent boot compatibility updates dynamically as verified launcher boot reports are recorded.</p>
     <small id="fresh"><!-- freshness --></small>
     <noscript>Check the snapshot date. Data older than 48 hours is stale.</noscript>
   </section>
   <section id="privacy">
     <h2>Privacy</h2>
-    <p>Velru works without an account. In the USB creator, anonymous hardware, timing benchmark, and scrubbed error diagnostics are pre-selected and can be unchecked before creating the drive. This site uses no tracking cookies or visitor analytics.</p>
+    <p>Velru works without an account. In the USB creator, anonymous hardware, timing benchmark, and scrubbed error diagnostics are off by default. You can enable sharing before creating the drive. This site uses no tracking cookies or visitor analytics.</p>
     <details><summary>What can Velru send?</summary>
       <p>When automatic reporting is enabled, the USB creator and live launcher send non-identifying events containing hardware classes (CPU model/vendor, GPU driver/PCI ID, motherboard vendor/model, RAM bucket, storage type, USB bus speed), host OS version, step timings, and sanitized error codes/stages. IP addresses, MAC addresses, disk/USB serial numbers, Wi-Fi SSIDs, usernames, home paths, and custom URLs are never collected.</p>
       <p>Cloudflare handles network routing in transit. Velru stores a SHA-256 event-ID digest with the UTC day in D1 for deduplication (expired within 29 days), aggregate hardware/benchmark rollups, and scrubbed error counts for up to four months. Public stats on this site withhold every count below 20.</p>
@@ -117,6 +174,6 @@
     </details>
   </section>
 </main>
-<footer><strong>velru</strong><a href="https://github.com/loftyabhi/velru/blob/main/docs/REMAINING_WORK_ROADMAP.md">Roadmap</a><a href="https://github.com/loftyabhi/velru/blob/main/THIRD_PARTY_NOTICES.md">Licences</a><a href="https://github.com/loftyabhi/velru/blob/main/SECURITY.md">Security</a></footer>
+<footer><a class="footer-brand" href="./" aria-label="Velru home"><img src="logo.svg" width="26" height="26" alt=""><strong>velru</strong></a><a href="https://github.com/loftyabhi/velru/blob/main/docs/REMAINING_WORK_ROADMAP.md">Roadmap</a><a href="https://github.com/loftyabhi/velru/blob/main/THIRD_PARTY_NOTICES.md">Licences</a><a href="https://github.com/loftyabhi/velru/blob/main/SECURITY.md">Security</a><a href="llms.txt">llms.txt</a><a href="sitemap.xml">Sitemap</a></footer>
 </body>
 </html>

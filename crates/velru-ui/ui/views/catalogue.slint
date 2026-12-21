@@ -124,7 +124,7 @@ export component CatalogueView inherits VerticalLayout {
             clicked => {
                 AppLogic.open-local-import-modal();
                 AppData.windows-import = true;
-                AppData.modal-title = "Import Windows from your own media";
+                AppData.windows-online = true; AppData.modal-title = "Windows installation media";
             }
         }
     }

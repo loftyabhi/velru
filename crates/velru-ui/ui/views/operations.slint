@@ -398,6 +398,34 @@ export component SettingsView inherits VerticalLayout {
                 Rectangle { height: 1px; background: Theme.hairline; }
                 StatRow { label: AppData.localized("Language", "Sprache", "Langue", "भाषा"); value: AppData.language; }
                 StatRow { label: "Keyboard"; value: AppData.keyboard; show-divider: false; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ComboBox {
+                        model: ["System", "UTC", "Asia/Kolkata", "Asia/Tokyo", "Asia/Shanghai", "Europe/London", "Europe/Berlin", "America/New_York", "America/Chicago", "America/Los_Angeles", "Australia/Sydney", "Africa/Johannesburg", "America/Sao_Paulo"];
+                        current-value <=> AppData.clock-zone;
+                        selected(zone) => { AppData.clock-zone = zone; }
+                    }
+                    VelruButton {
+                        label: AppData.clock-12h ? "12 hour" : "24 hour";
+                        clicked => { AppData.clock-12h = !AppData.clock-12h; }
+                    }
+                }
+                if AppData.live-helper: HorizontalLayout {
+                    spacing: 8px;
+                    VelruButton {
+                        label: "Sync system time";
+                        enabled: AppData.network-state != "Offline" && !AppData.network-busy && !AppData.catalogue-busy;
+                        clicked => { AppLogic.sync-time(); }
+                    }
+                    Text {
+                        text: "Contacts time.cloudflare.com once using authenticated network time. Leaves the hardware clock unchanged.";
+                        vertical-alignment: center;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                        font-size: 12px;
+                    }
+                }
+                Text { text: AppData.clock-status; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
 
                 HorizontalLayout {
                     spacing: 9px;

@@ -22,7 +22,7 @@ P9–P17 record implementation milestones and verification boundaries. See [P14 
 
 - [x] **P11-01 — Critical:** Provisioned OpenPGP root + delegated release signing keys ([`KEY_CEREMONY.md`](KEY_CEREMONY.md), public bundle committed in [`catalogue/`](../catalogue/), delegated signing secret stored in GitHub Actions `VELRU_SIGNING_KEY_ARMOR`).
 - [x] **P11-02 — High:** Finalized `GPL-3.0-only` [`LICENSE`](../LICENSE), [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md), and Linux/Windows CycloneDX 1.5 SBOMs (`tools/p8/audit-and-sbom.py`).
-- [x] **P11-03 — High:** Unified [`p8-release.yml`](../.github/workflows/p8-release.yml) builds Linux packages, graphical Debian Live ISO, Windows ZIP, SBOMs, auto-bumps version on new main changes, signs `SHA256SUMS` + `velru-release-manifest.json`, and publishes GitHub Releases.
+- [x] **P11-03 — High:** Unified [`release.yml`](../.github/workflows/release.yml) builds Linux packages, graphical Debian Live ISO, Windows ZIP, SBOMs, auto-bumps version on new main changes, signs `SHA256SUMS` + `velru-release-manifest.json`, and publishes GitHub Releases.
 
 ## P12 — Optional telemetry and public project website
 
@@ -38,5 +38,5 @@ P9–P17 record implementation milestones and verification boundaries. See [P14 
 
 - [x] Signed catalogue lookup/refresh/expiry checks, mirror retries, receipt-bound deletion, and strict Secure Boot handoff gating.
 - [x] **P14 One-click Flasher & ISO updates:** [`velru-flasher`](../crates/velru-flasher/src/engine.rs) checks GitHub Releases against the embedded OpenPGP trust root, downloads newer verified Launcher ISOs instead of reusing stale cached versions, and applies Flasher + ISO updates in one click.
-- [x] **P17 Expanded telemetry & dynamic boot compatibility:** PII-free hardware/benchmark/error rollups (`flasher` + `launcher`), pre-checked Flasher opt-out checkbox persisted in `state/telemetry.json`, 30s launcher background flush, client/server deduplication, permanent `boot_compatibility` (`>= 5` reports), rolling 30-day `/v2/stats` (`k >= 20` suppression with `Private (<20)` site placeholders), and `ADMIN_TOKEN`-protected `/v2/admin/telemetry` deployed on Cloudflare Workers + D1.
+- [x] **P17 Expanded telemetry & dynamic boot compatibility:** PII-free hardware/benchmark/error rollups (`flasher` + `launcher`), initially unchecked Flasher opt-out checkbox persisted in `state/telemetry.json`, 30s launcher background flush, client/server deduplication, permanent `boot_compatibility` (`>= 5` reports), rolling 30-day `/v2/stats` (`k >= 20` suppression with `Private (<20)` site placeholders), and `ADMIN_TOKEN`-protected `/v2/admin/telemetry` deployed on Cloudflare Workers + D1.
 - [ ] **Open final validation:** Re-run graphical P10/CI checks on release commit, verify live Windows USB provisioning, complete multi-distribution VM installs, and run physical multi-hardware tests before `v1.0.0`.

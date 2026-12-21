@@ -1,5 +1,5 @@
 #!/bin/sh
-# Live QEMU guest verification of P8 graphical ISO (P10-03):
+# Live QEMU guest verification of graphical ISO (P10-03):
 # - Verifies velrud.service active + restricted /run/velru/helper.sock (0660 root)
 # - Verifies non-root X11/Openbox/velru-ui autostart (PID running as non-root user)
 # - Runs non-root velru CLI & local ISO verification checks via helper IPC
@@ -54,6 +54,17 @@ done
 pgrep -x velru-ui >/dev/null
 ui_uid=$(ps -eo uid,comm | awk '$2 == "velru-ui" {print $1; exit}')
 test "$ui_uid" = "1000"
+
+# Exercise Firefox as the live user inside the assembled image, without network.
+test "$(systemctl is-enabled chrony.service || true)" = masked
+test "$(systemctl is-enabled systemd-timesyncd.service || true)" = masked
+test -e /etc/chrony/velru.conf
+/usr/sbin/chronyd -p -f /etc/chrony/velru.conf | grep -q 'time.cloudflare.com iburst nts'
+ff_dir=$(mktemp -d)
+chown 1000 "$ff_dir"
+timeout 75 runuser -u "$(id -nu 1000)" -- env HOME="$ff_dir" /usr/bin/firefox-esr \
+    --headless --no-remote --profile "$ff_dir" --screenshot "$ff_dir/boot.png" 'data:text/html,Velru%20ISO%20browser'
+test -s "$ff_dir/boot.png"
 
 # 3. Verify unprivileged live user can execute helper IPC flows without sudo
 p10_check /tmp/p10-doctor.json doctor

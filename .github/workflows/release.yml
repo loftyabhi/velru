@@ -928,7 +928,7 @@ jobs:
           truncate -s 128M nvme.raw
           parted -s nvme.raw mklabel msdos mkpart primary ext4 1MiB 120MiB
           sha256sum sata.raw nvme.raw > internal-before.sha256
-      - name: Boot graphical P8 ISO in QEMU and check internal disk invariance
+      - name: Boot graphical launcher ISO in QEMU and check internal disk invariance
         run: |
           cd "$RUNNER_TEMP/p10vm"
           python3 "$GITHUB_WORKSPACE/tools/p10/probe-p10-vm.py" \
@@ -1078,19 +1078,32 @@ jobs:
       - name: Generate Windows CycloneDX 1.5 SBOM & license check
         run: python tools/p8/audit-and-sbom.py --target x86_64-pc-windows-msvc --sbom-out dist/windows/velru-windows-sbom.cdx.json
       - name: Test and build Windows USB creator (locked)
+        env:
+          VELRU_SIGNER_SHA256: ${{ vars.VELRU_SIGNER_SHA256 }}
         shell: pwsh
         run: |
           $headSha = (git rev-parse HEAD).Trim()
           cargo test -p velru-core -p velru-flasher --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release -p velru-flasher --locked
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --target x86_64-pc-windows-msvc --release -p velru-flasher --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
           Set-Content -Path dist/windows/velru-windows.commit -Value $headSha -Encoding ascii
-          Copy-Item target/release/velru-flasher.exe dist/windows/velru-flasher.exe
+          Copy-Item target/x86_64-pc-windows-msvc/release/velru-flasher.exe dist/windows/velru-flasher.exe
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$dumpbin) { throw "MSVC dependency scanner missing" }
+          $imports = & $dumpbin.FullName /DEPENDENTS dist/windows/velru-flasher.exe
+          if ($LASTEXITCODE -ne 0 -or $imports -match '(?i)(vcruntime|msvcp14|concrt14|vcomp14).*\.dll') { throw "Windows runtime dependency check failed" }
           Copy-Item LICENSE dist/windows/LICENSE
           Copy-Item THIRD_PARTY_NOTICES.md dist/windows/THIRD_PARTY_NOTICES.md
-          Compress-Archive -Path dist/windows/velru-flasher.exe, dist/windows/LICENSE, dist/windows/THIRD_PARTY_NOTICES.md, dist/windows/velru-windows-sbom.cdx.json -DestinationPath dist/windows/velru-flasher-${{ needs.version.outputs.value }}-windows-x86_64.zip
+          python tools/ci/windows_package.py dist/windows/velru-flasher-${{ needs.version.outputs.value }}-windows-x86_64.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip = "dist/windows/velru-flasher-${{ needs.version.outputs.value }}-windows-x86_64.zip"
+          $params = @{ Archive = $zip; Sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash }
+          if ($env:VELRU_SIGNER_SHA256) { $params.SignerCertificateSha256 = $env:VELRU_SIGNER_SHA256 }
+          & ./tools/ci/test-windows-portable.ps1 @params
           Get-FileHash dist/windows/velru-flasher.exe, dist/windows/velru-flasher-${{ needs.version.outputs.value }}-windows-x86_64.zip -Algorithm SHA256 | Format-Table -AutoSize > dist/windows/SHA256SUMS.txt
       - id: package
         shell: bash

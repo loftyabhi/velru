@@ -107,6 +107,17 @@ pub trait HttpDownloadPort {
         max_bytes: usize,
     ) -> Result<Vec<u8>, VelruError>;
 
+    /// Optional HTTP Date is for the display clock only, never trust decisions.
+    fn fetch_with_date(
+        &self,
+        url: &str,
+        policy: &UrlPolicy,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, Option<String>), VelruError> {
+        self.fetch_bounded_bytes(url, policy, max_bytes)
+            .map(|bytes| (bytes, None))
+    }
+
     /// Stream an image transfer directly into `sink`.
     #[allow(clippy::too_many_arguments)]
     fn download_stream(

@@ -588,6 +588,8 @@ fn persisted_checkpoints_exclude_secrets_and_cannot_simulate_live_success() {
 
 #[derive(Default)]
 struct RecordingLiveState {
+    lose_reply: bool,
+    recovery_fault: Option<&'static str>,
     telemetry: velru_core::telemetry::TelemetryUsbState,
     sent: Vec<velru_core::telemetry::TelemetryEventV2>,
     snapshot: Option<SystemSnapshot>,
@@ -608,6 +610,8 @@ impl RecordingLiveBackend {
                 snapshot: Some(snap),
                 calls: Vec::new(),
                 fail_transfer: false,
+                lose_reply: false,
+                recovery_fault: None,
             }),
         }
     }
@@ -667,10 +671,20 @@ impl VelruBackend for RecordingLiveBackend {
         })
     }
     fn verify_image(&self, image_id: &str) -> Result<ImageReceipt, VelruError> {
-        StubBackend {
-            snapshot: self.snapshot()?,
+        let snapshot = self.snapshot()?;
+        if let Some(r) = snapshot
+            .library
+            .iter()
+            .find(|r| r.image_id == image_id && r.generated_name == format!("{image_id}.iso"))
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.calls.push("rehash".into());
+            if inner.recovery_fault == Some("hash") {
+                return Err(VelruError::new(ErrorCode::ImageHashMismatch, "Bad image"));
+            }
+            return Ok(r.clone());
         }
-        .verify_image(image_id)
+        StubBackend { snapshot }.verify_image(image_id)
     }
     fn prepare_boot_plan(
         &self,
@@ -1042,7 +1056,49 @@ impl VelruBackend for RecordingLiveBackend {
             it.job_id = Some(job.job_id.clone());
             it.durable_offset = job.durable_offset;
         }
-        Ok((snap.queue.clone(), Some((job, receipt))))
+        if g.lose_reply {
+            g.lose_reply = false;
+            let fault = g.recovery_fault;
+            let snap = g.snapshot.as_mut().unwrap();
+            let release = &snap
+                .catalogue
+                .iter()
+                .find(|r| r.0.release_id == rel_id)
+                .unwrap()
+                .0;
+            let mut job = job;
+            let mut receipt = receipt;
+            receipt.actual_sha256 = release.image.sha256.clone().unwrap();
+            receipt.size_bytes = release.image.size_bytes.unwrap();
+            receipt.generated_name =
+                velru_core::library::managed_image_filename(&rel_id, &receipt.actual_sha256)
+                    .unwrap();
+            receipt.image_id = receipt.generated_name.trim_end_matches(".iso").into();
+            job.generated_image_name = Some(receipt.generated_name.clone());
+            job.expected_sha256 = Some(receipt.actual_sha256.clone());
+            job.expected_size = Some(receipt.size_bytes);
+            job.durable_offset = receipt.size_bytes;
+            match fault {
+                Some("pause") => snap.queue.paused = true,
+                Some("receipt") => receipt.actual_sha256 = "0".repeat(64),
+                Some("changed-usb") => {
+                    snap.doctor.status.verified_usb.as_mut().unwrap().fs_uuid =
+                        Some("DIFFERENT".into())
+                }
+                _ => {}
+            }
+            snap.library.pop();
+            snap.library.push(receipt);
+            snap.jobs.push(job);
+            return Err(VelruError::new(
+                ErrorCode::Io,
+                "IPC response lost after dispatch",
+            ));
+        }
+        Ok((
+            g.snapshot.as_ref().unwrap().queue.clone(),
+            Some((job, receipt)),
+        ))
     }
     fn pause_active_transfer(&self) -> Result<(), VelruError> {
         self.inner
@@ -1758,6 +1814,24 @@ fn issue_24_restart_and_power_reject_overlap_and_never_replay_on_failure() {
 #[test]
 fn issue_33_ui_persistent_queue_runs_sequentially_and_supports_reorder_pause_discard() {
     init_testing();
+    run_two_queued(false, None);
+}
+
+#[test]
+fn issue_42_lost_reply_rechecks_saved_image_then_advances_once() {
+    init_testing();
+    run_two_queued(true, None);
+}
+
+#[test]
+fn issue_42_no_advance_on_pause_usb_swap_bad_receipt_or_bad_file() {
+    init_testing();
+    for fault in ["pause", "changed-usb", "receipt", "hash"] {
+        run_two_queued(true, Some(fault));
+    }
+}
+
+fn run_two_queued(lose_reply: bool, fault: Option<&'static str>) {
     let stub = StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline, 25_000_000_000);
     let r1 = stub.snapshot.catalogue[0].0.release_id.clone();
     let r2 = stub.snapshot.catalogue[1].0.release_id.clone();
@@ -1767,6 +1841,8 @@ fn issue_33_ui_persistent_queue_runs_sequentially_and_supports_reorder_pause_dis
     let logic = window.global::<AppLogic>();
     let data = window.global::<AppData>();
 
+    backend.inner.lock().unwrap().lose_reply = lose_reply;
+    backend.inner.lock().unwrap().recovery_fault = fault;
     // Start paused so we can queue two items and reorder cleanly before draining sequentially.
     logic.invoke_queue_pause_toggle();
     wait_for_queue(&ctrl);
@@ -1795,7 +1871,11 @@ fn issue_33_ui_persistent_queue_runs_sequentially_and_supports_reorder_pause_dis
     let start = Instant::now();
     while !data.get_job_state().is_empty() && data.get_job_state() != "none" {
         ctrl.poll_transfer();
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "fault {fault:?} state {}",
+            data.get_job_state()
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     let transfers: Vec<String> = backend
@@ -1803,12 +1883,28 @@ fn issue_33_ui_persistent_queue_runs_sequentially_and_supports_reorder_pause_dis
         .into_iter()
         .filter(|c| c.starts_with("transfer:"))
         .collect();
+    if let Some(fault) = fault {
+        assert_eq!(
+            transfers,
+            vec![format!("transfer:{r2}:resume=none")],
+            "fault {fault}"
+        );
+        assert_eq!(
+            backend.calls().iter().filter(|c| *c == "rehash").count(),
+            usize::from(matches!(fault, "pause" | "hash"))
+        );
+        return;
+    }
     assert_eq!(
         transfers,
         vec![
             format!("transfer:{r2}:resume=none"),
             format!("transfer:{r1}:resume=none"),
         ]
+    );
+    assert_eq!(
+        backend.calls().iter().filter(|c| *c == "rehash").count(),
+        usize::from(lose_reply)
     );
     logic.invoke_queue_item_action("q-2".into(), "discard".into());
     wait_for_queue(&ctrl);
@@ -2815,4 +2911,51 @@ fn catalogue_sync_and_windows_import_requirements() {
         .calls()
         .contains(&format!("local-hash:{}", "d".repeat(64))));
     assert!(!data.get_handoff_eligible());
+}
+
+#[test]
+fn windows_direct_links_require_version_permission_and_digest() {
+    use velru_ui::controller::valid_microsoft_iso;
+    init_testing();
+    for (version,url) in [
+        (0,"https://software.download.prss.microsoft.com/dbazure/Win11_25H2_English_x64.iso?t=sample"),
+        (0,"https://software.download.prss.microsoft.com/dbazure/Windows11_Client_x64_en-gb_26300_9457.iso?t=sample"),
+        (0,"https://software.download.prss.microsoft.com/dbazure/Win11_24H2_EnglishInternational_x64.iso?t=sample"),
+        (1,"https://software-download.microsoft.com/db/Win10_22H2_EnglishInternational_x64v1.iso?t=sample"),
+    ] {
+        assert!(valid_microsoft_iso(url,version));
+        for bad in [1-version,2,3] { assert!(!valid_microsoft_iso(url,bad)); }
+        for bad in [url.replace("https:", "http:"),url.replace(".com/",".com.example.org/"),url.replace(".iso", ".exe"),url.replace("x64","arm64")] {
+            assert!(!valid_microsoft_iso(&bad,version));
+        }
+        let stub=StubBackend::live_usb(CatalogueFreshness::EmbeddedBaseline,20_000_000_000);
+        let backend=Arc::new(RecordingLiveBackend::new(stub.snapshot));
+        let window=AppWindow::new().unwrap();
+        let ctrl=AppController::attach(&window,backend.clone()).unwrap();
+        let data=window.global::<AppData>();
+        let logic=window.global::<AppLogic>();
+        logic.invoke_open_local_import_modal();
+        data.set_windows_import(true);
+        data.set_windows_online(true);
+        data.set_windows_version(version);
+        data.set_windows_url(url.into());
+        for _ in 0..60 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(160));
+            slint::platform::update_timers_and_animations();
+            std::thread::sleep(Duration::from_millis(5));
+            if !data.get_usb_scanning() {break;}
+        }
+        for (licensed,hash) in [(false,"a".repeat(64)),(true,"".into()),(true,"0".repeat(64))] {
+            data.set_windows_licensed(licensed);
+            data.set_local_digest(hash.into());
+            logic.invoke_confirm_local_import();
+            assert_eq!(data.get_active_modal().as_str(),"local-import");
+        }
+        data.set_local_digest("a".repeat(64).into());
+        logic.invoke_confirm_local_import();
+        assert!(data.get_windows_url().is_empty(),"{}",data.get_modal_body());
+        wait_for_transfer(&ctrl);
+        assert!(backend.calls().contains(&format!("import:{url}:ack=true")));
+        assert!(!data.get_handoff_eligible());
+    }
 }

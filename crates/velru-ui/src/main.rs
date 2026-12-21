@@ -28,6 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = Arc::new(LiveBackend::new(socket));
     let window = AppWindow::new()?;
     AppController::start(&window, backend);
+    let _clock = velru_ui::clock::start(&window);
     window.run()?;
     Ok(())
 }

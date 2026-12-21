@@ -86,6 +86,8 @@ pub enum CatalogueFreshness {
 /// Result returned by `velru catalogue refresh`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogueRefreshReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_date: Option<String>,
     pub catalogue_version: u64,
     pub root_version: u64,
     pub release_count: usize,

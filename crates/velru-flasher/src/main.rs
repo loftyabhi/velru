@@ -16,8 +16,8 @@ use velru_flasher::engine::VENTOY_LINUX_URL;
 #[cfg(target_os = "windows")]
 use velru_flasher::engine::VENTOY_WINDOWS_URL;
 use velru_flasher::engine::{
-    build_flasher_telemetry_event, check_for_updates, download_and_verify_https,
-    embedded_release_trust_bundle, fetch_and_verify_signed_release_manifest,
+    build_flasher_telemetry_event, check_for_updates, checked_release_trust_bundle,
+    download_and_verify_https, fetch_and_verify_signed_release_manifest,
     fetch_latest_signed_release, is_safe_usb_target, parse_and_verify_signed_release_manifest,
     record_and_flush_flasher_telemetry, user_private_cache_dir, validate_artifact_url_and_sha,
     validate_release_manifest, verify_file_sha256, versioned_manifest_sig_url,
@@ -39,6 +39,8 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum FlashCommand {
+    /// Check bundled verifier and the embedded signing root without network or disk provisioning
+    CheckTrust,
     /// List detected safe removable USB target drives as JSON
     ListUsb,
     /// Fetch and verify the launcher without accessing any USB device
@@ -94,6 +96,17 @@ fn main() -> ExitCode {
 
 fn run_cli(cmd: FlashCommand) -> ExitCode {
     match cmd {
+        FlashCommand::CheckTrust => match checked_release_trust_bundle() {
+            Ok(Some(_)) => ExitCode::SUCCESS,
+            Ok(None) => {
+                eprintln!("Release signing root missing");
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
         FlashCommand::DownloadIso => match fetch_launcher(|_, _| {}) {
             Ok((path, sha)) => {
                 println!("{sha}  {}", path.display());
@@ -229,9 +242,13 @@ fn run_cli(cmd: FlashCommand) -> ExitCode {
                     };
                     (ring, fingerprints)
                 }
-                (None, true) => match embedded_release_trust_bundle() {
-                    Some(bundle) => (bundle.keyring_bytes.to_vec(), bundle.pinned_fingerprints),
-                    None => {
+                (None, true) => match checked_release_trust_bundle() {
+                    Ok(Some(bundle)) => (bundle.keyring_bytes.to_vec(), bundle.pinned_fingerprints),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                    Ok(None) => {
                         eprintln!(
                                 "No embedded release trust root is provisioned; supply --keyring and --fingerprint"
                             );
@@ -968,7 +985,7 @@ fn fetch_launcher_with_metrics(
     use velru_core::error::{ErrorCode, VelruError};
     let t_start = Instant::now();
     let cache = user_private_cache_dir()?;
-    let (url, sha) = if let Some(trust) = embedded_release_trust_bundle() {
+    let (url, sha) = if let Some(trust) = checked_release_trust_bundle()? {
         progress(2, "Checking latest signed release…".into());
         if let Ok(bundle) = fetch_latest_signed_release(&GpgvVerifier) {
             (bundle.manifest.iso_url, bundle.manifest.iso_sha256)

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#143330"/>
+      <stop offset="100%" stop-color="#0d2122"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <g transform="translate(10.4, 16) scale(2.4)">
+    <polygon fill="#83e0c7" points="0,0 5,0 9,9 9,15"/>
+    <polygon fill="#50bfae" points="9,9 13,0 18,0 9,15"/>
+  </g>
+</svg>

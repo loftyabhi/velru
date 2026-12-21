@@ -86,7 +86,7 @@ fn validates_urls_hashes_and_commits_managed_usb_payload_with_readback() {
     let usb_root = tmp.join("usb_mount");
     fs::create_dir_all(&usb_root).expect("mkdir usb_mount");
 
-    let sample_bytes = b"velru-p8-test-iso-payload-0123456789";
+    let sample_bytes = b"velru-usb-test-iso-payload-0123456789";
     fs::write(&src_iso, sample_bytes).expect("write iso");
     let digest = format!("{:x}", Sha256::digest(sample_bytes));
 
@@ -498,7 +498,7 @@ fn p17_flasher_telemetry_opt_out_persists_to_usb_and_redacts_errors() {
     assert!(!pref.enabled);
 
     let ui = FlashUiState::new(vec![]);
-    assert!(ui.telemetry_opt_in);
+    assert!(!ui.telemetry_opt_in);
 
     let err = VelruError::new(
         ErrorCode::CommandFailed,
@@ -553,6 +553,22 @@ fn issue_28_flasher_writes_telemetry_preference_atomically_without_leftover_tmp(
     let iso = tmp.join("velru-launcher.iso");
     fs::write(&iso, b"velru-iso-fixture").unwrap();
     let digest = format!("{:x}", Sha256::digest(b"velru-iso-fixture"));
+
+    let default_usb = tmp.join("no-choice");
+    fs::create_dir_all(&default_usb).unwrap();
+    write_managed_usb_payload(
+        &default_usb,
+        &iso,
+        &digest,
+        EMBEDDED_VENTOY_JSON,
+        "marker-default",
+        None,
+    )
+    .unwrap();
+    let default_pref: velru_core::telemetry::TelemetryPreference =
+        serde_json::from_slice(&fs::read(default_usb.join("state/telemetry.json")).unwrap())
+            .unwrap();
+    assert!(!default_pref.enabled);
 
     for enabled in [false, true] {
         let usb = tmp.join(format!("usb-{enabled}"));

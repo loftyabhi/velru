@@ -9,7 +9,7 @@
 
 ## Option A — One-Click USB Setup (`velru-flasher`)
 
-Download the Linux package (`.deb` or portable AppDir/AppImage) or Windows ZIP from the [project download page](https://loftyabhi.github.io/velru/) or [GitHub Releases](https://github.com/loftyabhi/velru/releases). Every official package and launcher ISO is distributed via **signed GitHub Releases** with `SHA256SUMS` and detached OpenPGP signatures (`SHA256SUMS.sig`, `velru-release-manifest.json.sig`).
+Download the Linux package (`.deb` or portable AppDir/AppImage) or Windows ZIP from the [project download page](https://loftyabhi.site/velru/) or [GitHub Releases](https://github.com/loftyabhi/velru/releases). Every official package and launcher ISO is distributed via **signed GitHub Releases** with `SHA256SUMS` and detached OpenPGP signatures (`SHA256SUMS.sig`, `velru-release-manifest.json.sig`).
 
 ```bash
 sha256sum --ignore-missing -c SHA256SUMS
@@ -30,7 +30,7 @@ Windows provisioning awaits final physical/VM sign-off; fixed USB drives and non
 1. **Check for updates (optional):** On launch or via **Check updates**, `velru-flasher` checks GitHub Releases for newer signed Flasher and Launcher ISO versions. Click **Update Flasher & ISO** to update both in one click.
 2. **Select USB drive:** Plug in your empty/disposable USB drive (`>= 4 GiB`) and click **Refresh drives** — internal SATA/NVMe disks are hidden, and disk identity + Ventoy SHA-256 are re-verified right before formatting.
 3. **Select Launcher ISO:** Click **Download Velru ISO** to verify the latest signed release manifest, download (or reuse only if the cached ISO matches the latest release SHA-256), and populate both fields. Or click **Browse** to pick a locally verified launcher ISO and enter its SHA-256.
-4. **Telemetry preference:** The Step 3 checkbox (**Share anonymous hardware, benchmark & error diagnostics**) is pre-checked and saved onto the USB (`state/telemetry.json`) during flashing; uncheck it to keep automatic reporting disabled.
+4. **Telemetry preference:** The Step 3 checkbox (**Share anonymous hardware, benchmark & error diagnostics**) is initially unchecked and saved onto the USB (`state/telemetry.json`) during flashing; check it to enable automatic reporting.
 5. **Confirm & Create:** Check the erase confirmation box (**only your selected USB drive will be formatted**), click **Create Velru USB**, approve the elevation prompt (`pkexec` on Linux / UAC on Windows), and wait for Ventoy provisioning, ISO SHA-256 readback verification, and clean unmount before unplugging.
 
 ---
@@ -54,7 +54,7 @@ Windows provisioning awaits final physical/VM sign-off; fixed USB drives and non
 6. **Official OS Installer:** When firmware boots the USB, the selected image opens once without a Ventoy selection. The next USB boot returns to Velru. The installer may show its own menu. See [one-time startup and recovery](../tools/p16/README.md#one-time-installer-handoff). Choose your installation target carefully inside the official distro installer and unplug the USB only when the installer says it is safe.
 7. **Telemetry & Boot Compatibility (`Settings → Diagnostics` & Handoff):**
    - If opted in during USB creation, the launcher flushes deduplicated, PII-free hardware/session/download/error events automatically every 30 seconds while online. You can switch between **Off** and **Automatic**, or review/send a one-shot report with **Preview full report → Send once**.
-   - On the Handoff / Recovery return screen, clicking **Mark booted on this PC** / **Selected OS booted** submits an anonymous firmware-mode confirmation that updates permanent compatibility stats once verified across `>= 5` launcher reports.
+   - On the Handoff / Recovery return screen, clicking **Mark booted on this PC** / **Selected OS booted** submits an anonymous firmware-mode confirmation that updates permanent compatibility stats shown in both the maintainer Control Center and the public site (`>= 1` verified report).
 
 ## Managing the USB in the live session
 

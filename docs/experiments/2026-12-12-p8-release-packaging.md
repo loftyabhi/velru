@@ -7,8 +7,8 @@
   - Deliverables:
     - [`crates/velru-flasher`](../../crates/velru-flasher) (Linux & Windows one-click USB creator, Slint UI + CLI mode, pinned Ventoy `1.1.19` SHA-256 checksums: Linux `7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9`, Windows `08c5b2ffabcb81da89eb24fc3607842cb58ada3ee67579f16682208aef685b00`).
     - [`tools/p8/audit-and-sbom.py`](../../tools/p8/audit-and-sbom.py), [`tools/p8/build-deb.sh`](../../tools/p8/build-deb.sh), [`tools/p8/build-appimage.sh`](../../tools/p8/build-appimage.sh).
-    - [`live/build-p8.sh`](../../live/build-p8.sh) + [`live/config/package-lists/velru-desktop.list.chroot`](../../live/config/package-lists/velru-desktop.list.chroot) (`velru`, `velrud.service`, `velru-ui`, Xorg/Openbox).
-    - [`.github/workflows/p8-release.yml`](../../.github/workflows/p8-release.yml) + [`docs/USER_GUIDE.md`](../USER_GUIDE.md) + [`docs/testing/P8.md`](../testing/P8.md).
+    - [`live/build-launcher.sh`](../../live/build-launcher.sh) + [`live/config/package-lists/velru-desktop.list.chroot`](../../live/config/package-lists/velru-desktop.list.chroot) (`velru`, `velrud.service`, `velru-ui`, Xorg/Openbox).
+    - [`.github/workflows/release.yml`](../../.github/workflows/release.yml) + [`docs/USER_GUIDE.md`](../USER_GUIDE.md) + [`docs/testing/P8.md`](../testing/P8.md).
 - **Actual result / measurements:**
   - Local checks (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`): **40/40 tests passed** (`velru-cli` `1`, `velru-core` `23`, `velru-flasher` `3`, `velru-linux` `9`, `velru-ui` `4`).
   - Licence & SBOM audit (`tools/p8/audit-and-sbom.py`): **`243` total Linux `x86_64` workspace packages (`4` workspace, `239` external)**, `0` unknown/incompatible licences, CycloneDX 1.5 JSON SBOM generated cleanly.

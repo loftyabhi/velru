@@ -108,7 +108,26 @@ impl SignatureVerifierPort for GpgvVerifier {
                 )
             })?;
 
-        let out = Command::new("gpgv")
+        #[cfg(not(windows))]
+        let mut command = Command::new("gpgv");
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+            let exe = std::env::current_exe()
+                .map_err(|_| VelruError::new(ErrorCode::Io, "Cannot locate flasher"))?;
+            let folder = exe
+                .parent()
+                .ok_or_else(|| VelruError::new(ErrorCode::Io, "Cannot locate verifier directory"))?
+                .join("verifier");
+            let mut cmd = Command::new(checked_verifier(&folder)?);
+            cmd.current_dir(&dir)
+                .arg("--homedir")
+                .arg(&dir)
+                .env_remove("PATH")
+                .creation_flags(0x08000000);
+            cmd
+        };
+        let out = command
             .args(["--status-fd", "1", "--keyring"])
             .arg(&keyring_path)
             .arg("--")
@@ -127,6 +146,37 @@ impl SignatureVerifierPort for GpgvVerifier {
     }
 }
 
+#[cfg(any(windows, test))]
+fn checked_verifier(folder: &Path) -> Result<std::path::PathBuf, VelruError> {
+    for line in include_str!("../verifier.sha256").lines() {
+        let (hash, name) = line.split_once("  ").expect("embedded verifier pin");
+        let path = folder.join(name);
+        if path.is_symlink() || !path.is_file() {
+            return Err(VelruError::new(
+                ErrorCode::CommandFailed,
+                format!("Missing verifier file {name}. Extract the entire Windows ZIP."),
+            ));
+        }
+        verify_file_sha256(&path, hash).map_err(|_| {
+            VelruError::new(
+                ErrorCode::SignatureInvalid,
+                format!("Verifier integrity failure for {name}. Download a fresh Velru ZIP."),
+            )
+        })?;
+    }
+    Ok(folder.join("gpgv.exe"))
+}
+
+#[test]
+fn missing_verifier_fails_closed() {
+    assert_eq!(
+        checked_verifier(Path::new("missing-verifier-directory"))
+            .unwrap_err()
+            .code,
+        ErrorCode::CommandFailed
+    );
+}
+
 /// Optional embedded production release trust bundle provisioned by P11-01 key ceremony.
 #[derive(Debug, Clone)]
 pub struct ReleaseTrustBundle {
@@ -136,20 +186,28 @@ pub struct ReleaseTrustBundle {
 
 /// Returns the embedded production release trust bundle if provisioned at build time (`P11-01`).
 pub fn embedded_release_trust_bundle() -> Option<ReleaseTrustBundle> {
-    let (root, keyring_bytes) =
-        velru_core::catalogue::signed::embedded_trust(&GpgvVerifier).ok()??;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    checked_release_trust_bundle().ok().flatten()
+}
+
+pub fn checked_release_trust_bundle() -> Result<Option<ReleaseTrustBundle>, VelruError> {
+    let Some((root, keyring_bytes)) = velru_core::catalogue::signed::embedded_trust(&GpgvVerifier)?
+    else {
+        return Ok(None);
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| VelruError::new(ErrorCode::Io, "Check your system clock"))?
+        .as_secs();
     velru_core::catalogue::check_metadata_window(
         root.published_at_unix,
         root.expires_at_unix,
         now,
         "release signing root",
-    )
-    .ok()?;
-    Some(ReleaseTrustBundle {
+    )?;
+    Ok(Some(ReleaseTrustBundle {
         keyring_bytes,
         pinned_fingerprints: root.catalogue_key_fingerprints,
-    })
+    }))
 }
 
 /// Fetch and cryptographically verify a versioned HTTPS release manifest and detached `.sig` (`P10-02`).
@@ -356,7 +414,7 @@ pub fn expected_flasher_package_name(
 pub fn fetch_latest_signed_release(
     verifier: &dyn SignatureVerifierPort,
 ) -> Result<SignedReleaseBundle, VelruError> {
-    let trust = embedded_release_trust_bundle().ok_or_else(|| {
+    let trust = checked_release_trust_bundle()?.ok_or_else(|| {
         VelruError::new(
             ErrorCode::SignatureInvalid,
             "Release trust unavailable. Check gpgv and embedded signing keys.",
@@ -928,7 +986,7 @@ pub fn write_managed_usb_payload(
         ventoy_json,
         marker_id,
         expected_part_uuid,
-        true,
+        false,
     )
 }
 
@@ -1149,7 +1207,7 @@ impl FlashUiState {
             iso_path: String::new(),
             iso_sha256: String::new(),
             confirm_erase: false,
-            telemetry_opt_in: true,
+            telemetry_opt_in: false,
             busy: false,
             dark_mode: false,
             status_title: "Ready to provision".to_string(),

@@ -1,0 +1,40 @@
+# Velru
+
+> Velru is an open-source multi-OS live USB installer built on upstream Ventoy, Debian Live, Rust, and Slint. Prepare one reusable USB drive once, boot into Velru to download and cryptographically verify official OS installers, and hand off directly to each installer without reformatting the drive or modifying internal disks.
+
+- Canonical website: https://loftyabhi.site/velru/
+- Source code: https://github.com/loftyabhi/velru
+- License: GPL-3.0-only
+- Releases: https://github.com/loftyabhi/velru/releases
+- Target hardware: 64-bit x86 (amd64 / x86_64) PCs with a reusable USB drive (4 GiB minimum, 8 GiB or more recommended)
+- Boot firmware support: UEFI, Legacy BIOS, and Secure Boot (Ventoy MOK key enrollment may be required on first use)
+
+## How Velru Works
+
+1. **Prepare once**: Run the Velru USB Creator (`velru-flasher`) on Linux (`.deb` or portable AppDir/AppImage) or Windows (`.zip` archive). It installs Ventoy, downloads or accepts a verified Velru launcher ISO, verifies SHA-256 readback, and preserves internal disks.
+2. **Download & verify inside Velru**: Boot the USB into the native Velru launcher GUI. Pick a distribution from the signed Ed25519 catalogue (refreshed online and cached for offline use). Velru verifies image size, SHA-256 digest, and publisher OpenPGP signatures where pinned.
+3. **Boot the installer**: Select a verified OS image and restart into it cleanly. Creating the USB erases only the selected USB drive.
+
+## Key Features
+
+- **Reusable multi-OS USB**: Store multiple Linux installers on a single Ventoy-backed USB drive without reformatting for each new OS.
+- **Cryptographic verification**: Signed GitHub Releases (`SHA256SUMS`, `SHA256SUMS.sig`, `velru-release-manifest.json.sig`), signed live catalogue (`https://velru-telemetry.loftyabhi.site/v2/catalogue`), and SHA-256 + OpenPGP checks on downloaded ISOs.
+- **Bring-your-own Windows ISO**: Under `Catalogue → Windows ISO`, users can link official Microsoft download pages for Windows 10 or Windows 11, or import their own licensed Windows 7/10/11 media with a trusted SHA-256 checksum. Velru does not host or distribute Windows images.
+- **Dynamic boot compatibility**: The public compatibility table combines maintainer VM verification with verified launcher boot reports collected by Velru's telemetry Worker. Any OS with verified boot reports recorded in the maintainer Control Center is reflected on the public site.
+- **Privacy by default**: No account required, no tracking cookies or website analytics, and anonymous telemetry in the USB creator is off by default (opt-in only). Public aggregate activity metrics below 20 remain private.
+
+## Documentation
+
+- [User Provisioning & Live Session Guide](https://github.com/loftyabhi/velru/blob/main/docs/USER_GUIDE.md): Setup steps for Linux, Windows, manual Ventoy setup, offline mode, and Windows ISO import.
+- [Technical Architecture](https://github.com/loftyabhi/velru/blob/main/docs/TECHNICAL_ARCHITECTURE.md): Rust workspace crates, helper IPC, safety invariants, and boot handoff.
+- [Boot Test Reports](https://github.com/loftyabhi/velru/tree/main/docs/experiments): Virtual-machine and hardware verification evidence.
+- [Telemetry Collector & Privacy Spec](https://github.com/loftyabhi/velru/tree/main/telemetry): Cloudflare Workers + D1 collector source, schema, and retention rules.
+- [Security Policy](https://github.com/loftyabhi/velru/blob/main/SECURITY.md): Security model and vulnerability reporting.
+- [Roadmap](https://github.com/loftyabhi/velru/blob/main/docs/REMAINING_WORK_ROADMAP.md): Project milestones and pending hardware verification items.
+- [Third-Party Notices & Licences](https://github.com/loftyabhi/velru/blob/main/THIRD_PARTY_NOTICES.md): Dependency and embedded component licences.
+
+## Public Endpoints
+
+- [Live Statistics & Boot Compatibility JSON](https://loftyabhi.site/velru/stats.json): Hourly build snapshot of catalogue counts, downloads, and compatibility.
+- [Telemetry Public Stats API (v2)](https://velru-telemetry.loftyabhi.site/v2/stats): Rolling 30-day aggregates (`k >= 20`) and permanent `boot_compatibility` counts.
+- [Signed Live Catalogue API (v2)](https://velru-telemetry.loftyabhi.site/v2/catalogue): Latest Ed25519-signed OS catalogue manifest.

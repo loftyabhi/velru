@@ -273,8 +273,11 @@ fn software_renderer_light_dark_1024x768_and_1366x768() {
         logic.invoke_open_local_import_modal();
         data.set_windows_import(true);
         data.set_live_helper(true);
-        data.set_modal_title("Import Windows from your own media".into());
-        data.set_modal_body("Select an ISO from this USB. Importing does not verify the publisher. Boot restrictions still apply.".into());
+        data.set_windows_online(true);
+        data.set_modal_title("Windows installation media".into());
+        data.set_modal_body(
+            "Official Microsoft links expire. Use a fresh link for each download.".into(),
+        );
         data.set_network_state("Ethernet".into());
         data.set_modal_input("imports/Windows11.iso".into());
         data.set_usb_candidates(slint::ModelRc::new(slint::VecModel::from(vec![
@@ -287,6 +290,7 @@ fn software_renderer_light_dark_1024x768_and_1366x768() {
             renderer.render(&mut buf, 1024);
         });
         write_ppm(&d.join("windows.ppm"), 1024, 768, &buf);
+        data.set_windows_online(false);
         logic.invoke_close_modal();
         data.set_live_helper(false);
     }

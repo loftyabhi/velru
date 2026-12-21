@@ -161,7 +161,7 @@ pub fn execute_usb_provision(
         expected_ventoy_sha,
         iso_path,
         expected_iso_sha,
-        true,
+        false,
         progress,
     )
     .map(|_| ())

@@ -236,6 +236,17 @@ function renderCatalogue() {
   $("manifest").value = JSON.stringify(state.draftManifest,null,2);
   const catBody = $("cat-tbody");
   const releases = state.draftManifest.releases || [];
+  const evidence = $("gh-tests");
+  evidence.innerHTML = "";
+  for (const release of releases) {
+    const test = release.tested_compatibility;
+    if (!test?.evidence_ids?.length) continue;
+    const div = document.createElement("div");
+    div.className = "list-item";
+    div.textContent = `${release.display_name} · UEFI ${test.uefi} · BIOS ${test.legacy_bios} · Secure Boot ${test.secure_boot_strict} · ${test.evidence_ids.join(", ")}`;
+    evidence.appendChild(div);
+  }
+  if (!evidence.children.length) evidence.textContent = "No boot evidence recorded for this selection.";
   $("draft-count").textContent = new Set(releases.map(r=>r.distribution)).size + " distributions · " + releases.length + " images in editor. Publication requires offline signing.";
   if (!releases.length) {
     clearAndAppendRow(catBody, 6, "No release entries in current draft.");
@@ -530,37 +541,82 @@ function loadDemoSnapshot() {
   renderCatalogue();
 }
 
+const ghBase = "https://api.github.com/repos/loftyabhi/velru/";
+let generation = 0;
+let issuePage = 1;
+const seenIssues = new Set();
+
+async function githubRead(path) {
+  const response = await fetch(ghBase + path, {
+    credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+function projectRow(target, text) {
+  const div = document.createElement("div");
+  div.className = "list-item";
+  div.textContent = text;
+  target.appendChild(div);
+}
+
+async function loadIssues() {
+  const current = generation;
+  const more = $("gh-more");
+  if (more.disabled) return;
+  more.disabled = true;
+  $("gh-count").textContent = "Loading issues…";
+  try {
+    const rows = await githubRead("issues?state=open&per_page=100&page=" + issuePage);
+    if (current !== generation) return;
+    if (!Array.isArray(rows)) throw new Error("Unexpected response");
+    for (const row of rows) {
+      if (row.pull_request || !Number.isInteger(row.number) || seenIssues.has(row.number)) continue;
+      seenIssues.add(row.number);
+      projectRow($("gh-issues"), `#${row.number} ${row.title}`);
+    }
+    issuePage++;
+    more.hidden = rows.length < 100;
+    $("gh-count").textContent = `${seenIssues.size} open issues${more.hidden ? "" : " loaded"}`;
+  } catch (err) {
+    if (current !== generation) return;
+    $("gh-count").textContent = `GitHub unavailable (${err.message}). Retry this page.`;
+    more.hidden = false;
+  } finally {
+    if (current === generation) more.disabled = false;
+  }
+}
+$("gh-more").addEventListener("click", loadIssues);
+
 async function refreshGitHub() {
-  const relEl = $("gh-releases");
-  const issEl = $("gh-issues");
-  relEl.textContent = "Loading releases…";
-  issEl.textContent = "Loading issues…";
-  async function load(target, path, format) {
+  const current = ++generation;
+  issuePage = 1;
+  seenIssues.clear();
+  $("gh-issues").innerHTML = "";
+  $("gh-more").disabled = false;
+  $("gh-more").hidden = true;
+  async function load(id, path, format) {
+    const target = $(id);
+    target.textContent = "Loading…";
     try {
-      const response = await fetch("https://api.github.com/repos/loftyabhi/velru/" + path,
-        { credentials: "omit", referrerPolicy: "no-referrer", redirect: "error" });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const rows = await response.json();
-      if (!Array.isArray(rows)) throw new Error("Unexpected response");
-      const items = format(rows);
-      target.textContent = items.length ? "" : "No matching entries in this page.";
-      for (const text of items) {
-        const div = document.createElement("div");
-        div.className = "list-item";
-        div.textContent = text;
-        target.appendChild(div);
-      }
+      const result = await githubRead(path);
+      if (current !== generation) return;
+      const items = format(result);
+      target.textContent = items.length ? "" : "No entries available.";
+      for (const item of items) projectRow(target, item);
     } catch (err) {
-      target.textContent = `GitHub unavailable: ${err.message}`;
+      if (current === generation) target.textContent = `GitHub unavailable (${err.message})`;
     }
   }
   await Promise.all([
-    load(relEl, "releases?per_page=5", rows => rows.map(r => {
-      const dl = (r.assets || []).reduce((a, x) => a + (x.download_count || 0), 0);
+    loadIssues(),
+    load("gh-releases", "releases?per_page=5", rows => rows.map(r => {
+      const dl = (r.assets || []).reduce((a,x) => a + (x.download_count || 0), 0);
       return `${r.tag_name} — ${r.name || ""} (${dl} asset downloads)`;
     })),
-    load(issEl, "issues?state=open&per_page=100", rows => rows
-      .filter(i => !("pull_request" in i)).slice(0, 10).map(i => `#${i.number} ${i.title}`)),
+    load("gh-runs", "actions/runs?per_page=10", data => data.workflow_runs.map(r =>
+      `${r.name} #${r.run_number} · ${r.head_sha.slice(0,7)} · ${r.conclusion || r.status} · ${r.updated_at}`))
   ]);
 }
 

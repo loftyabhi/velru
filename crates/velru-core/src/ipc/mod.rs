@@ -530,9 +530,12 @@ pub fn write_framed_json<T: Serialize>(
 /// Read a single length-prefixed JSON frame strictly bounded to `MAX_IPC_FRAME_BYTES`.
 pub fn read_framed_bytes(reader: &mut dyn Read) -> Result<Vec<u8>, VelruError> {
     let mut len_buf = [0u8; 4];
-    reader
-        .read_exact(&mut len_buf)
-        .map_err(|e| VelruError::new(ErrorCode::Io, format!("IPC header read failed: {e}")))?;
+    reader.read_exact(&mut len_buf).map_err(|e| {
+        VelruError::new(
+            ErrorCode::Io,
+            format!("IPC header read failed ({:?})", e.kind()),
+        )
+    })?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > MAX_IPC_FRAME_BYTES {
         return Err(VelruError::new(
@@ -541,9 +544,12 @@ pub fn read_framed_bytes(reader: &mut dyn Read) -> Result<Vec<u8>, VelruError> {
         ));
     }
     let mut buf = vec![0u8; len];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| VelruError::new(ErrorCode::Io, format!("IPC payload read failed: {e}")))?;
+    reader.read_exact(&mut buf).map_err(|e| {
+        VelruError::new(
+            ErrorCode::Io,
+            format!("IPC payload read failed ({:?})", e.kind()),
+        )
+    })?;
     Ok(buf)
 }
 

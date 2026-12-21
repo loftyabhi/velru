@@ -611,6 +611,25 @@ fn p4_02_boot_plan_and_reboot_gates_prevent_unsafe_or_unconfirmed_reboot() {
     .unwrap();
     assert_eq!(plan.state, BootPlanState::Ready);
 
+    let config: serde_json::Value =
+        serde_json::from_slice(&store.get("ventoy/ventoy.json").unwrap()).unwrap();
+    assert!(config["menu_alias"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["image"] == plan.menu_entry_path
+            && e["alias"]
+                .as_str()
+                .unwrap()
+                .contains(&mint_rec.actual_sha256[..12])));
+    assert!(config["menu_alias"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(
+            |e| e["image"] == format!("/bootable/images/{}", custom_rec.generated_name)
+                && e["alias"].as_str().unwrap().starts_with("Imported ISO")
+        ));
     // Missing --confirm must fail without unmounting or rebooting.
     assert_eq!(
         execute_reboot_plan(
@@ -1128,4 +1147,43 @@ fn p16_cancel_after_unmount_invalidates_ticket() {
     assert_eq!(err.code, ErrorCode::CommitInterrupted);
     let ticket = String::from_utf8(store.get("ventoy/velru-once.env").unwrap()).unwrap();
     assert!(ticket.contains("velru_pending=spent"));
+}
+
+#[test]
+fn issue_42_late_cancel_preserves_saved_image_and_verify_detects_tampering() {
+    let inv = build_inventory(FirmwareMode::Uefi, SecureBootState::Disabled, "11111111-01");
+    let probe = MockProbe(Mutex::new(inv.clone()));
+    let mounter = MockMount::default();
+    let store = MemStore::with_launcher_iso();
+    let (session, mount) = verified_mount(&inv, &mounter);
+    let id = "release-123";
+    let rec = seed_published_image(
+        &store,
+        &session,
+        &mount,
+        id,
+        b"good",
+        TrustTier::PublisherVerified,
+        100,
+    );
+    let cancel = || velru_core::app::cancel_job(&probe, &mounter, &store, id);
+    let ready = cancel().unwrap();
+    assert_eq!(ready.state, JobState::Ready);
+    assert!(velru_core::app::matches_ready_receipt(&ready, &rec));
+    let mut mismatched = rec.clone();
+    mismatched.actual_sha256 = "0".repeat(64);
+    assert!(!velru_core::app::matches_ready_receipt(&ready, &mismatched));
+    let mut mismatched = rec.clone();
+    mismatched.release_id = "another-release".into();
+    assert!(!velru_core::app::matches_ready_receipt(&ready, &mismatched));
+    let target = format!("bootable/images/{}", rec.generated_name);
+    assert_eq!(store.get(&target).unwrap(), b"good");
+    store.put(&target, b"evil");
+    assert_eq!(cancel().unwrap().state, JobState::Ready);
+    assert_eq!(
+        velru_core::library::verify_library_image(&store, &session, &mount, &rec.image_id)
+            .unwrap_err()
+            .code,
+        ErrorCode::ImageHashMismatch
+    );
 }

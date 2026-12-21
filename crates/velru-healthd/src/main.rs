@@ -248,12 +248,18 @@ fn pulse(
 
 #[derive(Default)]
 struct Progress {
+    last_heartbeat: Option<Instant>,
     last: Option<(Option<String>, u64, u64, u64)>,
     changed: Option<Instant>,
     mounted: bool,
 }
 
 impl Progress {
+    fn heartbeat_age(&self, now: Instant) -> Option<u64> {
+        self.last_heartbeat
+            .map(|last| now.saturating_duration_since(last).as_millis() as u64)
+    }
+
     fn observe(
         &mut self,
         helper: &LinuxHelperClient,
@@ -273,9 +279,11 @@ impl Progress {
             ..
         }) = pulse(helper, false, None)
         else {
+            s.helper_heartbeat_age_ms = self.heartbeat_age(Instant::now());
             return "idle";
         };
-        s.helper_heartbeat_age_ms = Some(now.elapsed().as_millis() as u64);
+        self.last_heartbeat = Some(Instant::now());
+        s.helper_heartbeat_age_ms = Some(0);
         s.ipc_occupancy_pct = Some(ipc_pct);
         s.http_worker_occupancy_pct = Some(http_pct);
         s.kernel_category = match kernel.as_deref() {
@@ -344,6 +352,18 @@ impl Progress {
 mod tests {
     use super::*;
     use velru_core::telemetry::TelemetryEventV3;
+
+    #[test]
+    fn missed_pulses_age_from_last_success() {
+        let now = Instant::now();
+        let mut progress = Progress::default();
+        assert_eq!(progress.heartbeat_age(now), None);
+        progress.last_heartbeat = Some(now);
+        assert_eq!(
+            progress.heartbeat_age(now + Duration::from_secs(9)),
+            Some(9000)
+        );
+    }
 
     fn round_trip(state: &Arc<Mutex<DaemonState>>, request: HealthIpcRequest) -> HealthIpcResponse {
         let (mut client, server) = UnixStream::pair().unwrap();

@@ -317,8 +317,16 @@ export component AppWindow inherits Window {
 
                     Rectangle { horizontal-stretch: 1; }
 
-                    Text {
+                    if root.width >= 1100px: Text {
+                        overflow: elide;
                         text: AppData.footer-note;
+                        font-size: 12px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: AppData.clock-label;
+                        font-weight: 700;
                         font-size: 12px;
                         color: Theme.muted;
                         vertical-alignment: center;

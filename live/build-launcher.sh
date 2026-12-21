@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P8 full graphical launcher ISO build (Debian 13 amd64 live-build + velru/velrud/velru-healthd/velru-ui).
+# Full graphical launcher ISO build (Debian 13 amd64 live-build + velru/velrud/velru-healthd/velru-ui).
 # Pass --bin-dir <DIR> containing compiled `velru`, `velrud`, `velru-healthd` and `velru-ui` release binaries.
 set -euo pipefail
 
@@ -59,6 +59,66 @@ lb config --distribution trixie --architecture amd64 --binary-image iso-hybrid \
 sed '/^sudo$/d' "$source_dir/config/package-lists/velru.list.chroot" > config/package-lists/velru.list.chroot
 cp "$source_dir/config/package-lists/velru-desktop.list.chroot" config/package-lists/
 
+# Privacy defaults for the user-initiated Microsoft media workflow.
+mkdir -p config/includes.chroot/usr/lib/firefox-esr/distribution
+cat > config/includes.chroot/usr/lib/firefox-esr/distribution/policies.json <<'EOF'
+{
+  "policies": {
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "DontCheckDefaultBrowser": true,
+    "OfferToSaveLogins": false,
+    "OverrideFirstRunPage": "",
+    "OverridePostUpdatePage": ""
+  }
+}
+EOF
+
+# Only an explicit local console request may set the live kernel clock.
+# No drift file, rtcsync, NTP server, persistent NTS cookies or fallback to plain NTP.
+mkdir -p config/includes.chroot/etc/{systemd/system,chrony,polkit-1/rules.d}
+cat > config/includes.chroot/etc/chrony/velru.conf <<'EOF'
+server time.cloudflare.com iburst nts
+port 0
+cmdport 0
+bindcmdaddress /
+pidfile /run/chrony/velru.pid
+EOF
+cat > config/includes.chroot/etc/systemd/system/velru-time.service <<'EOF'
+[Unit]
+Description=One-time authenticated live clock sync
+ConditionPathExists=/etc/velru-build
+StartLimitIntervalSec=60
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+User=_chrony
+RuntimeDirectory=chrony
+ExecStart=/usr/sbin/chronyd -U -q -t 14 -f /etc/chrony/velru.conf
+TimeoutStartSec=18
+TimeoutStopSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=CAP_SYS_TIME
+AmbientCapabilities=CAP_SYS_TIME
+EOF
+cat > config/includes.chroot/etc/polkit-1/rules.d/49-velru-time.rules <<'EOF'
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") === "velru-time.service" &&
+        action.lookup("verb") === "start" && subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});
+EOF
+
 # Inject compiled binaries, helper systemd service, notices, and GUI auto-launch config
 mkdir -p config/includes.chroot/usr/local/bin \
          config/includes.chroot/etc/systemd/system/multi-user.target.wants \
@@ -77,7 +137,7 @@ for doc in LICENSE THIRD_PARTY_NOTICES.md SECURITY.md; do
     fi
 done
 
-echo 'Velru P8 graphical launcher' > config/includes.chroot/etc/velru-build
+echo 'Velru graphical launcher' > config/includes.chroot/etc/velru-build
 
 # Launcher-only feature policy; never modify the host or target installer OS.
 touch config/includes.chroot/etc/velru-wifi-disabled
@@ -234,6 +294,19 @@ dpkg-query -W live-build debootstrap > build-tools.txt
 {
     lb bootstrap
     lb chroot
+    # Fail the build if either launcher dependency is absent. Do not run any
+    # background time daemon, even when Ethernet comes up before first boot.
+    for unit in chrony.service chronyd.service systemd-timesyncd.service; do
+        ln -sfn /dev/null "chroot/etc/systemd/system/$unit"
+    done
+    chroot chroot /usr/sbin/chronyd -p -f /etc/chrony/velru.conf
+    # live-build has unmounted /proc here. Firefox resolves its own path
+    # through /proc/self/exe, so exercise it after boot in the guest test.
+    test -x chroot/usr/bin/firefox-esr
+    test -x chroot/usr/lib/firefox-esr/firefox-esr
+    chroot chroot dpkg-query -W -f='${Status}\n' firefox-esr | grep -Fxq "install ok installed"
+    test -s chroot/etc/ssl/certs/ca-certificates.crt
+    test -s chroot/usr/lib/firefox-esr/distribution/policies.json
 
     bash "$source_dir/branding/menus.sh" /usr/share/live/build/bootloaders config/bootloaders "$verbose_args" "$boot_args" "$failsafe_args"
     lb installer

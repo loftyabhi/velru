@@ -771,6 +771,20 @@ fn p5_01_http_range_interrupt_and_resume_recovery_matrix() {
         has_strong_validator: false,
         resolved_origin: None,
     };
+    let (session, mount) =
+        velru_core::app::ensure_verified_usb_mount(&probe, &mounter, false, true).unwrap();
+    let mut temp = custom_job.clone();
+    temp.source_url_fetch="https://software.download.prss.microsoft.com/dbazure/Win11_English_x64.iso?t=private-ticket".into();
+    temp.source_url_redacted = temp.source_url_fetch.clone();
+    temp.error_message = Some(temp.source_url_fetch.clone());
+    velru_core::library::persist_job(&store, &session, &mount, &temp).unwrap();
+    let checkpoint = String::from_utf8(store.get(&custom_record).unwrap()).unwrap();
+    assert!(!checkpoint.contains("private-ticket"));
+    assert!(serde_json::from_str::<JobRecord>(&checkpoint)
+        .unwrap()
+        .source_url_fetch
+        .is_empty());
+
     store.put(&custom_record, &serde_json::to_vec(&custom_job).unwrap());
     assert_eq!(
         resume_job(&probe, &mounter, &http, &verifier, &store, custom_id, None)
@@ -2197,4 +2211,63 @@ fn issue_34_queue_missing_bound_job_never_substitutes_sibling_and_reconciles_pre
         "queue persistence failure must be surfaced cleanly: {}",
         fin_err.message
     );
+}
+
+struct MicrosoftFixture;
+const IMAGE: &[u8] = b"fixture simulating downloaded ISO contents";
+impl HttpDownloadPort for MicrosoftFixture {
+    fn fetch_bounded_bytes(&self, _: &str, _: &UrlPolicy, _: usize) -> Result<Vec<u8>, VelruError> {
+        unreachable!()
+    }
+    fn download_stream(
+        &self,
+        url: &str,
+        policy: &UrlPolicy,
+        plan: &ResumePlan,
+        _: Option<u64>,
+        _: u64,
+        _: u64,
+        sink: &mut dyn DownloadSink,
+    ) -> Result<StreamTransferOutcome, VelruError> {
+        assert!(matches!(plan, ResumePlan::FreshStart));
+        let parsed = velru_core::policy::validate_url(url, policy)?;
+        assert!(velru_core::policy::url_policy::microsoft_download_host(
+            &parsed
+        ));
+        assert!(url.contains("test-token"));
+        sink.prepare_fresh()?;
+        for part in IMAGE.chunks(10) {
+            sink.write_chunk(part)?;
+            sink.flush_checkpoint()?;
+        }
+        Ok(StreamTransferOutcome {
+            total_written_bytes: sink.flush_checkpoint()?,
+            strong_etag: None,
+            completed: true,
+        })
+    }
+}
+#[test]
+fn windows_download_verifies_digest_and_never_persists_access_token() {
+    for url in ["https://software.download.prss.microsoft.com/dbazure/Win11_25H2_English_x64.iso?t=test-token","https://software-download.microsoft.com/db/Win10_22H2_English_x64v1.iso?t=test-token"]{
+        for valid in [true,false]{
+            let probe=SequenceProbe::single(baseline_inventory(true));
+            let store=FaultyStore::with_launcher();
+            let hash=if valid{sha256_hex(IMAGE)}else{"a".repeat(64)};
+            let res=velru_core::app::import_custom_url(&probe,&FixedMount,&MicrosoftFixture,&store,url,Some(&hash),true,None);
+            if valid{
+                let (job,receipt)=res.unwrap();
+                assert_eq!(job.state,JobState::Ready);
+                assert_eq!(receipt.actual_sha256,hash);
+                assert_eq!(receipt.trust_tier,velru_core::verification::TrustTier::IntegrityChecked);
+                assert_eq!(store.get(&format!("bootable/images/{}",receipt.generated_name)).unwrap(),IMAGE);
+            }else{
+                assert_eq!(res.unwrap_err().code,ErrorCode::ImageHashMismatch);
+                assert!(!store.files.lock().unwrap().keys().any(|k|k.starts_with("bootable/images/")));
+            }
+            for (key,bytes) in store.files.lock().unwrap().iter(){
+                assert!(!String::from_utf8_lossy(bytes).contains("test-token"),"leaked in {key}");
+            }
+        }
+    }
 }

@@ -127,6 +127,7 @@ enum LiveTransferTask {
 }
 
 struct LiveTransferOutcome {
+    refreshed: Result<SystemSnapshot, VelruError>,
     catalogue_release: Option<String>,
     target_job_id: Option<String>,
     from_queue: bool,
@@ -430,6 +431,7 @@ fn format_eta_secs(secs: u64) -> String {
 }
 
 enum SessionTask {
+    SyncTime,
     Status,
     Power {
         reboot: bool,
@@ -444,6 +446,7 @@ enum SessionTask {
 }
 
 enum SessionOutcome {
+    TimeSync(bool),
     Status(Result<velru_core::model::NetworkStatusSummary, VelruError>),
     Power {
         result: Result<(), VelruError>,
@@ -700,6 +703,7 @@ impl AppController {
                                 let data = ui.global::<AppData>();
                                 data.set_usb_scanning(false);
                                 if data.get_active_modal() == "local-import" {
+                                    let online=data.get_windows_online();
                                     match result {
                                         Ok(Ok(paths)) if !paths.is_empty() => {
                                             data.set_modal_input(paths[0].clone().into());
@@ -710,6 +714,7 @@ impl AppController {
                                         Ok(Ok(_)) => data.set_modal_body("No ISO files found. Copy an image into /imports or /downloads on your Velru USB and scan again.".into()),
                                         _ => data.set_modal_body("Could not scan the USB. Check the drive in Diagnostics and try again.".into()),
                                     }
+                                    if online {data.set_modal_body("Official Microsoft links expire. Use a fresh link for each download.".into());}
                                 }
                             }
                         }
@@ -879,6 +884,9 @@ impl AppController {
         {
             let weak = self.ui.clone();
             logic.on_microsoft_download(move |index| {
+                let Some(ui)=weak.upgrade() else{return};
+                let data=ui.global::<AppData>();
+                if !data.get_live_helper() || data.get_network_state()=="Offline" || !data.get_windows_online() || !data.get_windows_import() || data.get_active_modal()!="local-import" {return;}
                 let url = match index {
                     0 => "https://www.microsoft.com/en-us/software-download/windows11",
                     1 => "https://www.microsoft.com/en-us/software-download/windows10ISO",
@@ -886,13 +894,17 @@ impl AppController {
                 };
                 let weak = weak.clone();
                 std::thread::spawn(move || {
-                    let opened = Command::new("/usr/bin/xdg-open")
+                    let opened = Command::new("/usr/bin/firefox-esr")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .arg("--private-window")
                         .arg(url).status().is_ok_and(|status| status.success());
                     if !opened {
                         let _ = weak.upgrade_in_event_loop(|ui| {
                             let data = ui.global::<AppData>();
                             if data.get_active_modal() == "local-import" && data.get_windows_import() {
-                                data.set_modal_body("No desktop browser available. Open the Microsoft address on another PC, then stage the ISO and scan again.".into());
+                                data.set_modal_body("Open the official Microsoft download page on another PC or use local media.".into());
                             }
                         });
                     }
@@ -1323,6 +1335,16 @@ impl AppController {
                         });
                         if let Some(id) = job_id {
                             match s.backend.cancel_job(&id) {
+                                Ok(job) if job.state==JobState::Ready=>{
+                                    if s.active_job_id.as_deref()==Some(&id)||s.active_job_id.is_none(){
+                                        s.active_job_id=None;
+                                        s.job=None;
+                                    }
+                                    s.snapshot.jobs.retain(|j|j.job_id!=id);
+                                    s.snapshot.jobs.push(job);
+                                    s.page="library".into();
+                                    s.toast="Already saved. No files removed. Verify the image in Library.".into();
+                                }
                                 Ok(_) => {
                                     if let Ok(snap) = s.backend.snapshot() {
                                         s.snapshot = snap;
@@ -1443,6 +1465,20 @@ impl AppController {
                     } else {
                         let id = job_id.to_string();
                         match s.backend.cancel_job(&id) {
+                            Ok(job) if job.state == JobState::Ready => {
+                                if s.active_job_id.as_deref() == Some(&id)
+                                    || s.active_job_id.is_none()
+                                {
+                                    s.active_job_id = None;
+                                    s.job = None;
+                                }
+                                s.snapshot.jobs.retain(|j| j.job_id != id);
+                                s.snapshot.jobs.push(job);
+                                s.page = "library".into();
+                                s.toast =
+                                    "Already saved. No files removed. Verify the image in Library."
+                                        .into();
+                            }
                             Ok(_) => {
                                 if s.active_job_id.as_deref() == Some(&id) {
                                     s.active_job_id = None;
@@ -1784,6 +1820,26 @@ impl AppController {
         {
             let st = Rc::clone(&self.state);
             let weak = self.ui.clone();
+            logic.on_sync_time(move || {
+                let mut s = st.borrow_mut();
+                if !is_live_helper_session(&s)
+                    || s.explicit_offline
+                    || s.network == "Offline"
+                    || s.catalogue_rx.is_some()
+                    || s.power_unresolved
+                {
+                    s.toast = "Connect Ethernet and wait for active operations to finish.".into();
+                } else {
+                    spawn_session_task(&st, &weak, &mut s, SessionTask::SyncTime);
+                }
+                if let Some(ui) = weak.upgrade() {
+                    sync_window(&ui, &s);
+                }
+            });
+        }
+        {
+            let st = Rc::clone(&self.state);
+            let weak = self.ui.clone();
             logic.on_refresh_network(move || {
                 let mut s = st.borrow_mut();
                 if is_live_helper_session(&s) {
@@ -1881,6 +1937,7 @@ impl AppController {
                         s.selected_wifi_ssid = typed_ssid;
                     }
                     data.set_modal_input("".into());
+                    data.set_windows_url("".into());
                     data.set_show_wifi_password(false);
                     data.set_active_modal("none".into());
                 }
@@ -1910,6 +1967,7 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
                     data.set_modal_input("".into());
+                    data.set_windows_url("".into());
                     data.set_show_wifi_password(false);
                     data.set_active_modal("none".into());
                 }
@@ -2057,6 +2115,9 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let data = ui.global::<AppData>();
                     data.set_windows_import(false);
+                    data.set_windows_online(false);
+                    data.set_windows_version(0);
+                    data.set_windows_url("".into());
                     data.set_local_digest("".into());
                     data.set_windows_licensed(false);
                     data.set_usb_candidates(ModelRc::default());
@@ -2114,6 +2175,27 @@ impl AppController {
                     data.set_modal_body(
                         "SHA-256 must contain exactly 64 hexadecimal characters.".into(),
                     );
+                    return;
+                }
+                if data.get_windows_import() && data.get_windows_online(){
+                    let url=data.get_windows_url().trim().to_string();
+                    if !valid_microsoft_iso(&url,data.get_windows_version()) || digest.bytes().all(|b|b==b'0'){
+                        data.set_modal_body("Paste a direct HTTPS .iso link for the selected version from Microsoft and a trusted SHA-256.".into());
+                        return;
+                    }
+                    if s.usb_scan.is_some() || s.network=="Offline" || s.explicit_offline || s.transfer_rx.is_some() || s.network_rx.is_some(){
+                        data.set_modal_body("Connect to the network and wait for active operations to finish.".into());return;
+                    }
+                    let mut job=custom_import_job(true,0,false);
+                    job.id="windows-iso".into();
+                    job.name=if data.get_windows_version()==0 {"Windows 11".into()} else {"Windows 10".into()};
+                    s.active_job_id=None;
+                    s.transfer_expected_bytes=None;
+                    s.transfer_metrics=TransferMetricsTracker{stage:TransferStage::Connecting,..Default::default()};
+                    data.set_windows_url("".into());
+                    data.set_active_modal("none".into());
+                    spawn_live_transfer(&st,&weak,&mut s,job,"Windows ISO".into(),true,LiveTransferTask::CustomUrl{url,expected_sha256:Some(digest),acknowledge:true});
+                    sync_window(&ui,&s);
                     return;
                 }
                 if live && (modal_path.is_empty() || s.usb_scan.is_some()) {
@@ -2509,6 +2591,26 @@ fn find_resumable_job_for_release<'a>(
         .max_by_key(|j| j.updated_at_unix)
 }
 
+/// Accept only user-generated, direct Microsoft download links. No scraping or rehosting.
+pub fn valid_microsoft_iso(raw: &str, index: i32) -> bool {
+    let Ok(u) = validate_url(raw, &UrlPolicy::StrictPublicHttps) else {
+        return false;
+    };
+    let prefixes = match index {
+        0 => ["win11_", "windows11_"],
+        1 => ["win10_", "windows10_"],
+        _ => return false,
+    };
+    let path = u.path().to_ascii_lowercase();
+    let file = path.rsplit('/').next().unwrap_or("");
+    velru_core::policy::url_policy::microsoft_download_host(&u)
+        && u.fragment().is_none()
+        && u.as_str() == raw
+        && prefixes.iter().any(|prefix| file.starts_with(prefix))
+        && file.ends_with(".iso")
+        && file.contains("x64")
+}
+
 fn custom_import_job(hash_present: bool, percent: i32, is_demo: bool) -> ActiveJob {
     ActiveJob {
         id: "custom-url".to_string(),
@@ -2581,6 +2683,7 @@ fn spawn_session_task(
     s.network_started = Some(started);
     s.network_is_power = matches!(task, SessionTask::Power { .. });
     let deadline_dur = match &task {
+        SessionTask::SyncTime => Duration::from_secs(25),
         SessionTask::Scan => Duration::from_secs(16),
         SessionTask::ConnectWifi { .. } => Duration::from_secs(26),
         SessionTask::Power {
@@ -2628,6 +2731,7 @@ fn spawn_session_task(
             }
         }
         SessionTask::ConnectWifi { .. } => "Connecting",
+        SessionTask::SyncTime => "Syncing system time",
         SessionTask::Status => "Checking network",
         SessionTask::Scan => "Scanning",
         SessionTask::SetOffline => "Going offline",
@@ -2717,6 +2821,9 @@ fn spawn_session_task(
                     }
                 }
             },
+            SessionTask::SyncTime => SessionOutcome::TimeSync(
+                !cancel.load(Ordering::SeqCst) && crate::clock::sync_live(),
+            ),
             SessionTask::Status => SessionOutcome::Status(backend.link_status_cancellable(&cancel)),
             SessionTask::Scan => SessionOutcome::Scan(backend.network_status_cancellable(&cancel)),
             SessionTask::ConnectWifi { ssid, passphrase } => {
@@ -2873,6 +2980,15 @@ fn poll_live_network(s: &mut ControllerState) -> bool {
                 }
             };
         }
+        SessionOutcome::TimeSync(ok) => {
+            if ok {
+                crate::clock::synced();
+                s.catalogue_due = Duration::ZERO;
+                s.toast = "System clock synchronized. Refreshing catalogue.".into();
+            } else {
+                s.toast="Time sync unavailable. Check Ethernet, network restrictions and firmware date.".into();
+            }
+        }
         SessionOutcome::Status(Ok(net)) => {
             apply_network_summary(s, net);
             s.toast.clear();
@@ -2945,6 +3061,13 @@ fn retry_active_live_job(
     weak: &Weak<AppWindow>,
     s: &mut ControllerState,
 ) {
+    if s.job.as_ref().is_some_and(|j| j.id == "windows-iso") {
+        s.toast = "Open Windows in Catalogue and supply a fresh Microsoft link and SHA-256.".into();
+        s.page = "catalogue".into();
+        s.job = None;
+        s.active_job_id = None;
+        return;
+    }
     if let Some(active_id) = s.active_job_id.clone() {
         if let Some(saved) = s
             .snapshot
@@ -3167,6 +3290,8 @@ fn maybe_start_next_queued(
         || s.transfer_rx.is_some()
         || s.network_rx.is_some()
         || s.network == "Offline"
+        || s.explicit_offline
+        || s.network_is_power
         || s.snapshot.queue.paused
     {
         return;
@@ -3266,6 +3391,13 @@ fn spawn_live_transfer(
     s.toast.clear();
 
     let backend = Arc::clone(&s.backend);
+    let usb = s.snapshot.doctor.status.verified_usb.clone();
+    let queue_id = s
+        .snapshot
+        .queue
+        .next_runnable_index()
+        .map(|i| s.snapshot.queue.items[i].item_id.clone());
+    let known = s.transfer_preexisting_jobs.clone();
     std::thread::spawn(move || {
         let catalogue_release = match &task {
             LiveTransferTask::Embedded { release_id, .. }
@@ -3308,7 +3440,136 @@ fn spawn_live_transfer(
                 backend.import_local_iso(&managed_rel_path, expected_sha256.as_deref(), acknowledge)
             }
         };
+        let mut result = result;
+        let mut target_job_id = target_job_id;
+        let mut refreshed = backend.snapshot();
+        if result.as_ref().is_err_and(|e| {
+            matches!(e.code, ErrorCode::Io | ErrorCode::NetworkTimeout)
+                && (e.message.contains("IPC")
+                    || e.message.contains("Helper reply")
+                    || e.message.contains("helper response"))
+        }) {
+            // Never resubmit an ambiguous operation. Only read back the exact claim.
+            for wait in [0, 150, 450, 1000] {
+                if wait > 0 {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    refreshed = backend.snapshot();
+                }
+                let Ok(snap) = &refreshed else { continue };
+                if !snap.helper_connected || usb.is_none() || snap.doctor.status.verified_usb != usb
+                {
+                    result = Err(VelruError::new(
+                        ErrorCode::UsbRemoved,
+                        "Cannot reconcile transfer on a different USB",
+                    ));
+                    break;
+                }
+                if from_queue {
+                    let Some(item) = snap.queue.items.iter().find(|q| {
+                        Some(&q.item_id) == queue_id.as_ref()
+                            && Some(&q.release_id) == catalogue_release.as_ref()
+                    }) else {
+                        continue;
+                    };
+                    if target_job_id.is_some() && target_job_id != item.job_id {
+                        break;
+                    }
+                    target_job_id = item.job_id.clone();
+                } else if target_job_id.is_none() {
+                    target_job_id = backend
+                        .transfer_progress_snapshot()
+                        .ok()
+                        .and_then(|s| s.job_id)
+                        .filter(|id| !known.contains(id));
+                }
+                let Some(id) = target_job_id.as_ref() else {
+                    continue;
+                };
+                let Some(job) = snap.jobs.iter().find(|j| {
+                    &j.job_id == id
+                        && catalogue_release
+                            .as_ref()
+                            .is_none_or(|r| r == &j.release_id)
+                }) else {
+                    continue;
+                };
+                match job.state {
+                    JobState::Ready => {
+                        let Some(receipt) = snap
+                            .library
+                            .iter()
+                            .find(|r| velru_core::app::matches_ready_receipt(job, r))
+                        else {
+                            continue;
+                        };
+                        if from_queue
+                            && !snap.queue.items.iter().any(|q| {
+                                Some(&q.item_id) == queue_id.as_ref()
+                                    && q.status == QueueItemStatus::Completed
+                            })
+                        {
+                            continue;
+                        }
+                        if let Some((release, _)) =
+                            find_release_exact(&snap.catalogue, &job.release_id)
+                        {
+                            if release.image.sha256 != job.expected_sha256
+                                || release.image.size_bytes != job.expected_size
+                            {
+                                break;
+                            }
+                        } else if from_queue || catalogue_release.is_some() {
+                            break;
+                        }
+                        match backend.verify_image(&receipt.image_id) {
+                            Ok(checked) if checked == *receipt => {
+                                let confirmed = backend.snapshot();
+                                if confirmed.as_ref().is_ok_and(|v| {
+                                    v.helper_connected
+                                        && v.doctor.status.verified_usb == usb
+                                        && v.jobs.iter().any(|j| {
+                                            j.job_id == *id
+                                                && velru_core::app::matches_ready_receipt(
+                                                    j, &checked,
+                                                )
+                                        })
+                                        && v.library.contains(&checked)
+                                        && (!from_queue
+                                            || v.queue.items.iter().any(|q| {
+                                                Some(&q.item_id) == queue_id.as_ref()
+                                                    && q.job_id.as_ref() == Some(id)
+                                                    && q.status == QueueItemStatus::Completed
+                                                    && q.release_id == job.release_id
+                                            }))
+                                }) {
+                                    result = Ok((job.clone(), checked));
+                                    refreshed = confirmed;
+                                }
+                            }
+                            Err(e) if e.code == ErrorCode::HelperBusy => continue,
+                            _ => {
+                                result = Err(VelruError::new(
+                                    ErrorCode::RecoveryRequired,
+                                    "Ready image could not be verified",
+                                ))
+                            }
+                        }
+                        break;
+                    }
+                    JobState::Paused => {
+                        result = Err(VelruError::new(
+                            ErrorCode::CommitInterrupted,
+                            "Checkpoint paused",
+                        ));
+                        break;
+                    }
+                    JobState::Failed | JobState::Rejected => break,
+                    _ => continue,
+                }
+            }
+        }
         let _ = tx.send(LiveTransferOutcome {
+            refreshed,
             catalogue_release,
             target_job_id,
             from_queue,
@@ -3595,6 +3856,26 @@ fn poll_live_transfer(s: &mut ControllerState) -> (bool, bool) {
         .unwrap_or(0);
     let total_expected = s.transfer_expected_bytes.take();
     let mut advance_queue = false;
+    // Never attach a late result or offer Retry/Discard on another device.
+    if outcome.refreshed.as_ref().is_ok_and(|snap| {
+        !snap.helper_connected
+            || snap.doctor.status.verified_usb != s.snapshot.doctor.status.verified_usb
+    }) || outcome
+        .result
+        .as_ref()
+        .is_err_and(|e| e.code == ErrorCode::UsbRemoved)
+    {
+        if let Ok(snapshot) = outcome.refreshed {
+            s.snapshot = snapshot;
+        }
+        s.active_job_id = None;
+        s.job = None;
+        s.selected_verify_id = None;
+        s.transfer_metrics = TransferMetricsTracker::default();
+        s.page = "library".into();
+        s.toast = "USB or helper changed. Reconnect the original USB and refresh Library.".into();
+        return (true, false);
+    }
     match outcome.result {
         Ok((job_rec, receipt)) => {
             if let Some((release, _)) = s.snapshot.catalogue.iter().find(|(r, _)| {
@@ -3623,16 +3904,13 @@ fn poll_live_transfer(s: &mut ControllerState) -> (bool, bool) {
                     key: job_rec.job_id.clone(),
                 });
             }
-            match s.backend.snapshot() {
-                Ok(snap) => {
-                    s.snapshot = snap;
-                }
-                Err(err) => {
-                    s.toast = format!(
-                        "Transfer completed; snapshot refresh failed: {}",
-                        err.message
-                    );
-                }
+            let refreshed = outcome.refreshed.as_ref().is_ok_and(|snapshot| {
+                snapshot.helper_connected
+                    && snapshot.doctor.status.verified_usb.is_some()
+                    && snapshot.doctor.status.verified_usb == s.snapshot.doctor.status.verified_usb
+            });
+            if let Ok(snap) = outcome.refreshed {
+                s.snapshot = snap;
             }
             if !s
                 .snapshot
@@ -3647,9 +3925,12 @@ fn poll_live_transfer(s: &mut ControllerState) -> (bool, bool) {
             let trust_label = trust_tier_label(receipt.trust_tier);
             s.selected_verify_id = Some(receipt.image_id);
             s.job = None;
-            advance_queue = outcome.from_queue
+            advance_queue = refreshed
+                && outcome.from_queue
                 && !s.snapshot.queue.paused
                 && s.network != "Offline"
+                && !s.explicit_offline
+                && !s.network_is_power
                 && s.snapshot.queue.next_runnable_index().is_some();
             if !advance_queue {
                 s.page = "verification".to_string();
@@ -3674,7 +3955,7 @@ fn poll_live_transfer(s: &mut ControllerState) -> (bool, bool) {
             });
             let preferred_id = s.active_job_id.clone().or(outcome.target_job_id);
             let mut missing_preferred: Option<String> = None;
-            if let Ok(snap) = s.backend.snapshot() {
+            if let Ok(snap) = outcome.refreshed {
                 let matched = if let Some(ref id) = preferred_id {
                     snap.jobs.iter().find(|j| j.job_id == *id)
                 } else {
@@ -3696,6 +3977,27 @@ fn poll_live_transfer(s: &mut ControllerState) -> (bool, bool) {
                     })
                 };
                 if let Some(saved) = matched {
+                    if matches!(
+                        saved.state,
+                        JobState::Ready
+                            | JobState::Publishing
+                            | JobState::Verifying
+                            | JobState::Recovering
+                    ) {
+                        s.toast = if saved.state == JobState::Ready {
+                            "Saved checkpoint needs verification. Check the library before continuing.".into()
+                        } else {
+                            format!(
+                                "Checkpoint {:?}. Refresh the library to confirm the result.",
+                                saved.state
+                            )
+                        };
+                        s.active_job_id = None;
+                        s.job = None;
+                        s.snapshot = snap;
+                        s.page = "library".into();
+                        return (true, false);
+                    }
                     s.active_job_id = Some(saved.job_id.clone());
                     s.transfer_metrics.job_id = Some(saved.job_id.clone());
                     s.transfer_metrics.live_bytes = saved.durable_offset;

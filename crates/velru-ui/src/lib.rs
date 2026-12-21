@@ -8,6 +8,8 @@ slint::include_modules!();
 #[forbid(unsafe_code)]
 pub mod backend;
 #[forbid(unsafe_code)]
+pub mod clock;
+#[forbid(unsafe_code)]
 pub mod controller;
 #[forbid(unsafe_code)]
 mod health;

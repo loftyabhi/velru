@@ -231,7 +231,7 @@
     <div class="section-head">
       <div>
         <div class="label"><i></i> Read-Only Project State</div>
-        <h1>GitHub Releases &amp; Open Issues</h1>
+        <h1>Releases, issues and test results</h1>
       </div>
       <button id="btn-refresh-gh" class="btn" type="button">Refresh GitHub</button>
     </div>
@@ -242,7 +242,18 @@
       </div>
       <div class="card">
         <h2>Open Issues</h2>
+        <p id="gh-count" class="note" aria-live="polite"></p>
         <div id="gh-issues" class="list-box">Click Refresh GitHub to fetch open issues.</div>
+        <button id="gh-more" class="btn" type="button" hidden>Load more issues</button>
+      </div>
+      <div class="card">
+        <h2>Recent workflow runs</h2>
+        <div id="gh-runs" class="list-box" aria-live="polite">Refresh GitHub to check workflow results.</div>
+      </div>
+      <div class="card">
+        <h2>Boot test evidence</h2>
+        <p class="note">From the current catalogue editor. Draft results may be unpublished. Community reports are shown separately under Hardware.</p>
+        <div id="gh-tests" class="list-box"></div>
       </div>
     </div>
   </section>

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Velru logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#143330"/>
+      <stop offset="100%" stop-color="#0d2122"/>
+    </linearGradient>
+    <linearGradient id="v-left" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#9cf0d9"/>
+      <stop offset="100%" stop-color="#6bd6bb"/>
+    </linearGradient>
+    <linearGradient id="v-right" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#50bfae"/>
+      <stop offset="100%" stop-color="#228c7b"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="#3b7a71" stroke-width="1.5"/>
+  <g transform="translate(12.2, 17.5) scale(2.2)">
+    <polygon fill="url(#v-left)" points="0,0 5,0 9,9 9,15"/>
+    <polygon fill="url(#v-right)" points="9,9 13,0 18,0 9,15"/>
+  </g>
+</svg>

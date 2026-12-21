@@ -31,7 +31,7 @@ All audited Rust dependencies use permissive or GPLv3-compatible licences (`slin
 - **Ventoy `1.1.19` (`GPL-3.0-or-later` + upstream bundled EFI/bootloader blobs):**
   - Linux archive: `ventoy-1.1.19-linux.tar.gz` (SHA-256 `7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9`)
   - Windows archive: `ventoy-1.1.19-windows.zip` (SHA-256 `08c5b2ffabcb81da89eb24fc3607842cb58ada3ee67579f16682208aef685b00`)
-- **Debian `13` (`trixie`) live runtime (`velru-launcher.iso`):** Packages recorded in live build manifest `live-image-amd64.packages`; build recipe in `live/build-p8.sh` & `live/build-p1.sh`.
+- **Debian `13` (`trixie`) live runtime (`velru-launcher.iso`):** Packages recorded in live build manifest `live-image-amd64.packages`; build recipe in `live/build-launcher.sh` & `live/build-p1.sh`.
 - **Pinned Publisher Public Signing Keyrings (`catalogue/keys/`):**
   - `linuxmint-signing.gpg`: SHA-256 `a0c7ebc8e2866a16580e92f959939f0c6475863066e96262b00d6b43a3413421` (fingerprint `27DEB15644C6B3CF3BD7D291300F846BA25BAE09`)
   - `ubuntu-cdimage-signing.gpg`: SHA-256 `192b3782ba2e00e05b6521371fbe67847efad3fdd1cfb87621882d833c8703fa` (fingerprint `843938DF228D22F7B3742BC0D94AA3F0EFE21092`)
@@ -43,3 +43,17 @@ All audited Rust dependencies use permissive or GPLv3-compatible licences (`slin
 - **Ventoy `1.1.19`:** Distributed unmodified from pinned upstream release tag `v1.1.19` (SHA-256 verified before extraction and installation; corresponding source hosted at `https://github.com/ventoy/Ventoy/releases/tag/v1.1.19`).
 - **Windows `velru-flasher.exe`:** Compiled cleanly from `crates/velru-flasher` (`#![forbid(unsafe_code)]`) linking standard Rust/Win32 system libraries, `clipboard-win` (`5.5.0`) / `error-code` (`3.4.0`) under Boost Software License (`BSL-1.0`, GPLv3-compatible), and Slint under its `GPL-3.0-only` licence option; Windows ZIP releases bundle `LICENSE`, `THIRD_PARTY_NOTICES.md`, `velru-windows-sbom.cdx.json`, and `SHA256SUMS.txt`.
 - **Trademarks:** Distribution names ("Debian", "Linux Mint", "Ubuntu", "Fedora", "Ventoy") identify upstream operating systems and boot tooling descriptively; Velru application icons in `crates/velru-ui/ui/icons/` and `crates/velru-flasher/ui/icons/` are independent custom geometric badges.
+
+## Windows offline verifier
+
+The portable Windows archive contains the unmodified gpgv executable from
+[GnuPG for Windows](https://gnupg.org/ftp/gcrypt/binary/) 2.5.25 and its
+support libraries libassuan 3.0.2, libgcrypt 1.12.5, libgpg-error 1.62,
+npth 1.8 and zlib 1.2.12. These run as a separate program. See
+`verifier/README.txt` for the GnuPG copyright notices and
+`verifier/pkgversioninfo.txt` for upstream versions. The archive includes
+the matching source distributions and their license texts under `sources/`.
+Consult each source archive for its individual copyright notices, build
+instructions and licensing terms, including the GNU GPL, LGPL and zlib
+licenses. Velru's extraction and packaging recipe is in
+`tools/ci/windows_package.py`. Keep the verifier folder intact.

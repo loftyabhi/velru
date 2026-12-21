@@ -480,18 +480,26 @@ async function statsV2(db, now) {
   }
 
   const compatRows = (await db.prepare(
-    `SELECT release_id, mode, verified_count FROM boot_compatibility WHERE verified_count >= 5`
+    `SELECT release_id, mode, verified_count FROM boot_compatibility
+     WHERE verified_count >= 1
+     ORDER BY verified_count DESC, release_id ASC`
   ).all()).results;
   const boot_compatibility = {};
   for (const r of compatRows) {
-    if (!Number.isSafeInteger(r.verified_count) || r.verified_count < 5) continue;
+    if (!Number.isSafeInteger(r.verified_count) || r.verified_count < 1) continue;
     boot_compatibility[r.release_id] ??= {};
     boot_compatibility[r.release_id][r.mode] = r.verified_count;
   }
 
   return Response.json(
     { v: 2, start, end, sessions, downloads, flashes, errors, flash_avg_ms_by_usb, hardware, boot_compatibility },
-    { headers: { "Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff" } }
+    {
+      headers: {
+        "Cache-Control": "public, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*",
+      },
+    }
   );
 }
 

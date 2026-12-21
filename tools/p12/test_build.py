@@ -9,6 +9,17 @@ from build import aggregate, build, downloads
 
 
 class Snapshot(unittest.TestCase):
+    def test_catalogue_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            build(out, lambda *_: [])
+            stats = json.loads((out / "stats.json").read_text())
+            html = (out / "index.html").read_text()
+            self.assertEqual(stats["available_os_count"], 4)
+            self.assertEqual(stats["available_image_count"], 4)
+            self.assertIn("1 image with verified boots across 1 distribution", html)
+            self.assertNotIn("1 distributions", html)
+
     def test_gallery(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
@@ -135,7 +146,10 @@ class Snapshot(unittest.TestCase):
                 flash_avg_ms_by_usb=dict(usb3=42000),
                 hardware=dict(gpu_driver=dict(amdgpu=22)),
                 boot_compatibility={
-                    "ubuntu-24.04.4-desktop-amd64": {"uefi": 6, "secure_boot_strict": 5}
+                    "debian-live-13.6.0-amd64-standard": {"uefi": 2},
+                    "ubuntu-24.04.4-desktop-amd64": {"uefi": 6, "secure_boot_strict": 5},
+                    "linuxmint-22.3-cinnamon-x86_64": {"uefi": 1},
+                    "custom-arch-2026-x86_64": {"legacy_bios": 1},
                 },
             )
             def reader(url, _limit):
@@ -144,13 +158,55 @@ class Snapshot(unittest.TestCase):
                 return []
             build(out, reader, "https://velru-telemetry.loftyabhi.site/v1/stats")
             html = (out / "index.html").read_text()
+            stats = json.loads((out / "stats.json").read_text())
+            llms = (out / "llms.txt").read_text()
+            sitemap = (out / "sitemap.xml").read_text()
             self.assertIn("USBs flashed", html)
             self.assertIn("Avg flash (USB 3)", html)
             self.assertIn("42s", html)
             self.assertIn("Avg flash (USB 2)", html)
             self.assertIn("Private (&lt;20)", html)
+            self.assertIn("VM tested · 2 boots", html)
             self.assertIn("Verified (6 boots)", html)
             self.assertIn("Verified (5 boots)", html)
+            self.assertIn("Verified (1 boot)", html)
+            self.assertIn('data-release-id="custom-arch-2026-x86_64" data-extra="true"', html)
+            self.assertIn("(+ 1 community-reported image)", html)
+            self.assertEqual(stats["available_image_count"], 4)
+            self.assertEqual(stats["supported_release_count"], 4)
+            self.assertIn("custom-arch-2026-x86_64 (community)", llms)
+            self.assertIn("Boot-verified OS images: 4", llms)
+            self.assertIn(f"<lastmod>{today.isoformat()}</lastmod>", sitemap)
+
+    def test_seo_brand_and_ai_assets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            build(out, lambda *_: [], None)
+            html = (out / "index.html").read_text()
+            for needle in [
+                '<link rel="canonical" href="https://loftyabhi.site/velru/">',
+                'property="og:image" content="https://loftyabhi.site/velru/og-image.png"',
+                'name="twitter:card" content="summary_large_image"',
+                'rel="icon" href="favicon.svg"',
+                'rel="icon" href="favicon.ico"',
+                'rel="apple-touch-icon" href="apple-touch-icon.png"',
+                'rel="manifest" href="site.webmanifest"',
+                'type="application/ld+json"',
+                'src="logo.svg"',
+                "manifest-src 'self'",
+                "https://velru-telemetry.loftyabhi.site",
+                'href="llms.txt"',
+                'href="sitemap.xml"',
+            ]:
+                self.assertIn(needle, html)
+            for asset in [
+                "logo.svg", "favicon.svg", "favicon.ico", "favicon-32x32.png",
+                "apple-touch-icon.png", "icon-192.png", "icon-512.png",
+                "og-image.png", "site.webmanifest", "robots.txt", "sitemap.xml", "llms.txt",
+            ]:
+                self.assertTrue((out / asset).is_file(), asset)
+            self.assertEqual((out / "og-image.png").read_bytes()[:4], b"\x89PNG")
+            self.assertEqual((out / "favicon.ico").read_bytes()[:4], b"\x00\x00\x01\x00")
 
 
 def fail(*_):

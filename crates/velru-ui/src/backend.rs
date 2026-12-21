@@ -21,7 +21,9 @@ use velru_linux::{
     DEFAULT_HELPER_SOCKET,
 };
 
-const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(3600);
+// Slow links may need several hours for a multi-GiB image. Keep the HTTP
+// inactivity timeout, progress watchdog and control deadlines independent.
+const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
 const FAST_CTRL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
@@ -311,7 +313,10 @@ impl VelruBackend for LiveBackend {
                     catalogue_version, ..
                 },
                 items,
-            ) if catalogue_version >= report.catalogue_version => Ok((f, items)),
+            ) if catalogue_version >= report.catalogue_version => {
+                crate::clock::observe(report.display_date.as_deref());
+                Ok((f, items))
+            }
             _ => Err(VelruError::new(
                 ErrorCode::Io,
                 "USB catalogue could not be verified",
@@ -449,9 +454,12 @@ impl VelruBackend for LiveBackend {
                 "Privileged velrud helper unavailable",
             )
         })?;
-        match client.call(HelperRequest::LibraryVerify {
-            image_id: image_id.to_string(),
-        })? {
+        match client.call_with_timeout(
+            HelperRequest::LibraryVerify {
+                image_id: image_id.to_string(),
+            },
+            TRANSFER_IO_TIMEOUT,
+        )? {
             HelperPayload::LibraryVerify(receipt) => Ok(*receipt),
             _ => Err(VelruError::new(
                 ErrorCode::Io,

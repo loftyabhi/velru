@@ -249,3 +249,17 @@ pub fn redact_url_for_log(raw: &str) -> String {
     u.set_fragment(None);
     u.to_string()
 }
+
+/// Restrict temporary Microsoft image URLs and every redirect to official download hosts.
+pub fn microsoft_download_host(u: &Url) -> bool {
+    u.scheme() == "https"
+        && matches!(
+            u.host_str(),
+            Some(
+                "software.download.prss.microsoft.com"
+                    | "software-download.microsoft.com"
+                    | "download.microsoft.com"
+            )
+        )
+        && u.port().is_none()
+}

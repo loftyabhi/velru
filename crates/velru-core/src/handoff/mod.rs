@@ -203,7 +203,7 @@ pub fn sync_ventoy_config(
         ));
     }
 
-    let existing_map = if store.file_exists(session, mount, VENTOY_CONFIG_REL_PATH)? {
+    let mut existing_map = if store.file_exists(session, mount, VENTOY_CONFIG_REL_PATH)? {
         let raw = store.read_bounded_file(session, mount, VENTOY_CONFIG_REL_PATH, 64 * 1024)?;
         let parsed = parse_and_validate_ventoy_json(&raw)?;
         // Save known-good baseline backup once if absent (§8.1).
@@ -228,6 +228,50 @@ pub fn sync_ventoy_config(
         })?,
     };
 
+    // Update aliases during explicit manual sync only. Never write on discovery
+    // or change one-time ticket routing. A filename does not confer trust.
+    if mode == BootPlanMode::ManualGuided {
+        let files = store.list_managed_rel_paths(session, mount, "bootable/images")?;
+        for rel in files.iter().take(128) {
+            let path = format!("/{rel}");
+            if validate_managed_rel_path(rel).is_err() {
+                continue;
+            }
+            if let Some((name, digest)) = path
+                .strip_prefix("/bootable/images/")
+                .and_then(|s| s.strip_suffix(".iso"))
+                .and_then(|s| s.rsplit_once('-'))
+            {
+                if !name.is_empty()
+                    && name.len() <= 48
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    && digest.len() == 12
+                    && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    let map = existing_map.0.get_or_insert_with(Map::new);
+                    if let Some(items) = map
+                        .entry("menu_alias")
+                        .or_insert_with(|| serde_json::json!([]))
+                        .as_array_mut()
+                    {
+                        if items.len() < 128 && !items.iter().any(|e| e["image"] == path) {
+                            let label = if name.starts_with("custom-") || name.starts_with("local-")
+                            {
+                                "Imported ISO".into()
+                            } else {
+                                name.replace(['-', '_'], " ")
+                            };
+                            items.push(
+                            serde_json::json!({"image":path,"alias":format!("{label} [{digest}]")}),
+                        );
+                        }
+                    }
+                }
+            }
+        }
+    }
     let rendered =
         build_managed_ventoy_config(existing_map.0.as_ref(), Some(target_default), None)?;
     // Validate our own output strictly before touching USB.

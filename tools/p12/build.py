@@ -24,7 +24,7 @@ INSTALLER_SPECS = [
      "sha256sum --ignore-missing -c SHA256SUMS",
      re.compile(r"^velru-flasher-.*-x86_64(?:\.AppImage|-AppDir\.tar\.gz)$")),
     ("windows", "Windows 10 & 11", "ZIP archive",
-     "Extract the ZIP and run velru-flasher.exe.",
+     "Extract the entire ZIP and keep the verifier folder beside velru-flasher.exe.",
      "Get-FileHash velru-flasher-*.zip -Algorithm SHA256",
      re.compile(r"^velru-flasher-.*-windows-x86_64\.zip$")),
     ("iso", "Velru launcher", "Launcher ISO",
@@ -184,6 +184,16 @@ def aggregate_v2(data, today):
     for key in ("sessions", "downloads", "flashes", "errors"):
         if data[key] is not None:
             count(data[key], 20)
+    compat = data["boot_compatibility"]
+    if not isinstance(compat, dict):
+        raise ValueError("invalid boot_compatibility")
+    for release_id, modes in compat.items():
+        if not isinstance(release_id, str) or not isinstance(modes, dict):
+            raise ValueError("invalid boot_compatibility entry")
+        for mode, val in modes.items():
+            if not isinstance(mode, str):
+                raise ValueError("invalid boot_compatibility mode")
+            count(val, 1)
     return data
 
 
@@ -199,12 +209,55 @@ def load_monthly(read, endpoint, today):
     return aggregate(read(endpoint, 512), today)
 
 
-def compat_cell(vm_tested, community_count):
+def counted(number, noun):
+    return f"{number} {noun}" + ("" if number == 1 else "s")
+
+
+def compat_label(vm_tested, community_count):
+    n = community_count if type(community_count) is int and community_count >= 1 else 0
     if vm_tested:
-        return '<td><span class="pass">VM tested</span></td>'
-    if isinstance(community_count, int) and community_count >= 5:
-        return f'<td><span class="pass">Verified ({community_count} boots)</span></td>'
-    return '<td>—</td>'
+        return f"VM tested · {counted(n, 'boot')}" if n > 0 else "VM tested"
+    if n > 0:
+        return f"Verified ({counted(n, 'boot')})"
+    return None
+
+
+def compat_cell(vm_tested, community_count, mode=None):
+    label = compat_label(vm_tested, community_count)
+    attrs = f' data-mode="{escape(mode)}" data-vm-tested="{str(bool(vm_tested)).lower()}"' if mode else ""
+    if label:
+        return f'<td{attrs}><span class="pass">{escape(label)}</span></td>'
+    return f'<td{attrs}>—</td>'
+
+
+def render_llms_txt(stamp, release_tag, catalogue_revision, family_count, image_count, verified_items):
+    base = Path("site/llms.txt").read_text().rstrip()
+    lines = [
+        base,
+        "",
+        "## Live Catalogue & Boot Compatibility Snapshot",
+        "",
+        f"- Snapshot updated: {stamp}",
+        f"- Latest signed release: {release_tag or 'source build'}",
+        f"- Signed catalogue revision: r{catalogue_revision}",
+        f"- Catalogue coverage: {counted(family_count, 'distribution')} · {counted(image_count, 'downloadable image')}",
+        f"- Boot-verified OS images: {len(verified_items)}",
+    ]
+    if verified_items:
+        lines.append("")
+        lines.append("### Boot-Verified OS Images")
+        lines.append("")
+        for label, mode_summary in verified_items:
+            lines.append(f"- {label}: {mode_summary}")
+    return "\n".join(lines) + "\n"
+
+
+def render_sitemap_xml(today_iso):
+    raw = Path("site/sitemap.xml").read_text()
+    return raw.replace(
+        "<changefreq>hourly</changefreq>",
+        f"<lastmod>{today_iso}</lastmod>\n    <changefreq>hourly</changefreq>",
+    )
 
 
 def validate_release(latest, expected):
@@ -253,33 +306,76 @@ def build(out, read=fetch, endpoint=STATS):
         catalogue = json.loads(Path("catalogue/catalogue.json").read_text())
     families = {r["distribution"] for r in catalogue["releases"]}
     dynamic_compat = (monthly or {}).get("boot_compatibility") or {}
+    catalogue_ids = {r["release_id"] for r in catalogue["releases"]}
     rows, supported = [], set()
     validated = 0
+    extra_validated = 0
+    verified_items = []
     for entry in catalogue["releases"]:
         flags = entry["tested_compatibility"]
         comm = dynamic_compat.get(entry["release_id"], {})
         cells = []
         row_ok = False
+        mode_notes = []
         for policy in POLICIES:
             vm_ok = flags[policy] == "supported" and bool(flags["evidence_ids"])
             comm_n = comm.get(policy, 0)
-            if vm_ok or (isinstance(comm_n, int) and comm_n >= 5):
+            if type(comm_n) is not int or comm_n < 1:
+                comm_n = 0
+            label = compat_label(vm_ok, comm_n)
+            if label:
                 row_ok = True
-            cells.append(compat_cell(vm_ok, comm_n))
+                mode_notes.append(f"{policy}: {label}")
+            cells.append(compat_cell(vm_ok, comm_n, policy))
         if row_ok:
             supported.add(entry["distribution"])
             validated += 1
+            verified_items.append((entry["display_name"], ", ".join(mode_notes)))
         name = escape(entry["display_name"])
-        rows.append(f'<tr><th scope="row">{name}</th>{"".join(cells)}</tr>')
+        rid = escape(entry["release_id"])
+        dist = escape(entry["distribution"])
+        rows.append(
+            f'<tr data-release-id="{rid}" data-distribution="{dist}">'
+            f'<th scope="row">{name}</th>{"".join(cells)}</tr>'
+        )
+    for release_id in sorted(dynamic_compat):
+        if release_id in catalogue_ids or not re.fullmatch(r"[a-z0-9._-]{1,80}", release_id):
+            continue
+        comm = dynamic_compat.get(release_id)
+        if not isinstance(comm, dict):
+            continue
+        cells = []
+        row_ok = False
+        mode_notes = []
+        for policy in POLICIES:
+            comm_n = comm.get(policy, 0)
+            if type(comm_n) is not int or comm_n < 1:
+                comm_n = 0
+            label = compat_label(False, comm_n)
+            if label:
+                row_ok = True
+                mode_notes.append(f"{policy}: {label}")
+            cells.append(compat_cell(False, comm_n, policy))
+        if row_ok:
+            extra_validated += 1
+            verified_items.append((f"{release_id} (community)", ", ".join(mode_notes)))
+            rid = escape(release_id)
+            rows.append(
+                f'<tr data-release-id="{rid}" data-extra="true">'
+                f'<th scope="row">{rid}<span class="comm-tag">Community</span></th>{"".join(cells)}</tr>'
+            )
+    total_verified = validated + extra_validated
+    catalogue_image_count = len(catalogue["releases"])
     snapshot = dict(schema_version=1, as_of=stamp, release_downloads=releases,
                     catalogue_revision=catalogue["catalogue_version"], available_os_count=len(families),
-                    available_image_count=len(rows), supported_os_count=len(supported), supported_release_count=validated,
-                    previous_month=monthly, coverage="anonymous k>=20 aggregates only")
+                    available_image_count=catalogue_image_count, supported_os_count=len(supported),
+                    supported_release_count=total_verified,
+                    previous_month=monthly, coverage="anonymous activity k>=20 aggregates; boot compatibility >=1")
     usb_avg = (monthly or {}).get("flash_avg_ms_by_usb") or {}
     metrics = [
         ("Distributions", len(families)),
-        ("Images in catalogue", len(rows)),
-        ("Boot-verified images", validated),
+        ("Images in catalogue", catalogue_image_count),
+        ("Boot-verified images", total_verified),
         ("Release downloads", releases if releases is not None else "—"),
         ("Sessions", monthly.get("sessions") if monthly and monthly.get("sessions") is not None else "Private (<20)"),
         ("OS downloads", monthly.get("downloads") if monthly and monthly.get("downloads") is not None else "Private (<20)"),
@@ -288,8 +384,10 @@ def build(out, read=fetch, endpoint=STATS):
         ("Avg flash (USB 2)", f'{usb_avg["usb2"] // 1000}s' if isinstance(usb_avg.get("usb2"), int) and usb_avg["usb2"] > 0 else "Private (<20)"),
     ]
     html = Path("site/index.html").read_text().replace("<!-- matrix -->", "".join(rows))
-    summary = (f'{len(families)} distributions · {len(rows)} downloadable images · '
-               f'{len(supported)} distributions with verified boots ({validated} images)')
+    summary = (f"{counted(len(families), 'distribution')} · {counted(catalogue_image_count, 'downloadable image')} · "
+               f"{counted(validated, 'image')} with verified boots across {counted(len(supported), 'distribution')}")
+    if extra_validated:
+        summary += f" (+ {counted(extra_validated, 'community-reported image')})"
     html = html.replace("<!-- catalogue-count -->", summary)
     html = html.replace("<!-- catalogue-revision -->", str(catalogue["catalogue_version"]))
     html = html.replace("<!-- download -->", render_download(release_items))
@@ -303,12 +401,23 @@ def build(out, read=fetch, endpoint=STATS):
     html = html.replace("<!-- freshness -->",
                         f'<time datetime="{stamp}">{now:%d %b %Y, %H:%M UTC}</time>{window}')
     out.mkdir(parents=True, exist_ok=True)
-    for filename in ["drive.svg", "style.css", "status.js", "gallery.js"]:
+    for filename in [
+        "drive.svg", "logo.svg", "favicon.svg", "favicon.ico",
+        "favicon-32x32.png", "apple-touch-icon.png", "icon-192.png", "icon-512.png",
+        "og-image.png", "site.webmanifest", "robots.txt",
+        "style.css", "status.js", "gallery.js",
+    ]:
         shutil.copyfile(Path("site") / filename, out / filename)
     (out / "screenshots").mkdir(exist_ok=True)
     for image in Path("site/screenshots").glob("*.webp"):
         shutil.copyfile(image, out / "screenshots" / image.name)
+    latest_tag = release_items[0].get("tag_name") if release_items else None
     (out / "index.html").write_text(html)
+    (out / "llms.txt").write_text(render_llms_txt(
+        stamp, latest_tag, catalogue["catalogue_version"],
+        len(families), catalogue_image_count, verified_items,
+    ))
+    (out / "sitemap.xml").write_text(render_sitemap_xml(now.date().isoformat()))
     (out / "stats.json").write_text(json.dumps(snapshot, allow_nan=False) + "\n")
 
 

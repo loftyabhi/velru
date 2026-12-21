@@ -18,6 +18,31 @@ use velru_core::policy::{
 };
 use velru_core::ports::{DownloadSink, HttpDownloadPort, StreamTransferOutcome};
 
+fn validate_windows_response(status: u16, mime: Option<&str>) -> Result<(), VelruError> {
+    if matches!(status, 401 | 403 | 404 | 410)
+        || mime.is_some_and(|s| {
+            s.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/html")
+        })
+    {
+        return Err(VelruError::new(ErrorCode::PolicyRejected,"Microsoft did not return an ISO. Generate a new 64-bit download link for the selected edition and language."));
+    }
+    Ok(())
+}
+
+#[test]
+fn windows_expired_link_and_error_page_are_not_images() {
+    for status in [401, 403, 404, 410] {
+        assert!(validate_windows_response(status, None).is_err());
+    }
+    assert!(validate_windows_response(200, Some("Text/HTML; charset=utf-8")).is_err());
+    assert!(validate_windows_response(200, Some("application/octet-stream")).is_ok());
+    assert!(validate_windows_response(206, None).is_ok());
+}
+
 const CHUNK_BYTES: usize = 256 * 1024;
 const CHECKPOINT_INTERVAL_BYTES: u64 = 16 * 1024 * 1024;
 const CHECKPOINT_INTERVAL_MAX_ELAPSED: Duration = Duration::from_secs(5);
@@ -352,6 +377,13 @@ impl LinuxHttpAdapter {
                 let next = current.join(loc).map_err(|_| {
                     VelruError::new(ErrorCode::PolicyRejected, "Invalid redirect Location URL")
                 })?;
+                use velru_core::policy::url_policy::microsoft_download_host;
+                if microsoft_download_host(&current) && !microsoft_download_host(&next) {
+                    return Err(VelruError::new(
+                        ErrorCode::PolicyRejected,
+                        "Microsoft ISO redirected outside approved download hosts",
+                    ));
+                }
                 current = validate_redirect_url(next.as_str(), policy)?;
                 continue;
             }
@@ -711,6 +743,15 @@ impl HttpDownloadPort for LinuxHttpAdapter {
         policy: &UrlPolicy,
         max_bytes: usize,
     ) -> Result<Vec<u8>, VelruError> {
+        self.fetch_with_date(url, policy, max_bytes).map(|r| r.0)
+    }
+
+    fn fetch_with_date(
+        &self,
+        url: &str,
+        policy: &UrlPolicy,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, Option<String>), VelruError> {
         let deadline = Instant::now() + self.timeout;
         let http = self.clone();
         let url = url.to_owned();
@@ -721,7 +762,13 @@ impl HttpDownloadPort for LinuxHttpAdapter {
         self.spawn_worker(move || {
             let result = http
                 .request_with_redirects(RequestKind::Metadata, &url, &policy, &[], deadline, caller)
-                .and_then(|(resp, _)| Self::read_metadata(resp, max_bytes));
+                .and_then(|(resp, _)| {
+                    let date = resp
+                        .header("Date")
+                        .filter(|d| d.len() == 29 && d.is_ascii() && d.ends_with(" GMT"))
+                        .map(str::to_owned);
+                    Self::read_metadata(resp, max_bytes).map(|bytes| (bytes, date))
+                });
             let _ = tx.send(result);
         })?;
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -768,6 +815,11 @@ impl HttpDownloadPort for LinuxHttpAdapter {
         };
         let active_source = redact_url_for_log(&final_url);
         let status = resp.status();
+        if url::Url::parse(url)
+            .is_ok_and(|u| velru_core::policy::url_policy::microsoft_download_host(&u))
+        {
+            validate_windows_response(status, resp.header("Content-Type"))?;
+        }
         let resp_etag = resp.header("ETag").map(str::to_string);
         let content_range = resp.header("Content-Range").map(str::to_string);
         let content_length = resp
@@ -784,6 +836,17 @@ impl HttpDownloadPort for LinuxHttpAdapter {
             on_disk_bytes,
         )?;
 
+        let declared = match &action {
+            HttpResponseAction::TruncateAndWriteFromZero { expected_total, .. }
+            | HttpResponseAction::AppendFromOffset { expected_total, .. } => *expected_total,
+            HttpResponseAction::AlreadyCompleteVerify => None,
+        };
+        if declared.is_some_and(|n| n > max_bytes) {
+            return Err(VelruError::new(
+                ErrorCode::PolicyRejected,
+                format!("Download exceeded max cap ({max_bytes} bytes)"),
+            ));
+        }
         let (start_offset, expected_total, active_etag) = match action {
             HttpResponseAction::AlreadyCompleteVerify => {
                 return Ok(StreamTransferOutcome {

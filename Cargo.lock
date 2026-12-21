@@ -3560,6 +3560,7 @@ dependencies = [
 name = "velru-ui"
 version = "0.2.4"
 dependencies = [
+ "chrono",
  "i-slint-backend-testing",
  "serde",
  "serde_json",

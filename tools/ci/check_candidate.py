@@ -4,6 +4,7 @@ import json
 import sys
 import tarfile
 import zipfile
+from windows_package import verify_archive
 
 def check(directory):
     for name in ("velru-sbom.cdx.json", "velru-windows-sbom.cdx.json"):
@@ -11,6 +12,7 @@ def check(directory):
         if bom["bomFormat"] != "CycloneDX" or bom["specVersion"] != "1.5" or not bom["components"]:
             raise ValueError("Missing CycloneDX software inventory")
     with zipfile.ZipFile(next(directory.glob("*-windows-x86_64.zip"))) as win:
+        verify_archive(win)
         name = "velru-windows-sbom.cdx.json"
         if win.testzip() or win.read(name) != (directory / name).read_bytes() or not win.getinfo("velru-flasher.exe").file_size:
             raise ValueError("Windows package integrity failure")

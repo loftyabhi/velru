@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+
+# AI and LLM discovery
+# https://loftyabhi.site/velru/llms.txt
+
+Sitemap: https://loftyabhi.site/velru/sitemap.xml
